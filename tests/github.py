@@ -1,7 +1,7 @@
 """Offline eligibility through the production stdio child and a temporary gh."""
 import fcntl
 from pathlib import Path
-import shutil
+import sys
 import tempfile
 import time
 
@@ -177,7 +177,10 @@ def duplicates(f, root):
 
 
 def install(f, root):
-    shutil.copy(Path(__file__).with_name("fake_gh.py"), root / "gh").chmod(0o700)
+    # The macOS /usr/bin/python3 shim can take longer to start than one gh call allows.
+    source = Path(__file__).with_name("fake_gh.py").read_text()
+    (root / "gh").write_text(source.replace("#!/usr/bin/python3", "#!" + sys.executable, 1))
+    (root / "gh").chmod(0o700)
     f.env["PATH"] = str(root) + ":/usr/bin:/bin"
 
 
