@@ -81,6 +81,8 @@ class Workflow:
             self.deck.calls.append(name)
             with (self.f.state / "writer.lock").open("r") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # A concurrent fork can keep a closed descriptor locked until its exec.
+                fcntl.flock(lock, fcntl.LOCK_UN)
             proc = Path(f"/proc/{p.p.pid}/fd")
             if proc.exists():
                 assert not any(fd.resolve() == self.db for fd in proc.iterdir())
@@ -314,18 +316,21 @@ def preparations(f):
 
 def crash_tree(f, probe):
     w = Workflow(f, binary=probe)
-    w.step()
-    w.step()
+    for _ in range(6):
+        if w.state() == [("preparing", 1)]:
+            break
+        w.step()
+    assert w.state() == [("preparing", 1)], w.state()
     w.peer.close()
     (f.repo / ".git/automatic").unlink()
     w.binary = probe
     w.peer = w.connect()
     try:
-        w.step()
+        result = w.step()
     except AssertionError:
         assert w.peer.p.wait(timeout=3) == -9
     else:
-        raise AssertionError("expected worktree crash")
+        raise AssertionError(("expected worktree crash", w.state(), result))
     assert w.state() == [("preparing", 1)]
     w.peer = w.connect()
     w.step()

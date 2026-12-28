@@ -215,6 +215,7 @@ def contention(f):
         fcntl.flock(lock, fcntl.LOCK_EX)
         errors = [peer.call(op, **args)["error"] for op, args in (
             ("work.create", create), ("cleanup.plan", dict(workId=work["id"])), ("cleanup.apply", apply))]
+        fcntl.flock(lock, fcntl.LOCK_UN)
     for err in errors:
         assert err["code"] == "BUSY" and err["retryable"] and err["outcome"] == "not_applied", errors
         assert 0 < err["retryAfterMs"] <= 60000
