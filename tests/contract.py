@@ -1,0 +1,77 @@
+"""Reader for the closed record grammar documented in protocol-v1.md."""
+import json
+import re
+from pathlib import Path
+
+root = Path(__file__).resolve().parent.parent
+schema = json.loads((root / "protocol-v1.json").read_text())
+
+
+def validate(value, rule):
+    if isinstance(rule, dict):
+        assert type(value) is dict
+        assert value.keys() <= {k.rstrip("?") for k in rule}
+        for k, field in rule.items():
+            if not k.endswith("?") or k[:-1] in value:
+                validate(value[k.rstrip("?")], field)
+    elif isinstance(rule, list):
+        assert type(value) is list
+        for entry in value:
+            validate(entry, rule[0])
+    elif not isinstance(rule, str):
+        assert type(value) is type(rule) and value == rule
+    elif rule.startswith("?"):
+        if value is not None:
+            validate(value, rule[1:])
+    elif rule in schema["types"]:
+        validate(value, schema["types"][rule])
+    elif rule.startswith("="):
+        assert value == rule[1:]
+    elif "|" in rule:
+        assert value in rule.split("|")
+    elif rule in ("int", "uint", "positive", "limit"):
+        low = {"int": -(2**63), "uint": 0}.get(rule, 1)
+        assert type(value) is int and low <= value <= (100 if rule == "limit" else 2**63-1)
+    elif rule in ("bool", "object"):
+        assert type(value) is (bool if rule == "bool" else dict)
+    elif rule in ("oid", "digest"):
+        assert re.fullmatch("[a-f0-9]{64}" if rule == "digest" else "[a-f0-9]{40}([a-f0-9]{24})?", value)
+    else:
+        assert type(value) is str
+        assert len(value.encode()) <= dict(text=1048576, title=512, task=16384, summary=4096, id=128, cap=128)[rule]
+        if rule != "text":
+            assert value.strip() and "\0" not in value
+        if rule == "cap":
+            assert len(value) >= 32
+
+
+def frame(msg, op=None):
+    validate(msg, ("Success" if msg["ok"] else "Failure") if "ok" in msg else
+             ("Handshake" if msg["op"] == "hello" else "Request"))
+    if msg.get("ok") is False:
+        return
+    op = msg.get("op", op)
+    side = "forge" if msg["id"].startswith("d") else "deck"
+    if "args" in msg:
+        validate(msg["args"], schema[side][op][0])
+    else:
+        data = msg["result"]
+        validate(data, schema[side][op][1])
+        if op == "operation.get" and "result" in data:
+            validate(data["result"], schema["deck"][data["operation"]][1])
+
+
+def golden():
+    pending = {}
+    seen = set()
+    for line in (root / "protocol-v1.jsonl").read_text().splitlines():
+        msg = json.loads(line)
+        key = msg["id"]
+        if "op" in msg:
+            assert key not in seen
+            seen.add(key)
+            pending[key] = msg["op"]
+            frame(msg)
+        else:
+            frame(msg, pending.pop(key))
+    assert not pending

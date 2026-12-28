@@ -1,7 +1,7 @@
 namespace deck_forge
 
-priv fn registrations(common: str) -> Vec<str> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
-    git(common, ["worktree", "list", "--porcelain", "-z"])?.split("\0\0")
+priv fn registrations(common: str, until: u64 = 0) -> Vec<str> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    git(common, ["worktree", "list", "--porcelain", "-z"], until)?.split("\0\0")
 }
 
 priv fn registration(records: Vec<str>, path: str) -> str {
@@ -76,24 +76,24 @@ priv struct Observation { head: str, token: str, locked: bool }
 
 // None means contradictory evidence. Observation failures propagate so a
 // later run can try again without converting an outage into a mismatch.
-priv fn inspect(item: Work) -> Option<Observation> needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
-    if identity(item.common)? != item.repository || physical(item.path)? != item.path {
+priv fn inspect(item: Work, until: u64 = 0) -> Option<Observation> needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    if identity(item.common)? != item.repository || physical(item.path, until)? != item.path {
         return .None
     }
-    let record = registration(registrations(item.common)?, item.path)
+    let record = registration(registrations(item.common, until)?, item.path)
     let pointer = "${item.path}/.git"
-    if branch_of(record) != item.branch || !(std.sys.Fs.stat(pointer)?.kind is .File) || common_dir(item.path)? != item.common {
+    if branch_of(record) != item.branch || !(std.sys.Fs.stat(pointer)?.kind is .File) || common_dir(item.path, until)? != item.common {
         return .None
     }
-    let admin = line(git(item.path, ["rev-parse", "--absolute-git-dir"])?)
-    if admin != "${item.common}/worktrees/${item.id}" || physical(admin)? != admin ||
+    let admin = line(git(item.path, ["rev-parse", "--absolute-git-dir"], until)?)
+    if admin != "${item.common}/worktrees/${item.id}" || physical(admin, until)? != admin ||
         line(std.sys.Fs.read_text("$admin/gitdir") catch { std.Malformed => fail refused("Unreadable backlink."), _ => ? }) != pointer {
         return .None
     }
     let token = "${identity(item.path)?}/${identity(admin)?}/$admin"
-    let head = commit(item.path, "HEAD")?
+    let head = commit(item.path, "HEAD", until)?
     if (!item.registration.is_empty() && item.registration != token) || !record.contains("\0HEAD $head\0") ||
-        line(git(item.path, ["symbolic-ref", "HEAD"])?) != "refs/heads/${item.branch}" {
+        line(git(item.path, ["symbolic-ref", "HEAD"], until)?) != "refs/heads/${item.branch}" {
         return .None
     }
     .Some(Observation { head, token, locked: record.contains("\0locked") })
@@ -138,7 +138,7 @@ priv fn create(mut db: bsqlite.Database, opts: Options, common: str, rules: Rule
     private_dir(parent)?
     private_dir(directory)?
     if std.sys.Fs.exists(item.path)? { fail refused("Worktree path exists. Retry with a new work ID.") }
-    record_intent(mut db, item, !opts.id.is_empty())?
+    record_intent(mut db, item, !opts.id.is_empty(), opts)?
     add_worktree(mut db, mut item)?
     finish_creation(mut db, item)?
     std.json.encode(item)
@@ -173,7 +173,11 @@ priv fn recover(mut db: bsqlite.Database, mut item: Work) needs { std.sys.Fs, st
     if item.phase == "removing" {
         reconcile(mut item) ?? ()
         if item.phase == "cleaned" { finish_cleanup(mut db, item)? }
-        else if item.phase != "removing" { save(mut db, item, false)? }
+        else if item.phase != "removing" {
+            // Later cleanup may use a different plan and must not complete this attempt.
+            let _ = db.exec_params("UPDATE rpc_receipts SET result='unknown' WHERE work_id=? AND operation='cleanup.apply' AND result=''", [value(item.id)])?
+            save(mut db, item, false)?
+        }
         return
     }
     if item.phase != "creating" && item.phase != "incomplete" { return }

@@ -7,9 +7,9 @@ priv const DISK_KIB: i64 = 10485760
 priv const DISK_PERCENT: i64 = 10
 priv const MAX_AGE_NS: i64 = 30000000000
 
-@derive(Copy)
+@derive(Copy, std.Json)
 priv struct Space { total: i64 = 0, available: i64 = -1 }
-@derive(Copy)
+@derive(Copy, std.Json)
 priv struct Sample { taken: i64, busy: i64, memory: Space, disk: Space }
 
 priv fn known(space: Space) -> bool {
@@ -116,26 +116,27 @@ priv fn mac_busy(data: str) -> i64 {
     if count == 2 { 100 - idle } else { -1 }
 }
 
-priv fn measure(state: str) -> Sample needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn measure(state: str, until: u64 = 0) -> Sample needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let sample = Sample { busy: -1, taken: std.sys.Clock.wall().ns, memory: Space {}, disk: Space {} }
     if std.os.macos() {
-        sample.busy = mac_busy(execute("/usr/sbin/iostat", "/", ["-n", "0", "-c", "2", "-w", "5"], false) ?? "")
-        let total = number(line(execute("/usr/sbin/sysctl", "/", ["-n", "hw.memsize"], false) ?? ""))
-        let pressure = line(execute("/usr/sbin/sysctl", "/", ["-n", "kern.memorystatus_vm_pressure_level"], false) ?? "")
-        sample.memory = mac_memory(execute("/usr/bin/vm_stat", "/", [], false) ?? "", total)
+        sample.busy = mac_busy(execute("/usr/sbin/iostat", "/", ["-n", "0", "-c", "2", "-w", "5"], false, false, until) ?? "")
+        let total = number(line(execute("/usr/sbin/sysctl", "/", ["-n", "hw.memsize"], false, false, until) ?? ""))
+        let pressure = line(execute("/usr/sbin/sysctl", "/", ["-n", "kern.memorystatus_vm_pressure_level"], false, false, until) ?? "")
+        sample.memory = mac_memory(execute("/usr/bin/vm_stat", "/", [], false, false, until) ?? "", total)
         if pressure == "2" || pressure == "4" {
             if known(sample.memory) { sample.memory.available = 0 }
         } else if pressure != "1" { sample.memory = Space {} }
     } else {
+        if until != 0 && std.sync.wait_clock_ns()+5_000_000_000 >= until { return sample }
         let first = linux_ticks(std.sys.Fs.read_text("/proc/stat") ?? "")
         std.sys.Clock.sleep(std.time.millis(5000))
         sample.busy = utilization(first, linux_ticks(std.sys.Fs.read_text("/proc/stat") ?? ""))
         sample.memory = linux_memory(std.sys.Fs.read_text("/proc/meminfo") ?? "")
     }
-    sample.disk = disk_space(execute("/bin/df", state, ["-Pk", "."], false) ?? "")
+    sample.disk = disk_space(execute("/bin/df", state, ["-Pk", "."], false, false, until) ?? "")
     let tree = "$state/worktrees"
     if std.sys.Fs.exists(tree) ?? true {
-        let checkout = disk_space(execute("/bin/df", tree, ["-Pk", "."], false) ?? "")
+        let checkout = disk_space(execute("/bin/df", tree, ["-Pk", "."], false, false, until) ?? "")
         if known(sample.disk) && !enough(checkout, DISK_KIB, DISK_PERCENT) { sample.disk = checkout }
     }
     sample

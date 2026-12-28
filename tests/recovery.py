@@ -10,6 +10,8 @@ import tempfile
 
 import cli
 import ledger
+import fake_deck
+import rpc
 
 
 def instrument(folder):
@@ -17,6 +19,14 @@ def instrument(folder):
     git.write_text("""#!/usr/bin/python3
 import os, signal, subprocess, sys
 args = sys.argv[1:]
+parent = f"/proc/{os.getppid()}"
+if os.path.isdir(parent) and b"rpc" in open(parent + "/cmdline", "rb").read().split(bytes(1)):
+    pipes = {os.readlink(parent + "/fd/" + str(n)) for n in (0, 1)}
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            assert os.readlink("/proc/self/fd/" + fd) not in pipes
+        except FileNotFoundError:
+            pass
 if "boundary" in args or ("add" in args and os.path.exists("kill-intent")):
     os.kill(os.getppid(), signal.SIGKILL)
     sys.exit(0)
@@ -40,6 +50,29 @@ sys.exit(code)
     source = folder / "git.blood"
     source.write_text(source.read_text().replace('"/usr/bin/git"', f'"{git}"'))
     shutil.copy("tests/probe.txt", folder / "probe.blood")
+    shutil.copy("tests/client.txt", folder / "client.blood")
+    source = folder / "admission.blood"
+    source.write_text(source.read_text().replace("needs { std.sys.Fs, std.sys.Clock }",
+                                                 "needs { std.sys.Fs, std.sys.Clock, std.sys.Process }"))
+    source = folder / "protocol.blood"
+    source.write_text(source.read_text().replace("handshake(mut ch)?", """handshake(mut ch)?
+    if std.sys.Fs.exists("${ch.state}/client") ?? false {
+        probe_client(mut ch) catch { _ => fail invalid() }
+    }"""))
+    # Simulate a request with only the response reserve left after the sample.
+    source.write_text(source.read_text().replace("serve(ch, msg, end)?", """
+        let remaining = if std.sys.Fs.exists("${ch.state}/budget") ?? false { deadline(1) } else { end }
+        serve(ch, msg, remaining)?"""))
+    source = folder / "rpc.blood"
+    source.write_text(source.read_text().replace("measure(opts.state, opts.until)", """
+        if std.sys.Fs.exists("${opts.state}/budget") ?? false {
+            Sample { taken: 0, busy: 0, memory: Space {}, disk: Space {} }
+        } else { measure(opts.state, opts.until) }"""))
+    source = folder / "cleanup.blood"
+    checkpoint = "if current != fingerprint"
+    source.write_text(source.read_text().replace(checkpoint, """
+    if std.sys.Fs.exists("${item.common}/expire") ?? false { item.planned = 0 }
+    """ + checkpoint))
     source = folder / "main.blood"
     hook = """
     if args.len() >= 2 && (args[0] == "scan" || args[0] == "pairs") {
@@ -150,6 +183,17 @@ def occupied(f):
 
 with tempfile.TemporaryDirectory() as directory:
     probe = instrument(Path(directory))
-    ledger.run(probe, crash)
+    with concurrent.futures.ThreadPoolExecutor(1) as clients:
+        result = clients.submit(fake_deck.verify, probe)
+        ledger.run(probe, crash)
+        result.result()
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        list(pool.map(cli.run, [ledger.live, partial_copy, occupied, interrupted_copy, recovery, mismatch]))
+        def rpc_case(test):
+            def exercise(f):
+                test(f, probe)
+            exercise.__name__ = test.__name__
+            return exercise
+
+        rpc_cases = [rpc.crash_replay, rpc.incomplete, rpc.budget, rpc.unproven, rpc.expired]
+        list(pool.map(cli.run, [ledger.live, partial_copy, occupied, interrupted_copy,
+                                recovery, mismatch, *map(rpc_case, rpc_cases)]))

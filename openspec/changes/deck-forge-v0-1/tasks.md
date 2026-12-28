@@ -12,7 +12,7 @@ Requirement IDs refer to `specs/`. A slice is done when its acceptance passes on
 - [x] 1. Mode 1 CLI: create, list, status, overlaps, conventions, cleanup plan and confirmed cleanup, minimal state (WT-01, WT-02, WT-04, WT-05, CV-01)
 - [x] 2. Safe copying of approved ignored files (WT-03). Depends on 1
 - [x] 3. Durable ledger: migrations, intents, crash recovery, queue, resource gates (Q-01, RC-01). Depends on 1
-- [ ] 4. Protocol v1 schemas, transcripts and stateful fake Deck (FC-01, RC-02, RC-03 simulated)
+- [x] 4. Protocol v1 schemas, transcripts and stateful fake Deck (FC-01, RC-02, RC-03 simulated)
 - [ ] 5. GitHub eligibility and duplicate prevention (GH-01, GH-02). Depends on 3, 4
 - [ ] 6. Visible-session workflow against the fake (AI-01). Depends on 2, 3, 4, 5
   - Limit repeated failed preparations, so one item cannot hold its slot forever

@@ -67,6 +67,12 @@ Deck launches a verified executable by absolute path with private pipes and a mi
 - Use host-generated cryptographic randomness. Forge treats the capability as opaque.
 - Close the channel on malformed framing, capability mismatch or incompatible major version.
 
+Deck supplies the scope at launch: `deck-forge rpc --state-dir <absolute> --project-id <opaque> --project <absolute repository>`. The repository path comes from Deck's local authorization, never from a protocol identifier. The launch arguments, the hello scope and each request must name the same project.
+
+Each direction carries at most one active request. A side waiting for a response still serves requests from the other, without extending its own deadline.
+
+Forge cannot watch stdin while a synchronous Git command runs, so it may notice a closed pipe only after that command ends. Deck must start Forge in its own process group, enforce the deadline and terminate the whole group. An effect that completes during termination is reconciled on the next start.
+
 A same-user attacker who can inspect or replace the processes remains a residual local trust risk. The installer and host must validate executable ownership and integrity.
 
 ### 4.2 Handshake
@@ -74,7 +80,7 @@ A same-user attacker who can inspect or replace the processes remains a residual
 Deck sends:
 
 ```json
-{"v":1,"id":"d1","op":"hello","args":{"min":1,"max":1,"nonce":"opaque","cap":"opaque","scope":{"project":"p1","mode":"run","revision":4},"dryRun":false}}
+{"v":1,"id":"d1","op":"hello","args":{"min":1,"max":1,"nonce":"opaque","cap":"opaque","hostId":"opaque","scope":{"project":"p1","mode":"work","revision":4},"dryRun":false}}
 ```
 
 Forge responds:
@@ -82,6 +88,8 @@ Forge responds:
 ```json
 {"v":1,"id":"d1","ok":true,"result":{"protocol":1,"version":"0.1.0","nonce":"opaque","features":["worktrees","queue","github","triage"]}}
 ```
+
+`hostId` is required and identifies Deck's durable storage. Deck changes it after any loss, rollback or restore of that storage. Forge binds each uncertain admission to it and refuses to replay under a different one. Scope `mode` is `read` (status and inspection) or `work` (also local worktree changes and calls into Deck).
 
 Production and development use the same handshake. Deck checks required capabilities before enabling a feature. Versions negotiate independently of binary release numbers.
 
@@ -99,7 +107,7 @@ Subsequent envelopes:
 {"v":1,"id":"f2","ok":false,"error":{"code":"BUSY","message":"Session has pending input","retryable":true,"outcome":"not_applied","retryAfterMs":30000}}
 ```
 
-`outcome` is `not_applied`, `applied` or `unknown`. A timeout or broken connection after a mutating request implies `unknown` until reconciled.
+`outcome` is `not_applied`, `applied` or `unknown`. It reflects whether the durable intent was committed, never the wording of a message. A busy writer lock answers `BUSY`, retryable and `not_applied`. An error answered to a replayed key describes only that attempt. If an earlier attempt with the same key ended `unknown`, it stays unknown until a replay returns its receipt. A timeout or broken connection after a mutating request implies `unknown` until reconciled.
 
 Standard error codes include `INVALID`, `UNAUTHORIZED`, `INCOMPATIBLE`, `DISABLED`, `STALE`, `CONFLICT`, `BUSY`, `NOT_FOUND`, `PROFILE_UNAVAILABLE`, `MODEL_UNAVAILABLE`, `APPROVAL_REQUIRED`, `RATE_LIMITED`, `STORAGE`, `UNSAFE` and `UNKNOWN_OUTCOME`.
 

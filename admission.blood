@@ -1,0 +1,92 @@
+namespace deck_forge
+
+priv struct Admission { key: str, kind: str, work: str, args: str }
+
+// A committed unknown record covers a crash even before the first byte leaves.
+// The payload, policy revision and host epoch must all agree on every retry.
+priv fn journal(ch: Channel, a: Admission, receipt: str = "") -> (bool, str) needs { std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.with_lock("${ch.state}/writer.lock", .ExclusiveNonBlocking, || -> (bool, str) {
+        let db = bsqlite.Database.open_rw("${ch.state}/forge.db")?
+        defer bsqlite.Database.close(move db)
+        prepare(mut db, false)?
+        let expected = digest("${std.json.encode(ch.host)}:${std.json.encode(ch.project)}:${ch.revision}:${a.args}")
+        let rows = db.query_params("SELECT expected,receipt,kind,work_id FROM attempts WHERE operation_key=?", [value(a.key)])?
+        let now = std.sys.Clock.wall().ns
+        if rows.is_empty() {
+            if !receipt.is_empty() { fail invalid() }
+            let stage = if a.kind == "session.create" { "workspace_ready" } else { "session_ready" }
+            if db.exec_params("INSERT INTO attempts(operation_key,work_id,kind,expected,outcome,started) SELECT ?,id,?,?,'unknown',? FROM work_items WHERE id=? AND state=?",
+                [value(a.key), value(a.kind), value(expected), .Int(now), value(a.work), value(stage)])? != 1 { fail invalid() }
+            return (true, "")
+        }
+        let row = rows.rows[0].vals
+        if field(row[0])? != expected || field(row[2])? != a.kind || field(row[3])? != a.work { fail refused("CONFLICT") }
+        let prior = field(row[1])?
+        if receipt.is_empty() || !prior.is_empty() { return (false, prior) }
+        let _ = db.exec("BEGIN")?
+        let _ = db.exec_params("UPDATE attempts SET outcome='confirmed',receipt=?,finished=? WHERE operation_key=?",
+            [value(receipt), .Int(now), value(a.key)])?
+        advance(mut db, a.work, if a.kind == "session.create" { .SessionReady } else { .Working }, "")?
+        let _ = db.exec("COMMIT")?
+        (false, receipt.clone())
+    })?
+}
+
+priv fn admit(mut ch: Channel, a: Admission) -> Operation needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    if ch.dry || ch.mode != "work" || a.args.contains(ch.cap) || !opaque(a.key) { fail invalid() }
+    let (first, prior) = journal(ch, a)?
+    if !prior.is_empty() { return Operation { state: "local", operation: a.kind.clone(), result: prior.clone() } }
+    if !first {
+        let record = operation_get(mut ch, a.key, a.kind)?
+        if record.state != "absent" { return record }
+    }
+    if !connected() { fail refused("UNKNOWN_OUTCOME") }
+    let result = ask(mut ch, a.kind, a.args)?
+    Operation { state: "direct", operation: a.kind.clone(), result }
+}
+
+priv fn session_create(mut ch: Channel, req: CreateSession) -> SessionReceipt needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    if req.projectId != ch.project || !opaque(req.workId) || !opaque(req.profileId) || req.profileRevision < 1 { fail invalid() }
+    let a = Admission { key: req.key.clone(), work: req.workId.clone(), kind: "session.create", args: std.json.encode(req) }
+    let record = admit(mut ch, a)?
+    let r: SessionReceipt = std.json.decode(record.result) catch { _ => fail invalid() }
+    if !opaque(r.sessionId) || !opaque(r.executionProjectId) || r.contractRevision < 1 ||
+        (!record.sessionId.is_empty() && record.sessionId != r.sessionId) || std.json.encode(r).contains(ch.cap) { fail invalid() }
+    let (_, saved) = journal(ch, a, std.json.encode(r))?
+    if saved != std.json.encode(r) { fail invalid() }
+    r
+}
+
+priv fn interrupted(ch: Channel, work: str, stopped: bool) needs { std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.with_lock("${ch.state}/writer.lock", .ExclusiveNonBlocking, || -> () {
+        let db = bsqlite.Database.open_rw("${ch.state}/forge.db")?
+        defer bsqlite.Database.close(move db)
+        prepare(mut db, false)?
+        let _ = db.exec("BEGIN")?
+        if !db.query_params("SELECT id FROM work_items WHERE id=? AND state='working'", [value(work)])?.is_empty() {
+            advance(mut db, work, .Attention, "Interrupted turn. Review partial work before continuing.")?
+        }
+        if stopped { settle(mut db, work)? }
+        let _ = db.exec("COMMIT")?
+    })?
+}
+
+priv fn session_send(mut ch: Channel, req: SendTurn) -> TurnReceipt needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    if !opaque(req.sessionId) || !opaque(req.workId) || !one_of(req.kind, "initial followup") ||
+        req.instructions.trim().is_empty() || req.instructions.len() > 65536 || req.expectedContractRevision < 1 { fail invalid() }
+    if req.kind == "initial" && req.expectedLastCommandId is .Some(_) { fail invalid() }
+    if req.kind == "followup" {
+        let .Some(last) = req.expectedLastCommandId else { fail invalid() }
+        if !opaque(last) { fail invalid() }
+    }
+    let a = Admission { key: req.key.clone(), work: req.workId.clone(), kind: "session.send", args: std.json.encode(req) }
+    let record = admit(mut ch, a)?
+    let r: TurnReceipt = std.json.decode(record.result) catch { _ => fail invalid() }
+    if r.sessionId != req.sessionId || !opaque(r.commandId) || !phase(r.phase) || r.acceptedAt < 1 ||
+        (!record.sessionId.is_empty() && record.sessionId != r.sessionId) ||
+        (!record.commandId.is_empty() && record.commandId != r.commandId) || std.json.encode(r).contains(ch.cap) { fail invalid() }
+    let (_, saved) = journal(ch, a, std.json.encode(r))?
+    if saved != std.json.encode(r) { fail invalid() }
+    if record.state == "interrupted" || r.phase == "interrupted" { interrupted(ch, req.workId, false)? }
+    r
+}

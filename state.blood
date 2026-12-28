@@ -22,7 +22,7 @@ priv fn scalar(rows: bsqlite.RowSet) -> i64 {
 
 priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
-    if version < 0 || version > 2 { fail refused("Unknown schema. Check the Forge version.") }
+    if version < 0 || version > 3 { fail refused("Unknown schema. Check the Forge version.") }
     if observe { return }
     let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?
     let mode = db.query("PRAGMA journal_mode")?
@@ -41,6 +41,9 @@ priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fa
         let _ = db.exec("CREATE TABLE queue(seq INTEGER PRIMARY KEY, work_id TEXT NOT NULL REFERENCES work_items(id), action TEXT NOT NULL, priority INTEGER NOT NULL, dependencies TEXT NOT NULL, eligible INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '', UNIQUE(work_id,action))")?
         let _ = db.exec("CREATE TABLE runs(id TEXT PRIMARY KEY, started INTEGER NOT NULL, at_ns INTEGER NOT NULL, reason TEXT NOT NULL)")?
         let _ = db.exec("PRAGMA user_version=2; COMMIT")?
+    }
+    if version < 3 {
+        let _ = db.exec("BEGIN; CREATE TABLE rpc_receipts(key TEXT PRIMARY KEY, payload TEXT NOT NULL, work_id TEXT NOT NULL, operation TEXT NOT NULL, result TEXT NOT NULL DEFAULT ''); CREATE INDEX receipts_work ON rpc_receipts(work_id); PRAGMA user_version=3; COMMIT")?
     }
 }
 

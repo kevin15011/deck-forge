@@ -160,6 +160,7 @@ priv fn cleanup(mut db: bsqlite.Database, original: Work, opts: Options) -> str 
         let (plan, fingerprint) = snapshot(item)?
         item.observed = fingerprint.clone()
         if !opts.dry { save(mut db, item, false)? }
+        if opts.rpc == "cleanup.plan" { return plan_result(plan, fingerprint) }
         return std.json.encode(plan)
     }
     if item.plan != opts.confirm || !fresh(item.planned) {
@@ -176,14 +177,29 @@ priv fn cleanup(mut db: bsqlite.Database, original: Work, opts: Options) -> str 
         // tombstoning this intent under the writer lock.
         if !fresh(item.planned) { fail refused("Expired plan. Run cleanup --plan again.") }
         item.phase = "cleaned"
-        finish_cleanup(mut db, item)?
+        finish_cleanup(mut db, item, opts)?
         return std.json.encode(item)
     }
     item.phase = "removing"
     item.removing_head = plan.work.head.clone()
+    let _ = db.exec("BEGIN")?
     save(mut db, item, false)?
-    let (_, current) = snapshot(original)?
+    begin_receipt(mut db, opts, item.id)?
+    let _ = db.exec("COMMIT")?
+    let (_, current) = if opts.key.is_empty() { snapshot(original)? } else {
+        snapshot(original) ?? (plan.clone(), "")
+    }
     if current != fingerprint || !fresh(item.planned) {
+        if !opts.key.is_empty() {
+            // Git has not run. Invalidate the plan and cancel only this
+            // invocation's pending intent atomically under writer.lock.
+            let unchanged = original.clone()
+            unchanged.plan = ""
+            let _ = db.exec("BEGIN")?
+            save(mut db, unchanged, false)?
+            let _ = db.exec_params("DELETE FROM rpc_receipts WHERE key=? AND result=''", [value(opts.key)])?
+            let _ = db.exec("COMMIT")?
+        }
         fail refused("Worktree changed or plan expired. Run cleanup --plan again.")
     }
     let args: Vec<str> = ["worktree", "remove"]

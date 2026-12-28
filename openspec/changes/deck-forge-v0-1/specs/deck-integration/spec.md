@@ -10,6 +10,16 @@ Deck and Forge SHALL negotiate a protocol version before any other operation and
 - **WHEN** the handshake runs
 - **THEN** both report the incompatibility and no operation is executed
 
+#### Scenario: Failure after a partial effect
+- **GIVEN** a creation request whose worktree was created before a later step failed
+- **WHEN** Forge answers
+- **THEN** it does not report the request as not applied, and replaying the key never creates a second worktree
+
+#### Scenario: Deadline during a Git command
+- **GIVEN** a Forge process running a Git command
+- **WHEN** the deadline expires or Deck cancels
+- **THEN** Deck terminates the whole process group, treats the outcome as unknown and reconciles it on the next start
+
 ### Requirement: Uncertain admission (RC-02)
 Forge SHALL recover an uncertain request through its original idempotency key.
 
@@ -17,6 +27,11 @@ Forge SHALL recover an uncertain request through its original idempotency key.
 - **GIVEN** Deck accepted a turn and the response was lost
 - **WHEN** Forge restarts
 - **THEN** the original receipt is recovered and no replacement turn is submitted
+
+#### Scenario: Deck storage replaced
+- **GIVEN** an uncertain request recorded under one host identity
+- **WHEN** Deck reconnects with a different host identity
+- **THEN** Forge neither treats the request as absent nor sends it again
 
 ### Requirement: Session continuity (RC-03)
 An interrupted turn SHALL never be resent automatically.

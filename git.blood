@@ -1,6 +1,6 @@
 namespace deck_forge
 
-priv struct Problem { code: u8, message: str }
+priv struct Problem { code: u8, message: str, wire: str = "UNSAFE" }
 
 priv fn refused(message: str) -> Problem { Problem { code: 3, message: message.clone() } }
 priv fn digest(bytes: [u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
@@ -10,7 +10,7 @@ priv fn line(s: str) -> str {
     if s.ends_with("\n") { s[0..s.len()-1].clone() } else { s.clone() }
 }
 
-priv fn execute(program: str, cwd: str, args: Vec<str>, optional: bool, mutation: bool = false) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn execute(program: str, cwd: str, args: Vec<str>, optional: bool, mutation: bool = false, until: u64 = 0) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let cmd = std.sys.command(program)
     cmd.cwd = cwd.clone()
     cmd.args = args.clone()
@@ -18,6 +18,11 @@ priv fn execute(program: str, cwd: str, args: Vec<str>, optional: bool, mutation
         "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0",
         "GIT_ALLOW_PROTOCOL=", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1"])
     cmd.timeout_ns = if mutation { 600_000_000_000 } else { 30_000_000_000 }
+    if until != 0 {
+        let now = std.sync.wait_clock_ns()
+        if now >= until { fail refused("Observation budget exhausted.") }
+        if until-now < cmd.timeout_ns { cmd.timeout_ns = until-now }
+    }
     let result = std.sys.run_bytes(cmd, 16_777_216)?
     if result.truncated || result.timed_out {
         fail refused("Git timed out or exceeded 16 MiB. Inspect the repository before retrying.")
@@ -34,34 +39,34 @@ priv fn execute(program: str, cwd: str, args: Vec<str>, optional: bool, mutation
     fail refused("$program failed (${std.json.encode(line(err))}). Check paths, refs and repository state.")
 }
 
-priv fn invoke(cwd: str, args: Vec<str>, optional: bool) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn invoke(cwd: str, args: Vec<str>, optional: bool, until: u64 = 0) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let argv: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
         "-c", "core.untrackedCache=false", "-c", "submodule.recurse=false", "-c", "gc.auto=0",
         "-c", "maintenance.auto=false", "-c", "core.quotePath=false", "--no-pager"]
     if args.is_empty() || args[0] != "check-ignore" { argv.push("--literal-pathspecs") }
     for a in args { argv.push(a.clone()) }
     let mutation = args.len() >= 2 && args[0] == "worktree" && (args[1] == "add" || args[1] == "remove")
-    execute("/usr/bin/git", cwd, argv, optional, mutation)?
+    execute("/usr/bin/git", cwd, argv, optional, mutation, until)?
 }
 
-priv fn git(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } { invoke(cwd, args, false)? }
+priv fn git(cwd: str, args: Vec<str>, until: u64 = 0) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } { invoke(cwd, args, false, until)? }
 
-priv fn physical(path: str) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } { line(execute("/bin/pwd", path, ["-P"], false)?) }
+priv fn physical(path: str, until: u64 = 0) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } { line(execute("/bin/pwd", path, ["-P"], false, false, until)?) }
 
-priv fn common_dir(path: str) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
-    physical(line(git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?))?
+priv fn common_dir(path: str, until: u64 = 0) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    physical(line(git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"], until)?), until)?
 }
 
-priv fn check_helpers(path: str) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn check_helpers(path: str, until: u64 = 0) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let keys = invoke(path, ["config", "--name-only", "--get-regexp",
-        "^(filter\\..*\\.(clean|smudge|process)|extensions\\.partialclone|remote\\..*\\.promisor|core\\.alternaterefscommand|includeif\\..*\\.path|extensions\\.worktreeconfig)$"], true)?
+        "^(filter\\..*\\.(clean|smudge|process)|extensions\\.partialclone|remote\\..*\\.promisor|core\\.alternaterefscommand|includeif\\..*\\.path|extensions\\.worktreeconfig)$"], true, until)?
     if !keys.is_empty() {
         fail refused("Repository helpers or partial clone configured. Use a complete repository without external filters.")
     }
 }
 
-priv fn commit(path: str, name: str) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
-    line(git(path, ["rev-parse", "--verify", "--end-of-options", "$name^{commit}"])?)
+priv fn commit(path: str, name: str, until: u64 = 0) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    line(git(path, ["rev-parse", "--verify", "--end-of-options", "$name^{commit}"], until)?)
 }
 
 priv fn identity(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
@@ -92,14 +97,14 @@ priv fn check_ancestors(path: str) needs { std.sys.Fs } fails { Problem, std.sys
     }
 }
 
-priv fn private_dir(path: str) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn private_dir(path: str, until: u64 = 0) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     if !std.sys.Fs.exists(path)? {
         let _ = execute("/bin/mkdir", "/", ["-p", "-m", "700", path.clone()], false)?
     }
     let st = std.sys.Fs.stat(path)?
     let .Some(uid) = std.os.current_euid() else { fail refused("Cannot identify state owner. Use a supported Unix host.") }
-    if !(st.kind is .Dir) || (st.mode & 511) != 448 || physical(path)? != path ||
-        line(execute("/usr/bin/find", "/", [path.clone(), "-prune", "-user", "$uid", "-print"], false)?) != path {
+    if !(st.kind is .Dir) || (st.mode & 511) != 448 || physical(path, until)? != path ||
+        line(execute("/usr/bin/find", "/", [path.clone(), "-prune", "-user", "$uid", "-print"], false, false, until)?) != path {
         fail refused("State needs a private physical directory. Use an absolute canonical path with mode 0700.")
     }
 }

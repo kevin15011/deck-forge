@@ -1,0 +1,23 @@
+namespace deck_forge
+
+priv fn probe_client(mut ch: Channel) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let db = bsqlite.Database.open("${ch.state}/forge.db")?
+    defer bsqlite.Database.close(move db)
+    let items = load_items(mut db)?
+    if items.len() != 1 { fail invalid() }
+    let item = items[0].clone()
+    if item.common != common_dir(ch.root)? || !(inspect(item)? is .Some(_)) { fail invalid() }
+    let page = profiles_list(mut ch)?
+    if page.profiles.len() != 1 { fail invalid() }
+    let p = page.profiles[0].clone()
+    if !p.available || !p.coordinatorAvailable { fail invalid() }
+    let _ = model_analyze(mut ch, Analyze { key: "analysis:${item.id}", projectId: ch.project.clone(),
+        profileId: p.id.clone(), profileRevision: p.revision, purpose: "summary", input: "fixture" })?
+    let session = session_create(mut ch, CreateSession { key: "session:${item.id}", projectId: ch.project.clone(),
+        workId: item.id.clone(), worktreePath: item.path.clone(), branch: item.branch.clone(), baseOid: item.base.clone(),
+        title: "fixture", profileId: p.id.clone(), profileRevision: p.revision })?
+    let turn = session_send(mut ch, SendTurn { key: "turn:${item.id}:initial", workId: item.id.clone(),
+        sessionId: session.sessionId.clone(), instructions: "fixture", kind: "initial",
+        expectedContractRevision: session.contractRevision, expectedLastCommandId: .None })?
+    let _ = session_get(mut ch, item.id, session, turn.commandId)?
+}

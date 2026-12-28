@@ -1,0 +1,35 @@
+{
+  "deadlinesMs": {"hello":3000,"default":10000,"model.analyze":45000},
+  "types": {
+    "Hello": {"min":"positive","max":"positive","nonce":"id","cap":"cap","hostId":"id","scope":{"project":"id","mode":"read|work","revision":"positive"},"dryRun":"bool"},
+    "Request": {"id":"id","v":1,"op":"id","cap":"cap","args":"object"},
+    "Handshake": {"id":"id","v":1,"op":"=hello","args":"Hello"},
+    "Success": {"id":"id","v":1,"ok":true,"result":"object"},
+    "Failure": {"id":"id","v":1,"ok":false,"error":{"code":"INVALID|UNAUTHORIZED|INCOMPATIBLE|DISABLED|STALE|CONFLICT|BUSY|NOT_FOUND|PROFILE_UNAVAILABLE|MODEL_UNAVAILABLE|APPROVAL_REQUIRED|RATE_LIMITED|STORAGE|UNSAFE|UNKNOWN_OUTCOME|UNSUPPORTED","message":"text","retryable":"bool","outcome":"applied|not_applied|unknown","retryAfterMs?":"uint"}},
+    "Status": {"id":"id","path":"text","branch":"text","target":"text","state":"id","head":"text","target_oid":"text","ahead":"uint","behind":"uint","locked":"bool","changes":["text"],"session":"?id","pr":"?id"},
+    "Space": {"total":"int","available":"int"},
+    "Plan": {"id":"id","work":"Status","ignored":["text"],"unmerged":["text"],"discard":"text","expires_ns":"positive","branch_retained":"bool","warning":"text"},
+    "Active":{"stopped":"bool"},
+    "Phase":"queued|running|waiting_approval|completed|failed|cancelled|interrupted|unknown",
+    "Command":{"id":"id","phase":"Phase","attemptId?":"id","outcome":"applied|not_applied|unknown","finishedAt?":"positive","summary?":"summary","decisionIds?":["id"]},
+    "Session":{"sessionId":"id","executionProjectId":"id","contractRevision":"positive","created":"bool"},
+    "Turn":{"commandId":"id","sessionId":"id","phase":"Phase","acceptedAt":"positive","duplicate":"bool"},
+    "Work":{"projectId":"id","workId":"id"}
+  },
+  "forge": {
+    "hello":["Hello",{"protocol":1,"version":"id","nonce":"id","features":["status|work.inspect|work.create|cleanup.plan|cleanup.apply"]}],
+    "status":[{"projectId?":"id","limit?":"limit","cursor?":"id"},{"health":"=ok","revision":"positive","counts":{"worktrees":"uint"},"resources":{"taken":"int","busy":"int","memory":"Space","disk":"Space"},"items":["Status"],"nextCursor?":"id"}],
+    "work.inspect":["Work",{"worktree":"Status","overlaps":[{"path":"text","ids":["id"]}],"reason?":"text"}],
+    "work.create":[{"projectId":"id","title":"title","task":"task","key":"id","openPr":"bool","dryRun":"bool"},{"workId":"id","state":"active|preview|incomplete","branch":"text","path":"text"}],
+    "cleanup.plan":["Work",{"planId":"id","expiresAt":"positive","observedDigest":"digest","actions":["=remove"],"risks":["Plan"]}],
+    "cleanup.apply":[{"projectId":"id","key":"id","planId":"id","observedDigest":"digest","confirmation?":"id"},{"removed":["id"],"retained":["text"],"warnings":["text"]}]
+  },
+  "deck": {
+    "profiles.list":[{"projectId":"id","cursor?":"id","limit?":"limit"},{"profiles":[{"id":"id","name":"title","revision":"positive","available":"bool","coordinatorAvailable":"bool"}],"nextCursor?":"id"}],
+    "session.create":[{"key":"id","projectId":"id","workId":"id","worktreePath":"text","branch":"text","baseOid":"oid","title":"title","profileId":"id","profileRevision":"positive"},"Session"],
+    "session.send":[{"key":"id","sessionId":"id","workId":"id","kind":"initial|followup","instructions":"text","expectedContractRevision":"positive","expectedLastCommandId":"?id"},"Turn"],
+    "session.get":[{"sessionId":"id","commandId?":"id"},{"sessionId":"id","workId":"id","contractRevision":"positive","phase":"Phase","lastCommandId":"?id","command?":"?Command","pendingInput":"bool","activeAttempt":"?Active","needsAttention":"bool","canSubmit":"bool"}],
+    "operation.get":[{"key":"id"},{"state":"absent|accepted|completed|interrupted|unknown","operation":"session.create|session.send","sessionId?":"id","commandId?":"id","reason?":"text","result?":"object"}],
+    "model.analyze":[{"key":"id","projectId":"id","profileId":"id","profileRevision":"positive","purpose":"=summary","input":"text","schemaVersion":1},{"analysisId":"id","output":{"summary":"summary"}}]
+  }
+}

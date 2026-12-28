@@ -3,7 +3,9 @@ namespace deck_forge
 priv struct Options {
     command: str = "", project: str = "", task: str = "", branch: str = "", target: str = "",
     state: str = "", id: str = "", plan: bool = false, confirm: str = "", loss: str = "",
-    dry: bool = false, json: bool = false
+    dry: bool = false, json: bool = false,
+    rpc: str = "", key: str = "", payload: str = "", observed: str = "",
+    until: u64 = 0, cursor: u64 = 0, limit: u64 = 50, revision: i64 = 0
 }
 
 priv fn response(flag: str) -> str {
@@ -85,6 +87,14 @@ priv fn project_rules(opts: Options, common: str) -> Rules needs { std.os.Libc, 
 
 priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved: Option<Rules>, observe: bool = false, sample: Option<Sample> = .None) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
     prepare(mut db, observe)?
+    if !opts.rpc.is_empty() {
+        let scoped = opts.clone()
+        scoped.payload = digest("${digest(common)}:${identity(common)?}:${opts.payload}")
+        return serve_local(mut db, scoped, common, observe, sample) catch {
+            Problem { wire, .. } => fail (local_failure(mut db, scoped, wire) ?? wire_error("UNKNOWN_OUTCOME")),
+            _ => fail (local_failure(mut db, scoped, "STORAGE") ?? wire_error("UNKNOWN_OUTCOME")),
+        }
+    }
     let statuses: Vec<Status> = []
     let chosen: Option<Work> = .None
     for stored in load_items(mut db)? {
@@ -97,7 +107,7 @@ priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved:
     }
     if opts.command == "status" || opts.command == "cleanup" {
         let .Some(item) = chosen else {
-            if opts.command == "status" && scalar(db.query("PRAGMA user_version")?) == 2 {
+            if opts.command == "status" && scalar(db.query("PRAGMA user_version")?) >= 2 {
                 let rows = db.query_params("SELECT action,reason FROM queue WHERE work_id=? AND action='prepare'", [value(opts.id)])?
                 if rows.len() == 1 {
                     return std.json.encode(QueueStatus { id: opts.id.clone(), action: field(rows.rows[0].vals[0])?, reason: field(rows.rows[0].vals[1])? })
@@ -109,7 +119,7 @@ priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved:
         return cleanup(mut db, item, opts)?
     }
     if opts.command == "list" { return std.json.encode(statuses) }
-    if opts.command == "overlaps" { return overlaps(statuses) }
+    if opts.command == "overlaps" { return std.json.encode(overlaps(statuses)) }
     let .Some(rules) = resolved else { fail usage() }
     let primary = branch_of(registrations(common)?[0])
     if opts.command == "conventions" { return std.json.encode(rules) }
@@ -141,35 +151,36 @@ priv fn run(opts: Options, measured: Option<Sample> = .None) -> str needs { std.
     check_ancestors(state)?
     let common = ""
     if !opts.project.is_empty() {
-        common = common_dir(opts.project)?
-        check_helpers(common)?
-        guard_location(state, common, registrations(common)?)?
+        common = common_dir(opts.project, opts.until)?
+        check_helpers(common, opts.until)?
+        guard_location(state, common, registrations(common, opts.until)?)?
     }
     let path = "$state/forge.db"
-    if !opts.id.is_empty() && !std.sys.Fs.exists(path)? { fail refused("State unavailable. Check --state-dir and work ID.") }
+    if opts.rpc.is_empty() && !opts.id.is_empty() && !std.sys.Fs.exists(path)? { fail refused("State unavailable. Check --state-dir and work ID.") }
     let exists = std.sys.Fs.exists(state)?
-    if exists { private_dir(state)? }
-    let resolved: Option<Rules> = if opts.command == "create" || opts.command == "conventions" {
+    if exists { private_dir(state, opts.until)? }
+    let resolved: Option<Rules> = if opts.rpc.is_empty() && (opts.command == "create" || opts.command == "conventions") {
         .Some(project_rules(opts, common)?)
     } else { .None }
     let reading = opts.command != "cleanup" && opts.command != "create"
-    if !exists && !opts.dry { private_dir(state)? }
-    if opts.dry || (reading && !std.sys.Fs.exists(path)?) {
+    if !exists && !opts.dry && (opts.rpc.is_empty() || !reading) { private_dir(state, opts.until)? }
+    if opts.dry || (reading && (!opts.rpc.is_empty() || !std.sys.Fs.exists(path)?)) {
         let db = if std.sys.Fs.exists(path)? { bsqlite.Database.open(path)? } else { bsqlite.Database.open_memory_rw()? }
         defer bsqlite.Database.close(move db)
-        return dispatch(mut db, opts, common, resolved, true)?
+        return dispatch(mut db, opts, common, resolved, true, measured)?
     }
     // The CLI parser never accepts a work ID on create.
     let sample: Option<Sample> = if opts.command == "create" && !opts.id.is_empty() {
         .Some(measured ?? measure(state))
     } else { .None }
-    std.sys.Fs.with_lock("$state/writer.lock", .Exclusive, || -> str {
+    let mode: std.os.FlockMode = if opts.rpc.is_empty() { .Exclusive } else { .ExclusiveNonBlocking }
+    std.sys.Fs.with_lock("$state/writer.lock", mode, || -> str {
         if std.sys.Fs.exists(path)? {
             let probe = bsqlite.Database.open(path)?
             defer bsqlite.Database.close(move probe)
             let version = scalar(probe.query("PRAGMA user_version")?)
-            if version > 2 || version < 0 { fail refused("Unknown schema. Check the Forge version.") }
-            if reading && version < 2 { return dispatch(mut probe, opts, common, resolved, true)? }
+            if version > 3 || version < 0 { fail refused("Unknown schema. Check the Forge version.") }
+            if reading && version < 3 { return dispatch(mut probe, opts, common, resolved, true)? }
         }
         let db = bsqlite.Database.open_rw(path)?
         defer bsqlite.Database.close(move db)
@@ -196,6 +207,11 @@ priv fn report(problem: Problem, json: bool) -> u8 needs { std.sys.Stdio } fails
 
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let args = std.os.args()
+    if !args.is_empty() && args[0] == "rpc" {
+        protocol(args) catch { _ => { std.sys.Stdio.eprintln("Forge protocol incompatible, invalid or interrupted. Mutation outcome unknown.")
+            return 4 } }
+        return 0
+    }
     let opts = if args.is_empty() { Options { command: "--help" } } else {
         parse(args) catch { e => return report(e, args.contains("--json"))? }
     }
@@ -205,7 +221,7 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs,
     }
     if opts.state.is_empty() { opts.state = default_state() catch { e => return report(e, opts.json)? } }
     let output = run(opts) catch {
-        Problem { code, message } => return report(Problem { code, message: message.clone() }, opts.json)?,
+        Problem { code, message, .. } => return report(Problem { code, message: message.clone() }, opts.json)?,
         std.sys.IoError { kind, .. } => return report(Problem { code: 4, message: "I/O error ($kind). Check paths, permissions, Git and file sizes." }, opts.json)?,
         e => return report(Problem { code: 4, message: "Database error (${bsqlite.error_text(e)}). Check state and reopen Forge." }, opts.json)?,
     }
