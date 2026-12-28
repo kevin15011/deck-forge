@@ -54,7 +54,7 @@ class Workflow:
         contract.frame(request)
         p.send(request)
         while True:
-            msg = p.receive()
+            msg = p.receive(300 if op == "run" else 10)
             if msg["id"] == request["id"]:
                 contract.frame(msg, op)
                 return github.ok(msg)
@@ -289,17 +289,21 @@ def preparations(f):
 
 def crash_tree(f, probe):
     w = Workflow(f)
-    w.step()
-    w.step()
+    # A loaded runner may defer admission. Reach the checkout step first.
+    for _ in range(6):
+        if w.state() == [("preparing", 1)]:
+            break
+        w.step()
+    assert w.state() == [("preparing", 1)], w.state()
     w.peer.close()
     w.binary = probe
     w.peer = w.connect()
     try:
-        w.step()
+        result = w.step()
     except AssertionError:
         assert w.peer.p.wait(timeout=3) == -9
     else:
-        raise AssertionError("expected worktree crash")
+        raise AssertionError(("expected worktree crash", w.state(), result))
     assert w.state() == [("preparing", 1)]
     w.peer = w.connect()
     w.step()

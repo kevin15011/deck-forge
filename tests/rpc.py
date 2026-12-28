@@ -29,8 +29,8 @@ class Peer:
         self.p.stdin.write(json.dumps(frame).encode() + b"\n")
         self.p.stdin.flush()
 
-    def receive(self):
-        if not select.select([self.p.stdout], [], [], 10)[0]:
+    def receive(self, timeout=10):
+        if not select.select([self.p.stdout], [], [], timeout)[0]:
             os.killpg(self.p.pid, signal.SIGKILL)
             self.p.wait()
             raise TimeoutError("outcome unknown")

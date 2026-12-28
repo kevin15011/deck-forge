@@ -72,6 +72,13 @@ sys.exit(code)
         if std.sys.Fs.exists("${opts.state}/budget") ?? false {
             Sample { taken: 0, busy: 0, memory: Space {}, disk: Space {} }
         } else { measure(opts.state, opts.until) }"""))
+    # Admission on a saturated runner would defer the checkout this case interrupts.
+    source = folder / "workflow.blood"
+    reading = "measure(flow.opts.state, flow.opts.until, flow.config.thresholds)"
+    text = source.read_text()
+    assert reading in text
+    source.write_text(text.replace(reading,
+        "Sample { taken: std.sys.Clock.wall().ns, busy: 1, memory: Space { available: 100, total: 100 }, disk: Space { available: 100, total: 100 } }"))
     source = folder / "automation.blood"
     source.write_text(source.read_text().replace("enqueue(mut db, Request", """
                     if !std.sys.Fs.exists("${opts.state}/short-scan")? { let _ = git(common, ["boundary"])? }
