@@ -61,11 +61,13 @@ sys.exit(code)
     if std.sys.Fs.exists("${ch.state}/client") ?? false {
         probe_client(mut ch) catch { _ => fail invalid() }
     }"""))
-    # Simulate a request with only the response reserve left after the sample.
-    source.write_text(source.read_text().replace("serve(mut ch, msg, end)?", """
-        let remaining = if std.sys.Fs.exists("${ch.state}/budget") ?? false { deadline(1) } else { end }
-        serve(mut ch, msg, remaining)?"""))
+    # Treat the optional-work reserve as already reached, without shortening the
+    # real deadline: a slow machine must not turn this case into a timeout.
     source = folder / "rpc.blood"
+    reserve = "let extra = opts.until.saturating_sub(750_000_000)"
+    text = source.read_text()
+    assert text.count(reserve) == 1
+    source.write_text(text.replace(reserve, """let extra = if std.sys.Fs.exists("${opts.state}/budget") ?? false { 0 } else { opts.until.saturating_sub(750_000_000) }"""))
     source.write_text(source.read_text().replace("measure(opts.state, opts.until)", """
         if std.sys.Fs.exists("${opts.state}/budget") ?? false {
             Sample { taken: 0, busy: 0, memory: Space {}, disk: Space {} }
