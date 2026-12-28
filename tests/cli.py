@@ -1,5 +1,6 @@
 """Real Git boundary tests. Every invocation has its own temporary state."""
 import concurrent.futures
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -230,7 +231,7 @@ def unmerged(f):
 def database(f):
     i = f.create()["id"]
     db = f.state / "forge.db"
-    with sqlite3.connect(db) as handle:
+    with closing(sqlite3.connect(db)) as handle:
         assert handle.execute("pragma integrity_check").fetchone() == ("ok",)
         assert handle.execute("pragma journal_mode").fetchone() == ("wal",)
         assert handle.execute("pragma user_version").fetchone() == (2,)
@@ -241,7 +242,7 @@ def database(f):
 
 
 def edit_record(f, work_id, update):
-    with sqlite3.connect(f.state / "forge.db") as db:
+    with closing(sqlite3.connect(f.state / "forge.db")) as db, db:
         data, = db.execute("select record from worktrees where id=?", (work_id,)).fetchone()
         record = json.loads(data)
         update(record)
