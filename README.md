@@ -11,6 +11,7 @@ Git with `check-attr --source` (tested with 2.43.0 on Linux). The lockfile pins 
 same Blood release. Make Blood and Clang available on PATH, then run
 
 ```sh
+blood pkg fetch
 blood check
 blood lint
 blood build -o deck-forge

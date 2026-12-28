@@ -62,6 +62,7 @@ jobs:
           tar -xzf "$archive"
           echo "$PWD" >> "$GITHUB_PATH"
 
+      - run: blood pkg fetch
       - run: blood check
       - run: blood lint
       - name: Run tests
