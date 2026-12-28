@@ -278,16 +278,16 @@ Preparation is attempted at most three times per item, with increasing delay. Af
 
 The first turn contains fixed Forge instructions, the validated plan, and the issue text marked as untrusted data. Forge composes it. The model never supplies it whole.
 
-While `working`, Forge reads the session and never sends a second turn in this slice:
+While `working`, Forge reads the session and never sends a second turn. Corrections use the separate path in section 7:
 
-- Completed with a new commit or uncommitted changes on the expected branch: `publishing`, where it stays until publication exists.
+- Completed with a new commit or uncommitted changes on the expected branch: `publishing`. The checks before the push then send uncommitted or empty work to `attention`.
 - Completed without changes, failed, cancelled, interrupted or unknown: `attention`.
 - Waiting for approval or user input: `waiting_user`. It returns to `working` when Deck reports that the wait is over.
 - A newer command that Forge did not send: Forge yields to the user and moves to `attention`.
 
 The slot is released only when Deck reports the execution stopped, whatever the state.
 
-`work.resume` is the explicit user continuation out of `attention`. From planning or preparation it resets the attempt counter and continues. From `working` it sends nothing: it starts following the session's latest command, which the user wrote in Deck. It is refused when there is no newer command.
+`work.resume` is the explicit user continuation out of `attention`. From planning or preparation it resets the attempt counter and continues. From publication it accepts the observed change for that exact candidate and sends nothing. From `working` it sends nothing: it starts following the session's latest command, which the user wrote in Deck. It is refused when there is no newer command.
 
 `issue.approve` admits an issue held only as `review_mention`. It repeats every other eligibility check and stores the IDs of the mentions the user accepted. A later mention holds the issue again.
 
@@ -303,7 +303,8 @@ Enabling again, or setting a new configuration, is the user's explicit authoriza
 |---|---|
 | Same configuration | Continue where it was. |
 | Different configuration, no worktree yet | Discard the plan and plan again. |
-| Different configuration, worktree or session already created, not executing | `attention`, "Configuration changed". `work.resume` accepts the existing worktree and session. |
+| Different configuration, worktree or session already created, not yet executed | `attention`, "Configuration changed". `work.resume` accepts the existing worktree and session. |
+| Different configuration, execution finished | Compare with the production snapshot, as described under Publication authorization in section 7. |
 | Different GitHub repository | `detached`, unless execution may be running. |
 | Executing, or an uncertain effect | Observe or resolve it first. |
 
@@ -401,29 +402,494 @@ One issue costs about one second of GitHub time. A scan skips issues already in 
 
 The automatic branch for issue N is `deck/issue-N-forge`.
 
-### Publication
+### Delivery slices and consent
 
-Forge owns narrowly defined Git publication operations. The agent prepares changes and reports validation evidence in Deck. Forge verifies branch identity, diff, allowed paths, secret checks, expected remote identity, template output and requested publication authority before pushing.
+Slice 7a publishes and stops at `monitoring` with an observable PR. Slice 7b adds evidence, corrections and readiness. Until 7b exists, a PR stays in `monitoring` and is never reported ready. 7a includes: commit ownership, publication authorization, fresh base, pre-push verification, publication, PR creation, PR lifecycle (`closed`, `merged`) and cleanup. 7b includes: evidence and readiness, correction, reviewer deadline, and the `ExpectedCheck`, `reviewers`, `allowNoChecks`, `reviewTimeoutMinutes` and `feedback` purpose changes.
 
-Use explicit remote/ref arguments, ordinary fast-forward publication, and a fresh head observation. Refuse divergence or unexpected changes. Create the PR toward the configured target using structured `gh api` input, with an opaque stable work marker and correct issue reference. Never enable merge or approval operations.
+Enabling automation authorizes, for that project: creating and updating Forge's own branches on GitHub, opening PRs, and up to three correction turns per PR with the chosen profile. The enablement screen and the protocol documentation must say so.
 
-For projects with mandatory hooks, use the explicitly approved project workflow. Discovery and unattended Git operations must avoid executing arbitrary repository-configured hooks or helpers without authorization. Git documents hook-path behavior in [git-config](https://git-scm.com/docs/git-config).
+### Commit ownership and preparation
 
-### CI and external review
+The initial and corrective session instructions must require the agent to implement, validate and commit its changes in the assigned worktree. Forge owns publication. The session must not push, create or modify a PR, change the target or alter publication policy.
 
-Track the current PR head, latest check runs, commit statuses, reviews, external review threads and configured expected reviewer identities. Reconcile against the current commit after every update. GitHub exposes [check runs](https://docs.github.com/en/rest/checks/runs) and [commit statuses](https://docs.github.com/en/rest/commits/statuses) as distinct sources.
+The session uses the project’s existing author identity, signing configuration and approved commit workflow. Forge must not invent an author, set a synthetic email, disable required signing, bypass commit hooks or use `git add -A`. The session stages explicit task paths and excludes approved copied files, credentials and unrelated changes.
 
-- Pending, missing required evidence, cancellation and infrastructure failure cannot produce `ready`.
-- Require successful applicable checks, with explicitly allowed neutral/skipped outcomes.
-- Require expected external reviewer completion or an explicit project decision that no such reviewer is expected.
-- Distinguish human comments and approval requests from configured automatic reviewers.
-- Revalidate actionable findings against the current diff before asking the same session to fix them.
-- Never automatically dismiss reviews, resolve threads, approve PRs, bypass checks or post learning comments.
-- Keep pending reviews visible. Notify after a configurable timeout, default 60 minutes. A timeout does not establish success.
+Resolve conventions independently at the pinned base using the existing `resolve` behavior.
 
-Default intervention budget is **three correction turns per PR, one per identical head/evidence fingerprint, and two consecutive attempts with the same normalized failure class**. Stop earlier on ambiguous requirements, protected changes, unavailable permissions, secrets, conflicting concurrent edits, missing progress or user intervention.
+1. Applicable repository rules, including scoped guidance and repository templates.
+2. Explicit Forge project settings.
+3. English Conventional Commits and safe defaults.
 
-`ready` means an open PR with the expected head and target, successful required validation and no outstanding actionable automated feedback. Human review and merging remain pending.
+The default commit subject uses an appropriate Conventional Commit type and an English task description. A correction defaults to `fix:`. Recognized literal commit templates are validated deterministically. Unstructured guidance remains guidance. Contradictions require attention.
+
+A completed, stopped execution enters `publishing` for verification, preserving slice 6’s existing transition. A dirty checkout, an empty change or a missing commit then enters `attention`. Forge must not send an extra automatic commit-only turn. The user can complete the work in the same session and explicitly resume it.
+
+Forge has no trusted list separating intended uncommitted changes from unrelated files, so it does not stage for the agent.
+
+### Publication authorization
+
+Capture the effective production configuration and issue digest when the initial turn is admitted. Keep this snapshot independent of later operational rebinding.
+
+Before each fetch, push, PR creation and corrective admission, Forge must validate the current Deck scope and policy revision, enabled state, repository and owner identities, issue identity and state, management label and complete authorization history. Apply the existing mention approval rules.
+
+Resolve outstanding effects against their original intent before rebinding.
+
+| Change observed after execution began | Required behavior |
+|---|---|
+| Disabled | Continue settlement and uncertain-effect reconciliation. Start no new publication or correction effect. |
+| Enabled again with the same configuration | Continue after fresh authorization. |
+| Interval, capacity, resource thresholds, expected checks, reviewer policy or review timeout changed | Rebind operational policy. Invalidate previous readiness evidence. |
+| PR title or body template changed | Use the current higher-priority resolved template before PR creation. Never rewrite an existing PR automatically. |
+| Commit or branch convention, approved copy paths, profile or profile revision changed | `attention`. Explicit resume accepts the existing result after revalidation. New turns still require the original compatible session binding. |
+| Target changed | `attention`. Resume requires explicit acceptance of the new target and verified ancestry from the produced base. An existing PR is never silently retargeted. |
+| Repository or owner identity changed | `detached` after settlement. Never publish existing work to the replacement repository. |
+| Issue closed, label removed or effective label authorization lost | `detached` after settlement. Preserve any published branch and PR. |
+| Issue title or body changed after initial admission | `attention`. Resume explicitly accepts the observed issue digest. Never silently discard or regenerate completed work. |
+| New unrelated PR association or unapproved mention | Hold publication. Preserve the existing association and mention rules. |
+| GitHub unavailable or incomplete | Defer without treating absence of evidence as authorization. |
+
+`work.resume` accepts a specific observed decision, including current configuration revision, issue digest and candidate head. It sends no turn. A changed observation invalidates the acceptance. For `secret_detected`, `unsupported_content` and `protected_path` it accepts the findings of that exact candidate head only. It cannot accept approved copied files in the history, bypass uncertain effects, execution settlement or correction budgets.
+
+Before the initial turn, any changed configuration with a checkout keeps going to `attention` as described in section 5. The narrower comparison applies only to already-produced work, against the production snapshot in `delivery`.
+
+### Fresh automatic base
+
+Validate the configured repository before preparing an automatic checkout. Obtain the exact target OID from GitHub and confirm it against `git ls-remote`.
+
+Use the controlled network Git invocation described below.
+
+```text
+git fetch --no-tags --no-recurse-submodules --no-write-fetch-head
+    --no-auto-maintenance --refmap= -- <canonical-url> refs/heads/<target>
+```
+
+The refspec has no destination. Verify the expected commit exists locally with `git cat-file -e <oid>^{commit}` and reobserve the target. If it moved during the operation, defer and fetch the new observation on a later call.
+
+Record the fetch intent before invoking Git. Recovery verifies the expected object and remote observation. Repeating a fetch after authoritative absence is safe under a fresh authorization check.
+
+Store the logical target branch separately from the pinned base OID. Create the worktree directly at that OID. Resolve conventions and copy eligibility at that revision. Pass the same OID to `session.create`.
+
+Automatic status and cleanup must use the recorded target observation and available commit object. They must not assume a corresponding local target branch is present or current. Manual worktree behavior remains unchanged.
+
+Fetch and checkout each consume the reconcile call's single slow-step allowance. Offline or incomplete GitHub evidence defers preparation under the existing retry and reservation-release rules. A missing target, conflicting identity or unsupported repository configuration requires attention.
+
+A normal target advance does not invalidate a task descended from its original base. Reobserve the target and invalidate readiness whenever it moves. A rewritten target that no longer contains the original base, a conflicting PR or an update requiring an automatic rebase or merge requires attention. Forge never automatically rebases, merges the target, force-updates history or invokes GitHub's update-branch operation.
+
+Git documents the destination-free refspec and `--no-write-fetch-head` behavior in [git-fetch](https://git-scm.com/docs/git-fetch).
+
+### Pre-push verification
+
+Run these checks in order, with bounded reads and a final authorization comparison immediately before the effect.
+
+1. Resolve pending effects. Confirm the followed Deck command completed successfully, is stopped and remains the latest command under the same contract.
+2. Verify the linked registration, physical path, common directory identity, administrative backlink, symbolic branch and lock state through `inspect`.
+3. Validate the exact automatic branch `deck/issue-N-forge`. Reject the configured target, default branch, protected names, unrelated branches and unauthorized branch-template overrides.
+4. Validate the repository transport configuration and remote binding.
+5. Read the current target, work branch and associated PRs. Confirm the expected base and remote head.
+6. Require a clean tracked index and worktree, no unexpected untracked files, no conflicts, hidden index flags, incomplete Git operations or unsupported submodules. Approved ignored copies may remain untracked and ignored.
+7. Prove ancestry from the pinned base to the candidate and from every previously published head to its successor. Require at least one new commit and a nonempty effective tree change. Reject merge commits in the unpublished range for v0.1.
+8. Enumerate every newly published commit, including intermediate changes later deleted or reverted. Inspect both sides of renames using NUL-delimited, rename-disabled Git output. Reject unsafe paths, unsupported modes, submodule entries and LFS pointers. Report changes to `.github/workflows/`, `.github/actions/` or `.gitmodules` as `protected_path`.
+9. Reject any approved copied path appearing in the index or unpublished history. Apply the original and current copy manifests. Never read or include the copied file as model evidence.
+10. Read newly introduced blobs and commit messages with external diff and text conversion disabled. Apply the bounded content and secret checks below.
+11. Resolve and validate publication templates. Recheck the exact local candidate, current remote OID, applicable authorization and session precedence. Commit the operation intent before spawning the child.
+
+**Initial v0.1 limits**, implemented as constants rather than user settings:
+
+| Boundary | Limit |
+|---|---:|
+| Unpublished commits | 50 |
+| Distinct changed paths | 200 |
+| Individual introduced blob | 4 MiB |
+| Total introduced blob bytes | 16 MiB |
+| Git capture per command | Existing 16 MiB |
+| Candidate verification | 30 seconds within the remaining reconcile deadline |
+
+Deduplicate blobs by OID. Check sizes before reading contents. Report binary, undecodable or oversized new content as `unsupported_content`. Preserve the checkout.
+
+The local secret check covers recognizable private-key headers, credential-bearing URLs, known token prefixes and sensitive filenames such as environment credential files, private keys and credential stores. Inspect commit messages and rendered publication text as well as blobs. Do not guess from generic `password =` assignments. Report the path, commit and rule. Never persist a match value or raw rejected content.
+
+This is a conservative accidental-disclosure check. It cannot establish that arbitrary data is secret-free, detect all encoded credentials or establish the intent of every committed file. Do not advertise it as comprehensive secret scanning. Existing repository protections remain applicable.
+
+Deterministic policy failures enter `attention`. Network failures, rate limits and temporary Git observation failures defer. Reuse the existing three-read escalation for repeated local verification failures. A changed head or identity is a conflict that requires attention immediately.
+
+### Network Git and publication
+
+Use GitHub.com HTTPS for automatic network Git operations in v0.1.
+
+Require a single configured `origin` identifying the approved repository. Accept canonical HTTPS, standard GitHub SSH forms, and an SSH host alias (a host without a dot, such as `github-personal`) whose path is exactly the verified `owner/repository`. The locator is a consistency check, never a destination: construct the outbound HTTPS URL from the verified GitHub owner and repository. Reject any other host, differing push URLs, multiple destinations, credentials in URLs, custom ports, redirects, forks targeting another repository and mismatched immutable IDs.
+
+An explicitly configured repository that is itself a fork may publish only within that same repository. Cross-repository PRs are outside this slice.
+
+Inspect local configuration without enabling includes. Reject URL rewrite rules, conditional configuration, alternate credential or transport commands, repository-provided HTTP headers, proxies or TLS overrides, external filters, and other settings that can redirect execution or alter authentication. Retain the existing complete-repository and helper checks.
+
+Use the existing hardened Git arguments and environment, with a separate narrow network policy.
+
+- Absolute trusted Git and `gh` executables.
+- `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `GH_PROMPT_DISABLED=1`, `GIT_ALLOW_PROTOCOL=https`.
+- No inherited Git configuration injection, askpass, SSH command, trace or protocol descriptors.
+- Reset `credential.helper` before supplying the fixed trusted absolute `gh auth git-credential` helper. Use the existing approved `gh` credential environment. No credentials in arguments, URLs, diagnostic text or persistent attempts.
+- Disable HTTP redirects and tag following. Retain disabled replacement objects, external hooks, submodule recursion and automatic maintenance.
+
+Git credential helpers can be interpreted by a shell. Restrict the helper to a host-approved literal executable path and fixed arguments. Never concatenate repository-derived text. See [gitcredentials](https://git-scm.com/docs/gitcredentials) and [git-config](https://git-scm.com/docs/git-config).
+
+**Hook policy.** Discovery and unattended operations retain `core.hooksPath=/dev/null`. Forge never runs a project hook. Resolve the effective hooks directory for the worktree. If it holds a pre-push hook, stop with `hook_required` before pushing, unless the approved configuration sets `skipPushHooks`. That setting defaults to false, is part of the approved project settings and means the project relies on CI instead of the local hook. A custom `core.hooksPath` without a pre-push hook does not stop publication. Otherwise the user can push the exact candidate through the project's own workflow and resume against the resulting remote head.
+
+Observe exact remote refs using the canonical URL.
+
+```text
+git ls-remote --refs -- <canonical-url>
+    refs/heads/<target> refs/heads/<branch>
+```
+
+For the first push, require remote branch absence. For a correction, require the last confirmed Forge-published OID and prove that it is an ancestor of the candidate.
+
+```text
+git push --porcelain --no-follow-tags --recurse-submodules=no
+    --force-with-lease=refs/heads/<branch>:<expected-oid>
+    -- <canonical-url> <candidate-oid>:refs/heads/<branch>
+```
+
+An empty expected OID means the branch must not exist. The exact lease is a compare-and-swap guard against a concurrent writer. Forge must independently prove fast-forward ancestry before using it. Never use `--force`, a `+` push refspec, an implicit lease or a tracking-branch-derived expectation.
+
+A plain fast-forward push alone permits another writer's intermediate descendant to be overwritten by a further descendant. The explicit lease detects that change. Git documents the exact expected-value form in [git-push](https://git-scm.com/docs/git-push).
+
+Use at most 60 seconds for fetch or push, five seconds for remote observations and the remaining outer deadline as a stricter bound.
+
+After every result, including failure or timeout, observe the exact remote ref.
+
+| Observed remote state | Recovery |
+|---|---|
+| Intended candidate OID | Confirm the attempt and proceed. |
+| Previous OID or absent as expected before the effect | Keep the attempt unresolved until the child is settled and a fresh observation confirms absence of application. Retry only under the same guarded expectation and current authorization. |
+| Any other OID, or deletion of a previously confirmed branch | `attention` with `remote_head_changed`. |
+| Unavailable observation | Retain the intent and defer. |
+
+A user push yields control even if it is a fast-forward. Forge never adopts a changed remote head as its own automatically.
+
+### PR creation and association
+
+Use the existing `gh api graphql` transport, the next-generation global ID header and one allowlisted mutation.
+
+```text
+gh api graphql --hostname github.com --method POST
+    -H "X-Github-Next-Global-ID: 1" --input -
+```
+
+Supply a structured JSON envelope through a private child stdin pipe. The mutation is `createPullRequest(input: $input)`. Its input contains:
+
+```json
+{
+  "repositoryId": "<approved-repository-node-id>",
+  "headRepositoryId": "<same-repository-node-id>",
+  "headRefName": "<automatic-branch>",
+  "baseRefName": "<configured-target>",
+  "title": "<validated-title>",
+  "body": "<validated-body>",
+  "draft": false,
+  "maintainerCanModify": false,
+  "clientMutationId": "<stable-pr-key>"
+}
+```
+
+Use the returned PR identity as a receipt followed by an authoritative read. Treat `clientMutationId` as correlation only. GitHub does not provide the required transactional exactly-once guarantee.
+
+Without a title template, the title is the subject of the first unpublished commit. Without a body template, the body is a short summary listing the commit subjects and stating that Forge has not verified test results, followed by the repository PR template unfilled when the pinned base has exactly one. Several repository templates are ignored rather than guessed. Configuration templates take the place of these defaults. Support literal `{task}` (that commit subject), `{issue}`, `{number}`, `{branch}`, `{target}` and `{workId}` substitutions without evaluation or recursive expansion. Escape untrusted substitutions and reject control characters, invalid title lines, closing keywords for other issues and injected work markers. The issue text is never copied into the PR.
+
+Bound the rendered title to 200 UTF-8 bytes and body to 32 KiB. Include only truthful validation information. If no machine-verifiable test result exists, leave that section for human review.
+
+Append a deterministic footer containing the issue reference and a random, work-specific marker persisted before creation.
+
+```text
+Closes #42
+
+<!-- deck-forge:v1:<opaque-marker> -->
+```
+
+Use `Refs #42` for non-default targets. GitHub only interprets closing keywords against the default branch, as documented in [Linking a pull request to an issue](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue).
+
+Before creation and after an uncertain reply, enumerate `repository.pullRequests(headRefName: ..., states: [OPEN,CLOSED,MERGED])` across all pages. Match repository IDs, branch, target, marker, issue reference and intended head. Confirm author identity against the authenticated publication actor. A marker alone grants no authority.
+
+- One exact match is adopted, including a PR closed or merged before recovery.
+- Any unrelated PR on the branch, conflicting linkage or multiple possible matches requires attention.
+- An incomplete lookup defers.
+- A lost creation result followed by an empty lookup remains uncertain. Repeat bounded reads and escalate to `pr_outcome_unknown` after three complete empty observations. Never issue another automatic creation mutation for that uncertain attempt. An explicit `work.resume` after `pr_outcome_unknown` repeats the lookup and, if it is complete and empty, permits one new attempt.
+- Only a definite, authoritative rejection with no created PR permits a fresh attempt under renewed preconditions.
+
+Once a PR is recorded, query it by immutable ID. Extend `recheck_issue` to exempt only that verified PR from the existing associated-PR and cross-reference exclusion. Preserve all unrelated associations and approved-mention checks. Inspect both endpoints of connected events by ID.
+
+The [GitHub GraphQL schema](https://github.com/octokit/graphql-schema/blob/main/schema.graphql) exposes the required mutation and input fields. The [GitHub CLI API manual](https://cli.github.com/manual/gh_api) documents structured input through stdin.
+
+### Evidence and readiness
+
+Use named, read-only GraphQL queries with variables and the existing authenticated `gh` transport. Each observation is bound to one repository ID, PR ID, head OID and current target OID.
+
+| Evidence | Required reads |
+|---|---|
+| PR identity and lifecycle | `PullRequest.id`, `number`, `state`, `merged`, `isDraft`, head/base repository IDs, ref names and OIDs, `mergeable`, `mergeStateStatus`, `reviewDecision`, `updatedAt`, `potentialMergeCommit`. |
+| Required checks | Target `Ref.branchProtectionRule`, applicable `Ref.rules`, `RequiredStatusChecksParameters.requiredStatusChecks`, strictness and available `Ref.refUpdateRule` contexts. |
+| Checks and statuses | Exact commit `statusCheckRollup.contexts`, with `CheckRun` and `StatusContext` fragments, `isRequired(pullRequestId:)`, status, conclusion, source identity, timestamps and commit association. |
+| Reviews | `reviews` with review ID, author type and ID, state, commit OID, submitted time and updated time. |
+| Threads | `reviewThreads` with ID, resolved/outdated state, path and line, and paginated comments including author, commit and review identity. |
+| Conversation | PR `comments` with IDs, author identities, timestamps and bounded text. |
+| Failure details | Bounded check annotations, title and summary for failed candidates. Never fetch job logs or follow external URLs automatically. |
+
+Read both the exact PR head and applicable test merge commit. GitHub documents that required checks may be evaluated against a test merge commit, and that a status and a check sharing a required name may both need to succeed in [Troubleshooting required status checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
+
+Use 100-node pages. Require cursor progress, consistent totals, unique IDs and complete nested pagination. Reject partial GraphQL errors and missing fields required to determine policy. Keep existing five-second, 4 MiB per-call limits. Limit a PR observation to 30 calls, 60 seconds and 16 MiB aggregate decoded evidence. Limit each connection to 1,000 nodes. Exceeding a bound produces incomplete evidence and a visible reason. Never infer success from a truncated response.
+
+Read the PR identity and head again after pagination. Discard the observation on change.
+
+#### Check interpretation
+
+Configured expected checks are additive to discovered protection requirements and observed check/status contexts.
+
+- A required name without an application constraint must match every applicable source sharing that name.
+- A required application must match the source application identity.
+- Compare protection-rule application IDs using their documented identity domain. Never compare numeric integration IDs directly with GraphQL node IDs.
+- Preserve distinct check-run and commit-status sources. An ambiguous latest result remains pending.
+- Only a completed `SUCCESS` check run or a `SUCCESS` status counts by default.
+- `NEUTRAL` and `SKIPPED` count only with an explicit matching configuration exception.
+- Pending, missing, cancelled, stale, timed-out, startup-failed, infrastructure-failed and unknown results cannot count as success. Infrastructure failures require attention or a later observation, never an automatic code correction based solely on the conclusion.
+- A failed check without enough diagnostic evidence remains visible and cannot trigger speculative edits.
+
+Require a complete observation of the current PR and applicable commit evidence. An unresolved mergeability result remains pending. A conflict requires attention.
+
+A project with no configured checks and no discovered checks stays pending unless the project explicitly allows a check-free PR. Even then, require two consistent complete observations at least 60 seconds apart after publication or the latest head change. A later check revokes readiness immediately. Explicitly expected checks never time out into success.
+
+#### Reviewer interpretation
+
+Use immutable GraphQL `Bot` node IDs for configured automated reviewers. Verify each ID at enablement. A `User` identity is human for automatic-remediation purposes. Do not infer bots from login suffixes, display names or comment text. An application identity used for checks is distinct from the reviewer bot identity.
+
+An expected reviewer completes through a submitted, current-head review with a conclusive result. `APPROVED` qualifies. `COMMENTED` qualifies only after its current findings have been classified and no actionable finding remains. `CHANGES_REQUESTED`, dismissed, pending, stale or missing reviews do not qualify.
+
+An ordinary issue comment without a reliable head association cannot certify reviewer completion. A bot integration that supplies only such comments needs a future explicit completion contract. In v0.1 surface that limitation.
+
+Resolved or outdated threads do not trigger corrections. A remaining current automated finding must be revalidated against the current diff. Human change requests and unresolved current human threads require attention. Human approval requests alone remain visible and do not prevent a PR being ready for human review.
+
+An explicitly empty reviewer list means no external automated reviewer is expected. Require that choice during project enablement.
+
+Start the reviewer deadline on confirmed PR creation and restart it on every confirmed new head. Default to 60 minutes. Notify once per head after the deadline, continue monitoring and preserve pending status.
+
+#### Evidence fingerprint
+
+Build a typed, canonical representation over:
+
+- PR identity, current head, target OID and applicable test merge OID.
+- Sorted effective check requirements and reviewer IDs.
+- Sorted current check/status identities, source identities, outcomes and relevant commit IDs.
+- Current review, thread and comment identities, dispositions, commit associations and content digests.
+- The validated actionable finding set.
+
+Use the existing BLAKE3 digest helper over deterministic JSON. Exclude polling times, pagination cursors, display names, unrelated text and ordering differences. Store a separate actionable-evidence digest for correction deduplication. A newly completed unrelated successful check must not create another corrective turn for the same findings.
+
+### Correction coordinator
+
+Extend the existing `model.analyze` operation with `purpose: "feedback"` and retain schema version 1.
+
+Supply a JSON string containing a bounded `untrustedFeedback` object with the current PR/head, changed path inventory, normalized failure records, review excerpts and synthetic evidence IDs. The coordinator receives no tools, credential material, raw logs, repository control or publication authority.
+
+| Input limit | Value |
+|---|---:|
+| Encoded coordinator input | 32 KiB |
+| Candidate findings | 32 |
+| Individual textual excerpt | 1,024 UTF-8 bytes |
+| Combined review and CI excerpts | 16 KiB |
+| Changed path inventory | 200 paths |
+| Analysis output | Existing 24,576-byte limit |
+| Session instructions | Existing 65,536-byte limit |
+
+Strip terminal controls and reject recognizable secrets before model invocation. A truncated excerpt may help classification but cannot establish complete evidence. Unsupported or ambiguous high-impact changes require attention.
+
+Reuse `Analysis` with purpose-specific validation.
+
+- `fix` requires nonempty instructions, acceptance criteria and evidence IDs belonging to the current candidate set. Every proposed path must be safe and within the validated scope.
+- `wait` defers without sending a turn.
+- `ask_user` or `needsUser:true` requires attention.
+- `proceed` means no actionable automated finding only for fully classified evidence. It cannot override failed checks, human intervention or deterministic readiness requirements.
+- Require `priority:0` and empty dependencies. Reject unknown fields, invented evidence IDs, requests for executable commands or policy changes.
+
+Persist the analysis key and input digest before invocation. Rely on Deck's key-and-payload deduplication for an uncertain model reply. Reuse the existing three-attempt transient analysis policy, independent of correction turns.
+
+Store the validated classification, evidence IDs and bounded corrective proposal. Do not store the assembled prompt or raw evidence.
+
+Before sending, repeat the issue, PR, head, session, resource and evidence checks. Reject stale findings. Compose fixed instructions requiring the original session to inspect the current diff, verify the finding, make the smallest necessary correction, validate and commit. Include the selected evidence and proposal as untrusted data. Leave all GitHub operations to Forge.
+
+Use a compact operation key:
+
+```text
+turn:<work-id>:fix:<blake3(head-oid + canonical-actionable-evidence)>
+```
+
+The full typed tuple is bound in the attempt digest. This avoids exceeding protocol v1’s 128-byte ID limit with a literal head and full digest.
+
+#### Budgets
+
+Count a correction only when Deck confirms durable admission. Reserve the possible charge while admission is uncertain. Never charge model classification, resource deferrals or proven non-admission.
+
+- At most three admitted corrections per PR.
+- At most one admission for the same head and actionable-evidence fingerprint.
+- At most two consecutive admitted corrections for the same normalized failure class.
+
+Normalize failures deterministically. Use check kind, stable source identity and normalized check context for CI. Use reviewer ID, finding category and canonical affected path for review findings. Remove volatile run IDs, timestamps, attempt counters and line numbers. For multiple findings use a sorted, deduplicated class set. Track recurrence per class across consecutive turns so adding a second finding cannot reset the first.
+
+A completed correction without a new nonempty commit, repeated unchanged findings without progress, exhausted budget, uncertain authority or a protected change enters `attention`.
+
+A correction admission requires the original session and contract revision, an unchanged latest command, no queued user input, `canSubmit`, a proven stopped previous attempt, dependency readiness, appropriate resource measurements and a reserved global/project slot. Call `session.send` with `kind:"followup"` and the exact prior command ID.
+
+A newer user command, changed session contract or unexpected remote push yields control immediately. Never generate a replacement turn for an interrupted command. Preserve the original session and partial work.
+
+### States, polling and cleanup
+
+| State | Behavior |
+|---|---|
+| `publishing` | Verify the candidate, reconcile or push, then reconcile or create the PR. A correction reuses the existing PR. |
+| `monitoring` | Observe current evidence. Transition to `fix_queued`, `ready`, `attention`, `closed` or `merged`. |
+| `fix_queued` | Retain validated candidate evidence without holding an idle slot. Return to monitoring if the evidence changes. Reserve capacity immediately before admission. |
+| `fixing` | Follow the exact corrective command. On successful stop verify progress and enter `publishing`. |
+| `waiting_user` | Preserve the prior executing state and reservation until Deck establishes settlement. |
+| `ready` | Continue lifecycle and evidence polling. Revoke readiness on incomplete or changed evidence. |
+| `attention` | Preserve work and exceptional holds. Continue only necessary settlement and outstanding-effect reconciliation. |
+| `closed`, `merged` | Stop automation and preserve the permanent issue association. Allow safe cleanup. |
+
+Extend `ledger.transition` for terminal observations from all PR-bearing states, `fix_queued → monitoring/attention`, `ready → attention`, and authorized continuation from publication holds. A PR closed during execution does not release the slot until Deck proves settlement.
+
+After settlement, read a known PR's terminal lifecycle before processing issue closure caused by its merge. An independently closed issue or removed label with an open PR detaches automatic management without altering the PR.
+
+The reconcile driver:
+
+1. Resolves outstanding attempts and observes all unsettled sessions.
+2. Refreshes current configuration bindings.
+3. Continues incomplete publication work.
+4. Observes at most one due PR, ordered by due time and last observation.
+5. Advances corrective or initial work under the existing fairness and admission policy.
+6. Performs at most one slow step across fetch, checkout, push, PR creation, full evidence collection or coordinator invocation.
+
+Bounded identity reads, session observations and submission receipts remain ordinary steps. Never hold the ledger writer or a database transaction across network calls.
+
+Use `workflow.due` for scheduling.
+
+| Condition | Next observation |
+|---|---:|
+| Immediately actionable local continuation | Existing one-second minimum |
+| Pending checks or reviewer | 60 seconds |
+| Ready PR | 5 minutes |
+| Temporary evidence failure | Existing increasing 30-second to five-minute deferral |
+| Reviewer deadline sooner than normal poll | Deadline |
+| Disabled, no unsettled effect or execution | No automation wake |
+
+Return the earliest eligible `nextWakeAt` in UTC milliseconds. Keep monitoring separate from issue-scan intervals. Remove `feedback` from the unreleased trigger grammar. Deck uses `reconcile` for all advancement.
+
+Notifications use existing `run.actions` plus durable `work.inspect` details. Emit a reviewer timeout notification once per head. Keep the pending condition visible on subsequent inspections.
+
+**Cleanup.** Extend cleanup guards to all open publication and correction attempts. Bind confirmed PR identity, lifecycle and head to the cleanup plan digest. Reobserve the association before applying cleanup. A closed, unmerged PR retains its local branch. A squash merge without provable ancestry also retains its branch. Preserve the current branch-retention policy and explicit discard confirmation. Successful terminal cleanup transitions to `cleaned`. Explicit cleanup of unpublished idle work remains a detach operation.
+
+**Dry-run.** Slice 7 keeps dry-run reconciliation `UNSUPPORTED`. Slice 8 defines its preview.
+
+### Protocol changes
+
+Keep protocol major 1, existing RPC names, error envelope and limits.
+
+| Shape | Change |
+|---|---|
+| `Config.expectedChecks?` | Array of `ExpectedCheck` objects instead of strings. Maximum 32 unique identities. |
+| `ExpectedCheck` | `{context:text, kind:"check" \| "status" \| "either", appId?:id, allowNeutral?:bool, allowSkipped?:bool}`. Defaults are strict. Application constraints apply to checks. |
+| `Config.reviewers` | Required array of up to 32 unique immutable GraphQL Bot IDs. Empty explicitly selects no automated reviewer. |
+| `Config.skipPushHooks?` | Boolean, default `false`. Allows publishing without running a local pre-push hook. |
+| `Config.allowNoChecks?` | Boolean, default `false`. Supports repositories with genuinely no checks. |
+| `Config.reviewTimeoutMinutes?` | Positive integer, 5–1440, default 60. |
+| `model.analyze.purpose` | Add `feedback`. |
+| `run.trigger` | `manual \| scheduled \| reconcile`. |
+| `work.resume` | Add `expectedRevision:positive` and optional `observedDigest:digest`. Require the digest for changed-work acceptance. |
+| `work.inspect` | Add optional `pr:PullRequestStatus`, `observedDigest?:digest` and resolved convention source information. |
+| `Status.pr` | Populate the existing nullable PR ID in status and inspection. |
+
+`PullRequestStatus`:
+
+```text
+{
+  id, number, url, state, headOid, target, targetOid,
+  observedAt, evidenceState, pendingChecks, failedChecks,
+  pendingReviewers, actionableFindings, correctionCount,
+  reviewerDeadlineAt?, notifiedAt?, detail?
+}
+```
+
+`evidenceState` is `unknown | pending | failed | actionable | satisfied | incomplete`. Counts are nonnegative integers. Times use UTC milliseconds. PR URLs must be derived from verified identity.
+
+No new RPC operation is needed. `operation.get` already supports `session.send` recovery. Extend its implementation to use the actual pending follow-up key.
+
+Use existing top-level error codes. Add bounded action reasons and detail codes.
+
+| Action reason | Representative detail codes |
+|---|---|
+| `publishing` | `fetch_target`, `verify_candidate`, `push_pending`, `pr_pending` |
+| `monitoring` | `checks_pending`, `checks_missing`, `review_pending`, `mergeability_unknown` |
+| `review_timeout` | `expected_reviewer_missing` |
+| `fix_queued` | `ci_failure`, `automated_review`, `capacity`, `resources` |
+| `ready` | `evidence_satisfied` |
+| `deferred` | `incomplete_evidence`, `remote_unavailable`, `rate_limited`, `target_moved` |
+| `attention` | `dirty_checkout`, `no_commit`, `empty_diff`, `unsafe_path`, `secret_detected`, `unsupported_content`, `protected_path`, `copied_file`, `hook_required`, `signing_required`, `remote_identity`, `remote_head_changed`, `pr_conflict`, `pr_outcome_unknown`, `issue_changed`, `configuration_changed`, `target_diverged`, `merge_conflict`, `human_feedback`, `session_changed`, `correction_limit`, `repeated_failure`, `no_progress` |
+| `detached` | Existing authorization-loss reasons |
+| `closed`, `merged` | `remote_finalized` |
+
+Keep raw GitHub text, commands, secrets and rejected contents out of diagnostics.
+
+### Schema 6: delivery
+
+Append one migration. Preserve the original serialized `Work` shape and all existing attempts and receipts.
+
+Add one `delivery` table keyed by `issues.work_id`. A delivery record begins when automatic preparation first requires a remote base. It represents both unpublished and published work.
+
+| Column | Type and constraint |
+|---|---|
+| `work_id` | TEXT PRIMARY KEY REFERENCES issues(work_id) |
+| `production_config` | TEXT NOT NULL DEFAULT `''` |
+| `production_issue` | TEXT NOT NULL DEFAULT `''` |
+| `accepted_digest` | TEXT NOT NULL DEFAULT `''` |
+| `target_oid` | TEXT NOT NULL DEFAULT `''` |
+| `candidate_oid` | TEXT NOT NULL DEFAULT `''` |
+| `published_oid` | TEXT NOT NULL DEFAULT `''` |
+| `marker` | TEXT UNIQUE, nullable until preparation |
+| `pr_id` | TEXT UNIQUE, nullable until association |
+| `pr_number` | INTEGER, nullable, positive when present |
+| `pr_state` | TEXT NOT NULL DEFAULT `''` |
+| `evidence_digest` | TEXT NOT NULL DEFAULT `''` |
+| `evidence_summary` | TEXT NOT NULL DEFAULT `'{}'` |
+| `observed` | INTEGER NOT NULL DEFAULT 0 |
+| `review_due` | INTEGER NOT NULL DEFAULT 0 |
+| `notified` | INTEGER NOT NULL DEFAULT 0 |
+| `fix_digest` | TEXT NOT NULL DEFAULT `''` |
+| `fix_proposal` | TEXT NOT NULL DEFAULT `''` |
+| `fix_analysis_key` | TEXT NOT NULL DEFAULT `''` |
+| `fix_failures` | INTEGER NOT NULL DEFAULT 0 |
+| `corrections` | INTEGER NOT NULL DEFAULT 0 CHECK between 0 and 3 |
+| `last_classes` | TEXT NOT NULL DEFAULT `'{}'` |
+
+Use the existing internal nanosecond timestamps. Keep evidence summaries bounded to 16 KiB and corrective proposals within the existing validated analysis limit.
+
+No separate feedback-event table is necessary for v0.1. Durable correction attempts preserve admitted fingerprints and recurrence history. `workflow.due`, `workflow.command`, `workflow.stopped` and the existing resource reservations remain authoritative.
+
+#### Attempt kinds
+
+| Kind | Key | Expected observation |
+|---|---|---|
+| `git.fetch` | `fetch:<work>:<target-oid>` | Repository, exact target ref and OID |
+| `git.push` | `publish:<work>:<candidate-oid>` | Repository, exact ref, prior OID or absence, candidate OID, authorization digest |
+| `github.pr.create` | `pr:<work>` | Repository, actor, branch, base, candidate, marker, issue reference and rendered-payload digest |
+| `session.send` | `turn:<work>:fix:<digest>` | Existing bound admission digest, with exact head and evidence recorded in delivery |
+| Feedback analysis | Existing analysis-key pattern | Stable request digest and classification retry state |
+
+For external Git and GitHub attempts, use the existing `attempts.expected` TEXT column for canonical bounded typed JSON containing only reconciliation metadata and payload digests. Continue using the existing payload digest for Deck sends. Commit outcomes with the corresponding delivery and state updates.
+
+For corrections, insert the unknown admission and reserve the slot atomically. On a confirmed receipt, update the followed command, settlement flag, counts and class history in one transaction. A replayed receipt must never increment a counter twice.
+
+**Migration handling.** Migration 6 disables automation in every existing configuration, because enablement now also authorizes publication. Backfill delivery rows for existing automatic work without changing source identities. Work already in `publishing` needs explicit acceptance through `work.resume`. Migrations are append-only, so 7b adds its columns and the configuration changes in its own migration if 7a has been merged first.
+
+Update schema guards in `state.blood`, `main.blood` and `automation.blood`. Keep read-only access to older versions free of migration.
+
+### Permanent prohibitions
+
+Never approve or merge a PR, enable auto-merge, dismiss reviews, resolve threads, bypass checks or post learning comments. `ready` means an open PR with the expected head and target, successful required validation and no outstanding actionable automated feedback. Human review and merging remain pending.
 
 ## 8. Resource scheduling
 
