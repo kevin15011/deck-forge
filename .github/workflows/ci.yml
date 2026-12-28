@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+            sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+          - runner: macos-26
+            target: macos-arm64
+            sha256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Clang 18
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+
+      - name: Verify host tools and system Git
+        run: |
+          uname -sm
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            sw_vers
+            xcode-select -p
+            xcrun --find clang
+          fi
+          clang --version
+          python3 --version
+          /usr/bin/git --version
+          /usr/bin/git check-attr --source=HEAD -a -- README.md
+
+      - name: Install Blood 0.0.25
+        run: |
+          cd "$(mktemp -d "$RUNNER_TEMP/blood.XXXXXXXX")"
+          archive=blood-0.0.25-${{ matrix.target }}.tar.gz
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v0.0.25/$archive"
+          echo "${{ matrix.sha256 }}  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive"
+          echo "$PWD" >> "$GITHUB_PATH"
+
+      - run: blood check
+      - run: blood lint
+      - name: Run tests
+        run: |
+          export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
+          ./tests/run
