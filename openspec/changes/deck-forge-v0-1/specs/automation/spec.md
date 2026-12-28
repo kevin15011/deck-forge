@@ -26,6 +26,16 @@ Forge SHALL respect global and per-project limits and CPU, memory and disk thres
 - **WHEN** one slot is released
 - **THEN** exactly one eligible work item starts
 
+#### Scenario: Work stops before any session starts
+- **GIVEN** an admitted item whose preparation fails or is abandoned
+- **WHEN** Forge records that result
+- **THEN** its slot is released
+
+#### Scenario: Detached while a session may be running
+- **GIVEN** an admitted item that is detached
+- **WHEN** its execution is not confirmed finished
+- **THEN** its slot stays in use until the execution is settled
+
 ### Requirement: Crash recovery (RC-01)
 Forge SHALL record intent before each external effect and reconcile the observed result before continuing.
 
@@ -33,6 +43,16 @@ Forge SHALL record intent before each external effect and reconcile the observed
 - **GIVEN** Forge exits after creating a worktree or PR but before recording it
 - **WHEN** it runs again
 - **THEN** it adopts the exact existing result without repeating the effect
+
+#### Scenario: Effect that never happened
+- **GIVEN** a recorded intent whose effect is proven absent
+- **WHEN** Forge runs again
+- **THEN** only the automation path may retry it, and only for automatic work; manual work stays visible and can be cleared
+
+#### Scenario: Result that cannot be observed
+- **GIVEN** a repository that is temporarily unavailable
+- **WHEN** Forge tries to reconcile an intent
+- **THEN** the intent stays open for a later attempt; only an observed mismatch or an incomplete copy is held for the user
 
 ### Requirement: Bounded model authority (AI-01)
 Model output SHALL be validated against a strict schema and SHALL NOT supply commands, authorization or policy.

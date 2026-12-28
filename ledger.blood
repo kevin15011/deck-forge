@@ -1,0 +1,162 @@
+namespace deck_forge
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Discovered, Queued, Preparing, WorkspaceReady, SessionReady, Working, WaitingUser,
+    Publishing, Monitoring, FixQueued, Fixing, Ready, Attention, Closed, Merged,
+    Excluded, Detached, Cleaned
+}
+
+priv fn stages() -> Vec<Stage> {
+    [.Discovered, .Queued, .Preparing, .WorkspaceReady, .SessionReady, .Working, .WaitingUser,
+        .Publishing, .Monitoring, .FixQueued, .Fixing, .Ready, .Attention, .Closed, .Merged,
+        .Excluded, .Detached, .Cleaned]
+}
+
+priv fn stage_name(stage: Stage) -> str {
+    match stage {
+        .Discovered => "discovered", .Queued => "queued", .Preparing => "preparing",
+        .WorkspaceReady => "workspace_ready", .SessionReady => "session_ready",
+        .Working => "working", .WaitingUser => "waiting_user", .Publishing => "publishing",
+        .Monitoring => "monitoring", .FixQueued => "fix_queued", .Fixing => "fixing",
+        .Ready => "ready", .Attention => "attention", .Closed => "closed", .Merged => "merged",
+        .Excluded => "excluded", .Detached => "detached", .Cleaned => "cleaned",
+    }
+}
+
+priv fn transition(old: Stage, next: Stage, previous: str, resolved: bool) -> bool {
+    if old == next { return false }
+    match old {
+        .Excluded | .Detached | .Cleaned => return false,
+        .Closed | .Merged => return next == .Cleaned,
+        _ => (),
+    }
+    if next == .Detached { return true }
+    match old {
+        .Discovered => next == .Queued || next == .Excluded || next == .Attention,
+        .Queued => next == .Preparing,
+        .Preparing => next == .WorkspaceReady || next == .Attention,
+        .WorkspaceReady => next == .SessionReady,
+        .SessionReady => next == .Working,
+        .Working | .Fixing => next == .Publishing || next == .WaitingUser || next == .Attention,
+        .WaitingUser => resolved && previous == stage_name(next) && (next == .Working || next == .Fixing),
+        .Publishing => next == .Monitoring || next == .Attention,
+        .Monitoring => next == .FixQueued || next == .Ready || next == .Closed || next == .Merged || next == .Attention,
+        .FixQueued => next == .Fixing,
+        .Ready => next == .Monitoring || next == .Closed || next == .Merged,
+        .Attention => resolved && previous == stage_name(next),
+        _ => false,
+    }
+}
+
+priv fn value(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn field(v: bsqlite.OwnedVal) -> str fails { Problem } {
+    if v is .Text(bytes) { return bytes.to_str() catch { _ => fail refused("Invalid ledger text.") } }
+    fail refused("Invalid ledger field.")
+}
+
+// Caller holds the writer lock. Settlement is independent of management
+// state because an execution can finish after authorization was withdrawn.
+priv fn settle(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE work_items SET reserved=0 WHERE id=? AND reserved=1", [value(id)])?
+}
+
+priv fn can_resume(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let rows = db.query_params("SELECT project_id FROM work_items WHERE id=? AND reserved=0 AND source_key LIKE 'automatic:%'", [value(id)])?
+    if rows.is_empty() { return true }
+    let project = field(rows.rows[0].vals[0])?
+    let total = scalar(db.query("SELECT count(*) FROM work_items WHERE reserved=1")?)
+    let capacity = scalar(db.query_params("SELECT capacity FROM projects WHERE id=?", [value(project)])?)
+    let used = scalar(db.query_params("SELECT count(*) FROM work_items WHERE reserved=1 AND project_id=?", [value(project)])?)
+    total >= 0 && total < GLOBAL_LIMIT && used >= 0 && used < capacity
+}
+
+priv fn advance(mut db: bsqlite.Database, id: str, next: Stage, reason: str, resolved: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
+    let rows = db.query_params("SELECT state,previous FROM work_items WHERE id=?", [value(id)])?
+    if rows.len() == 1 {
+        let current = field(rows.rows[0].vals[0])?
+        let previous = field(rows.rows[0].vals[1])?
+        for old in stages() {
+            if current == stage_name(old) && transition(old, next, previous, resolved) {
+                let resume = (old == .Attention || old == .WaitingUser) &&
+                    (next == .Preparing || next == .Working || next == .Publishing || next == .Fixing)
+                if resume && !can_resume(mut db, id)? { fail refused("No capacity for continuation.") }
+                if db.exec_params("UPDATE work_items SET previous=?,state=?,reason=?,updated=? WHERE id=? AND state=?",
+                    [value(current), value(stage_name(next)), value(reason), .Int(std.sys.Clock.wall().ns), value(id), value(current)])? != 1 {
+                    fail refused("Work state changed.")
+                }
+                let before_execution = old == .Preparing || old == .WorkspaceReady || old == .SessionReady
+                if next == .Monitoring || (before_execution && (next == .Attention || next == .Detached)) {
+                    settle(mut db, id)?
+                } else if resume {
+                    let _ = db.exec_params("UPDATE work_items SET reserved=1 WHERE id=? AND source_key LIKE 'automatic:%'", [value(id)])?
+                }
+                return
+            }
+        }
+    }
+    fail refused("Work transition refused. Reconcile the current state.")
+}
+
+priv fn ensure_project(mut db: bsqlite.Database, project: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT OR IGNORE INTO projects(id) VALUES(?)", [value(project)])?
+}
+
+priv fn record_intent(mut db: bsqlite.Database, item: Work, automatic: bool) needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
+    let project = digest(item.common)
+    let now = std.sys.Clock.wall().ns
+    let _ = db.exec("BEGIN")?
+    if automatic {
+        require_reservation(mut db, item.id, project)?
+    } else {
+        ensure_project(mut db, project)?
+        let _ = db.exec_params("INSERT INTO work_items(id,project_id,source_key,state,created,updated) VALUES(?,?,?,'preparing',?,?)",
+            [value(item.id), value(project), value("manual:${item.id}"), .Int(now), .Int(now)])?
+    }
+    save(mut db, item, true)?
+    let _ = db.exec_params("INSERT INTO attempts(operation_key,work_id,kind,expected,outcome,started) VALUES(?,?,'worktree',?,'intent',?)",
+        [value("worktree:${item.id}"), value(item.id), value(digest(std.json.encode(item))), .Int(now)])?
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn finish_creation(mut db: bsqlite.Database, item: Work, repaired: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
+    if repaired && !can_resume(mut db, item.id)? { return }
+    let exact = item.phase == "active"
+    let outcome = if exact { "confirmed" } else { "held" }
+    let reason = if exact { "" } else { "Unconfirmed worktree or incomplete copy. Inspect before continuing." }
+    let _ = db.exec("BEGIN")?
+    save(mut db, item, false)?
+    if repaired { advance(mut db, item.id, .Preparing, "", true)? }
+    advance(mut db, item.id, if exact { .WorkspaceReady } else { .Attention }, reason)?
+    if db.exec_params("UPDATE attempts SET outcome=?,receipt=?,finished=? WHERE operation_key=? AND outcome IN ('intent','held')",
+        [value(outcome), value(item.registration), .Int(std.sys.Clock.wall().ns), value("worktree:${item.id}")])? != 1 {
+        fail refused("Worktree attempt changed. Reopen Forge to reconcile.")
+    }
+    let _ = db.exec("COMMIT")? // result
+}
+
+test "continuations need matching prior work and a human decision" {
+    assert !transition(.WaitingUser, .Working, "working", false)
+    assert !transition(.WaitingUser, .Working, "fixing", true)
+    assert transition(.WaitingUser, .Fixing, "fixing", true)
+    assert !transition(.Attention, .Preparing, "preparing", false)
+    assert transition(.Attention, .Preparing, "preparing", true)
+}
+
+priv fn finish_cleanup(mut db: bsqlite.Database, item: Work) needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
+    let _ = db.exec("BEGIN")?
+    save(mut db, item, false)?
+    if !db.query_params("SELECT id FROM work_items WHERE id=? AND source_key=?", [value(item.id), value("manual:${item.id}")])?.is_empty() {
+        advance(mut db, item.id, .Detached, "Manual cleanup confirmed")?
+        let _ = db.exec_params("UPDATE attempts SET outcome='cancelled',finished=? WHERE operation_key=? AND outcome IN ('intent','held')",
+            [.Int(std.sys.Clock.wall().ns), value("worktree:${item.id}")])?
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn require_reservation(mut db: bsqlite.Database, id: str, project: str, expected: str = "preparing") needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    if db.query_params("SELECT id FROM work_items WHERE id=? AND project_id=? AND state=? AND reserved=1 AND source_key LIKE 'automatic:%'", [value(id), value(project), value(expected)])?.is_empty() {
+        fail refused("No matching automatic reservation.")
+    }
+}

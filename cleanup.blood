@@ -176,7 +176,7 @@ priv fn cleanup(mut db: bsqlite.Database, original: Work, opts: Options) -> str 
         // tombstoning this intent under the writer lock.
         if !fresh(item.planned) { fail refused("Expired plan. Run cleanup --plan again.") }
         item.phase = "cleaned"
-        save(mut db, item, false)?
+        finish_cleanup(mut db, item)?
         return std.json.encode(item)
     }
     item.phase = "removing"
@@ -193,6 +193,6 @@ priv fn cleanup(mut db: bsqlite.Database, original: Work, opts: Options) -> str 
     let _ = git(item.common, args)?
     reconcile(mut item)?
     if item.phase != "cleaned" { fail refused("Cleanup uncertain. Inspect Git registration and branch.") }
-    save(mut db, item, false)?
+    finish_cleanup(mut db, item)?
     std.json.encode(item)
 }

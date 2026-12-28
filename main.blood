@@ -83,23 +83,28 @@ priv fn project_rules(opts: Options, common: str) -> Rules needs { std.os.Libc, 
     resolve(common, revision, target, project, file, opts.command == "create", main_path(records[0])?)?
 }
 
-priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved: Option<Rules>) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
-    prepare(mut db, opts.dry)?
+priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved: Option<Rules>, observe: bool = false, sample: Option<Sample> = .None) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    prepare(mut db, observe)?
     let statuses: Vec<Status> = []
     let chosen: Option<Work> = .None
     for stored in load_items(mut db)? {
         let item = stored.clone()
-        if !opts.dry && (item.phase == "creating" || item.phase == "removing") {
-            reconcile(mut item) ?? ()
-            if stored.phase != item.phase { save(mut db, item, false)? }
-        }
+        if !observe { recover(mut db, mut item)? }
         if item.id == opts.id { chosen = .Some(item.clone()) }
         if (opts.command == "list" || opts.command == "overlaps") && item.common == common && item.phase != "cleaned" {
             statuses.push(status_of(item) ?? summary(item, "unreadable"))
         }
     }
     if opts.command == "status" || opts.command == "cleanup" {
-        let .Some(item) = chosen else { fail refused("Unknown work ID. Check worktree list and --state-dir.") }
+        let .Some(item) = chosen else {
+            if opts.command == "status" && scalar(db.query("PRAGMA user_version")?) == 2 {
+                let rows = db.query_params("SELECT action,reason FROM queue WHERE work_id=? AND action='prepare'", [value(opts.id)])?
+                if rows.len() == 1 {
+                    return std.json.encode(QueueStatus { id: opts.id.clone(), action: field(rows.rows[0].vals[0])?, reason: field(rows.rows[0].vals[1])? })
+                }
+            }
+            fail refused("Unknown work ID. Check worktree list and --state-dir.")
+        }
         if opts.command == "status" { return std.json.encode(status_of(item)?) }
         return cleanup(mut db, item, opts)?
     }
@@ -108,10 +113,26 @@ priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved:
     let .Some(rules) = resolved else { fail usage() }
     let primary = branch_of(registrations(common)?[0])
     if opts.command == "conventions" { return std.json.encode(rules) }
+    if !opts.id.is_empty() {
+        // A prior worker may have committed or been adopted since the scan.
+        if chosen is .Some(existing) && existing.phase == "active" && existing.common == common {
+            require_reservation(mut db, opts.id, digest(common), "workspace_ready")?
+            let .Some(_) = inspect(existing)? else { fail refused("Automatic checkout identity changed.") }
+            return std.json.encode(existing)
+        }
+        let .Some(reading) = sample else { fail usage() }
+        let reason = gate(reading, std.sys.Clock.wall().ns)
+        if !reason.is_empty() { fail refused(reason) }
+        if !rules.copy_ignored.is_empty() && !rules.allow_unattended_copy { fail refused("Unattended copy not approved.") }
+        if chosen is .Some(stored) {
+            require_reservation(mut db, opts.id, digest(common))?
+            return retry_creation(mut db, stored, opts.state, common, rules, primary)?
+        }
+    }
     create(mut db, opts, common, rules, primary)?
 }
 
-priv fn run(opts: Options) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+priv fn run(opts: Options, measured: Option<Sample> = .None) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let state = opts.state.clone()
     if !state.starts_with("/") || state.contains("/../") || state.contains("/./") || state.ends_with("/..") ||
         state.ends_with("/.") || state.contains("//") || state.ends_with("/") {
@@ -131,17 +152,29 @@ priv fn run(opts: Options) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Proce
     let resolved: Option<Rules> = if opts.command == "create" || opts.command == "conventions" {
         .Some(project_rules(opts, common)?)
     } else { .None }
+    let reading = opts.command != "cleanup" && opts.command != "create"
     if !exists && !opts.dry { private_dir(state)? }
-    if opts.dry {
+    if opts.dry || (reading && !std.sys.Fs.exists(path)?) {
         let db = if std.sys.Fs.exists(path)? { bsqlite.Database.open(path)? } else { bsqlite.Database.open_memory_rw()? }
         defer bsqlite.Database.close(move db)
-        return dispatch(mut db, opts, common, resolved)?
+        return dispatch(mut db, opts, common, resolved, true)?
     }
+    // The CLI parser never accepts a work ID on create.
+    let sample: Option<Sample> = if opts.command == "create" && !opts.id.is_empty() {
+        .Some(measured ?? measure(state))
+    } else { .None }
     std.sys.Fs.with_lock("$state/writer.lock", .Exclusive, || -> str {
+        if std.sys.Fs.exists(path)? {
+            let probe = bsqlite.Database.open(path)?
+            defer bsqlite.Database.close(move probe)
+            let version = scalar(probe.query("PRAGMA user_version")?)
+            if version > 2 || version < 0 { fail refused("Unknown schema. Check the Forge version.") }
+            if reading && version < 2 { return dispatch(mut probe, opts, common, resolved, true)? }
+        }
         let db = bsqlite.Database.open_rw(path)?
         defer bsqlite.Database.close(move db)
         db.set_clock_wall_ns(std.sys.Clock.wall().ns)
-        dispatch(mut db, opts, common, resolved)?
+        dispatch(mut db, opts, common, resolved, false, sample)?
     })?
 }
 

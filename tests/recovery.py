@@ -1,7 +1,5 @@
-"""Terminate the real CLI after Git returns and before the receipt is written.
-
-Only the temporary build substitutes Git's executable path. The shim delegates
-all arguments unmodified and kills the parent or injects a destination after a successful mutation.
+"""Build a temporary CLI with a Git shim, transaction kill points and a
+driver for internal ledger operations. No test paths enter the release CLI.
 """
 import concurrent.futures
 import os
@@ -11,6 +9,7 @@ import subprocess
 import tempfile
 
 import cli
+import ledger
 
 
 def instrument(folder):
@@ -18,6 +17,9 @@ def instrument(folder):
     git.write_text("""#!/usr/bin/python3
 import os, signal, subprocess, sys
 args = sys.argv[1:]
+if "boundary" in args or ("add" in args and os.path.exists("kill-intent")):
+    os.kill(os.getppid(), signal.SIGKILL)
+    sys.exit(0)
 if "ls-files" in args and "--ignored" in args and os.path.exists("secret"):
     os.kill(os.getppid(), signal.SIGKILL)
     sys.exit(0)
@@ -28,7 +30,7 @@ if code == 0 and os.path.exists("inject"):
     root = args[-2]
     with open(os.path.join(root, "secret"), "xb") as f:
         f.write(b"existing")
-elif code == 0 and not os.path.exists("partial"):
+elif code == 0 and not os.path.exists("partial") and not os.path.exists("kill-result"):
     os.kill(os.getppid(), signal.SIGKILL)
 sys.exit(code)
 """)
@@ -37,13 +39,40 @@ sys.exit(code)
         shutil.copy(source, folder)
     source = folder / "git.blood"
     source.write_text(source.read_text().replace('"/usr/bin/git"', f'"{git}"'))
+    shutil.copy("tests/probe.txt", folder / "probe.blood")
+    source = folder / "main.blood"
+    hook = """
+    if args.len() >= 2 && (args[0] == "scan" || args[0] == "pairs") {
+        return (if args[0] == "scan" { probe_scan(args[1], args[2])? } else { probe_pairs(args[1])? }) catch {
+            Problem { message, .. } => { std.sys.Stdio.eprintln(message)
+                return 3 },
+            std.sys.IoError { .. } => return 4,
+            e => { std.sys.Stdio.eprintln(bsqlite.error_text(e))
+                return 5 },
+        }
+    }
+"""
+    source.write_text(source.read_text().replace("let args = std.os.args()", "let args = std.os.args()" + hook))
+    for file, point, root, marker in [
+        ("state", 'let _ = db.exec("PRAGMA user_version=2;', '"."', "kill-migration"),
+        ("ledger", 'let _ = db.exec("COMMIT")? // result', "item.common", "kill-result"),
+    ]:
+        source = folder / (file + ".blood")
+        check = f'if std.sys.Fs.exists("{marker}") ?? false {{ let _ = git({root}, ["boundary"]) ?? "" }}\n    '
+        if file == "ledger":
+            check = check.replace('"kill-result"', '"${item.common}/kill-result"')
+        fn = "prepare" if file == "state" else "finish_creation"
+        before, after = source.read_text().split("priv fn " + fn + "(")
+        assert point in after
+        source.write_text(before + "priv fn " + fn + "(" +
+                          after.replace("needs {", "needs { std.sys.Process,", 1).replace(point, check + point))
     subprocess.run(["blood", "build", "--dev", "-o", "probe"], cwd=folder, check=True)
     return folder / "probe"
 
 
 def crash(f, *args):
     result = subprocess.run([probe, "--state-dir", f.state, "worktree", *args],
-                            env=f.env, timeout=30)
+                            env=f.env, cwd=f.state if f.state.exists() else None, timeout=30)
     assert result.returncode == -9, result
 
 
@@ -51,11 +80,13 @@ def recovery(f):
     crash(f, "create", "--project", f.repo, "--task", "interrupt")
     item, = f.cli("list")
     assert item["state"] == "clean"
+    assert ledger.ledger(f) == [("workspace_ready", "confirmed")]
     assert Path(item["path"]).exists()
     plan = f.cli("cleanup", item["id"], "--plan")
     crash(f, "cleanup", item["id"], "--confirm", plan["id"])
     assert not Path(item["path"]).exists()
     assert f.cli("status", item["id"])["state"] == "cleaned"
+    assert ledger.ledger(f) == [("detached", "confirmed")]
     assert f.cli("list") == []
 
 
@@ -65,6 +96,7 @@ def mismatch(f):
     f.git("commit", "--allow-empty", "-qm", "unexpected", cwd=path)
     item, = f.cli("list")
     assert item["state"] == "creating"
+    assert ledger.ledger(f) == [("attention", "held")]
     f.cli("cleanup", item["id"], "--plan", code=3)
     assert path.exists()
 
@@ -75,10 +107,12 @@ def interrupted_copy(f):
     crash(f, "create", "--project", f.repo, "--task", "interrupt")
     item, = f.cli("list")
     assert item["state"] == "incomplete"
+    assert ledger.ledger(f) == [("attention", "held")]
     assert not (Path(item["path"]) / "secret").exists()
     plan = f.cli("cleanup", item["id"], "--plan")
     f.cli("cleanup", item["id"], "--confirm", plan["id"])
     assert f.cli("list") == []
+    assert ledger.ledger(f) == [("detached", "cancelled")]
 
 
 def partial_copy(f):
@@ -90,6 +124,7 @@ def partial_copy(f):
     crash(f, "create", "--project", f.repo, "--task", "partial")
     item, = f.cli("list")
     assert item["state"] == "incomplete"
+    assert ledger.ledger(f) == [("attention", "held")]
     assert not (Path(item["path"]) / ".env").exists()
     plan = f.cli("cleanup", item["id"], "--plan")
     assert plan["ignored"] == ["secret"] and plan["discard"]
@@ -106,6 +141,7 @@ def occupied(f):
     assert result.returncode == 3, result
     item, = f.cli("list")
     assert item["state"] == "incomplete"
+    assert ledger.ledger(f) == [("attention", "held")]
     assert (Path(item["path"]) / "secret").read_bytes() == b"existing"
     plan = f.cli("cleanup", item["id"], "--plan")
     assert plan["discard"]
@@ -114,5 +150,6 @@ def occupied(f):
 
 with tempfile.TemporaryDirectory() as directory:
     probe = instrument(Path(directory))
+    ledger.run(probe, crash)
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        list(pool.map(cli.run, [partial_copy, occupied, interrupted_copy, recovery, mismatch]))
+        list(pool.map(cli.run, [ledger.live, partial_copy, occupied, interrupted_copy, recovery, mismatch]))

@@ -27,7 +27,7 @@ priv fn status_of(item: Work) -> Status needs { std.sys.Fs, std.sys.Process } fa
         result.state = "missing"
         return result
     }
-    let seen = inspect(item) ?? {
+    let .Some(seen) = inspect(item) ?? .None else {
         result.state = "identity-mismatch"
         return result
     }

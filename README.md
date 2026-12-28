@@ -78,9 +78,13 @@ hidden index flags, special files or nesting above
 Use `--state-dir /absolute/private/path` or the default
 `${XDG_STATE_HOME:-~/.local/state}/deck2/deck-forge`. Use a physical path
 outside the repository, owned by you with mode 0700. Forge creates it if
-absent. It holds `forge.db` (SQLite schema 1, WAL, FULL), a writer lock and
+absent. It holds `forge.db` (SQLite schema 2, WAL, FULL), a writer lock and
 `worktrees/PROJECT_ID/WORK_ID`. After an interruption, the next normal run
-checks the Git registration and recorded identities. A persistent
+checks the Git registration and recorded identities. The first create or
+cleanup write upgrades schema 1 transactionally. Read commands and dry
+runs leave the schema unchanged. Worktree commands never retry a previous
+creation. A temporary Git or filesystem error leaves the intent open for
+another observation. An interrupted copy requires inspection. A persistent
 `creating`, `removing` or `identity-mismatch` state requires inspection with
 `git worktree list --porcelain`. Forge never automatically prunes or retries
 an uncertain removal. Forge verifies paths, inodes, Git backlinks and the

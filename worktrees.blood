@@ -74,27 +74,29 @@ priv fn check_branch(root: str, name: str, rules: Rules, primary: str) needs { s
 
 priv struct Observation { head: str, token: str, locked: bool }
 
-priv fn inspect(item: Work) -> Observation needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+// None means contradictory evidence. Observation failures propagate so a
+// later run can try again without converting an outage into a mismatch.
+priv fn inspect(item: Work) -> Option<Observation> needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     if identity(item.common)? != item.repository || physical(item.path)? != item.path {
-        fail refused("Repository or checkout identity changed. Inspect the registration.")
+        return .None
     }
     let record = registration(registrations(item.common)?, item.path)
     let pointer = "${item.path}/.git"
     if branch_of(record) != item.branch || !(std.sys.Fs.stat(pointer)?.kind is .File) || common_dir(item.path)? != item.common {
-        fail refused("Branch or Git registration changed. Inspect git worktree list.")
+        return .None
     }
     let admin = line(git(item.path, ["rev-parse", "--absolute-git-dir"])?)
     if admin != "${item.common}/worktrees/${item.id}" || physical(admin)? != admin ||
-        line(std.sys.Fs.read_text("$admin/gitdir") ?? "") != pointer {
-        fail refused("Worktree backlink mismatch. Inspect Git metadata.")
+        line(std.sys.Fs.read_text("$admin/gitdir") catch { std.Malformed => fail refused("Unreadable backlink."), _ => ? }) != pointer {
+        return .None
     }
     let token = "${identity(item.path)?}/${identity(admin)?}/$admin"
     let head = commit(item.path, "HEAD")?
     if (!item.registration.is_empty() && item.registration != token) || !record.contains("\0HEAD $head\0") ||
         line(git(item.path, ["symbolic-ref", "HEAD"])?) != "refs/heads/${item.branch}" {
-        fail refused("Unexpected worktree identity or HEAD. Inspect history before continuing.")
+        return .None
     }
-    Observation { head, token, locked: record.contains("\0locked") }
+    .Some(Observation { head, token, locked: record.contains("\0locked") })
 }
 
 // Never retry an uncertain mutation. Missing evidence leaves the intent on hold.
@@ -108,7 +110,7 @@ priv fn reconcile(mut item: Work) needs { std.sys.Fs, std.sys.Process } fails { 
         }
         return
     }
-    let observed = inspect(item)?
+    let .Some(observed) = inspect(item)? else { return }
     if item.phase == "creating" && observed.head == item.base {
         item.registration = observed.token.clone()
         item.phase = if item.copy_ignored.is_empty() || item.copy_complete { "active" } else { "incomplete" }
@@ -118,10 +120,13 @@ priv fn reconcile(mut item: Work) needs { std.sys.Fs, std.sys.Process } fails { 
     }
 }
 
-priv fn create(mut db: bsqlite.Database, opts: Options, common: str, rules: Rules, primary: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
-    let id = nonce()?
+priv fn create(mut db: bsqlite.Database, opts: Options, common: str, rules: Rules, primary: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let id = if opts.id.is_empty() { nonce()? } else { opts.id.clone() }
+    if id.contains("/") || id.contains("\0") || id == "." || id == ".." { fail refused("Invalid work ID.") }
+    let token = slug(id)
+    let short = if token.len() > 10 { token[0..10].clone() } else { token.clone() }
     let branch = if opts.branch.is_empty() {
-        rules.branch.value.replace("{id}", id[0..10]).replace("{slug}", slug(opts.task))
+        rules.branch.value.replace("{id}", short).replace("{slug}", slug(opts.task))
     } else { opts.branch.clone() }
     check_branch(common, branch, rules, primary)?
     let parent = "${opts.state}/worktrees"
@@ -133,8 +138,14 @@ priv fn create(mut db: bsqlite.Database, opts: Options, common: str, rules: Rule
     private_dir(parent)?
     private_dir(directory)?
     if std.sys.Fs.exists(item.path)? { fail refused("Worktree path exists. Retry with a new work ID.") }
-    save(mut db, item, true)?
-    let _ = git(common, ["worktree", "add", "-b", branch.clone(), "--", item.path.clone(), item.base.clone()])?
+    record_intent(mut db, item, !opts.id.is_empty())?
+    add_worktree(mut db, mut item)?
+    finish_creation(mut db, item)?
+    std.json.encode(item)
+}
+
+priv fn add_worktree(mut db: bsqlite.Database, mut item: Work) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let _ = git(item.common, ["worktree", "add", "-b", item.branch.clone(), "--", item.path.clone(), item.base.clone()])?
     reconcile(mut item)?
     if item.phase == "incomplete" {
         save(mut db, item, false)?
@@ -143,6 +154,64 @@ priv fn create(mut db: bsqlite.Database, opts: Options, common: str, rules: Rule
         item.phase = "active"
     }
     if item.phase != "active" { fail refused("Creation uncertain. Inspect git worktree list before continuing.") }
-    save(mut db, item, false)?
+}
+
+// Manual commands observe effects only. A missing checkout without any
+// corresponding Git evidence stays clearable by the normal cleanup plan.
+priv fn observed_creation(mut item: Work) -> bool needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    if item.phase == "incomplete" { return true }
+    if !std.sys.Fs.exists(item.path)? {
+        return identity(item.common)? != item.repository || ref_exists(item.common, item.branch)? ||
+            std.sys.Fs.exists("${item.common}/worktrees/${item.id}")? ||
+            !registration(registrations(item.common)?, item.path).is_empty()
+    }
+    reconcile(mut item)?
+    true
+}
+
+priv fn recover(mut db: bsqlite.Database, mut item: Work) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem, bsqlite.Error } {
+    if item.phase == "removing" {
+        reconcile(mut item) ?? ()
+        if item.phase == "cleaned" { finish_cleanup(mut db, item)? }
+        else if item.phase != "removing" { save(mut db, item, false)? }
+        return
+    }
+    if item.phase != "creating" && item.phase != "incomplete" { return }
+    let rows = db.query_params("SELECT a.outcome,w.state,a.expected FROM attempts a JOIN work_items w ON a.work_id=w.id WHERE a.operation_key=?", [value("worktree:${item.id}")])?
+    if rows.is_empty() {
+        if item.phase == "creating" {
+            reconcile(mut item) ?? ()
+            if item.phase != "creating" { save(mut db, item, false)? }
+        }
+        return
+    }
+    let outcome = field(rows.rows[0].vals[0])?
+    if field(rows.rows[0].vals[1])? == "detached" || (outcome != "intent" && outcome != "held") { return }
+    if item.phase == "creating" && field(rows.rows[0].vals[2])? != digest(std.json.encode(item)) { return }
+    if !(observed_creation(mut item) ?? false) { return }
+    if outcome == "held" && item.phase != "active" { return }
+    finish_creation(mut db, item, outcome == "held")?
+}
+
+// Only the automation caller supplies an admitted ID on create. Recheck
+// Git absence and authorization against the exact committed intent.
+priv fn retry_creation(mut db: bsqlite.Database, stored: Work, state: str, common: str, rules: Rules, primary: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let item = stored.clone()
+    let parent = "$state/worktrees"
+    let directory = "$parent/${digest(common)[0..24]}"
+    if item.phase != "creating" || item.common != common || item.path != "$directory/${item.id}" ||
+        item.base != rules.revision || item.target != rules.target ||
+        std.json.encode(item.copy_ignored) != std.json.encode(rules.copy_ignored) ||
+        db.query_params("SELECT operation_key FROM attempts WHERE work_id=? AND kind='worktree' AND outcome='intent' AND expected=?",
+            [value(item.id), value(digest(std.json.encode(item)))])?.is_empty() || std.sys.Fs.exists(item.path)? {
+        fail refused("Cannot prove the creation is safe to retry.")
+    }
+    let (plan, _) = absent_plan(item)?
+    if plan.branch_retained { fail refused("Branch already exists.") }
+    check_branch(common, item.branch, rules, primary)?
+    private_dir(parent)?
+    private_dir(directory)?
+    add_worktree(mut db, mut item)?
+    finish_creation(mut db, item)?
     std.json.encode(item)
 }
