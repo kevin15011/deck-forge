@@ -1,0 +1,142 @@
+namespace deck_forge
+
+priv fn registrations(common: str) -> Vec<str> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    git(common, ["worktree", "list", "--porcelain", "-z"])?.split("\0\0")
+}
+
+priv fn registration(records: Vec<str>, path: str) -> str {
+    for record in records {
+        if record.starts_with("worktree $path\0") { return record.clone() }
+    }
+    ""
+}
+
+priv fn main_path(first: str) -> str fails { Problem } {
+    if !first.starts_with("worktree ") || !first.contains("\0") {
+        fail refused("Cannot identify primary worktree. Check git worktree list.")
+    }
+    first[9..(first.find("\0") ?? 9)].clone()
+}
+
+priv fn branch_of(first: str) -> str {
+    for entry in first.split("\0") {
+        if entry.starts_with("branch refs/heads/") { return entry[18..entry.len()].clone() }
+    }
+    ""
+}
+
+priv fn guard_location(state: str, common: str, records: Vec<str>) fails { Problem } {
+    if within(state, common) { fail refused("Choose a state directory outside Git metadata.") }
+    for entry in records {
+        if !entry.is_empty() {
+            let path = main_path(entry)?
+            if within(state, path) { fail refused("Choose a state directory outside the checkout.") }
+        }
+    }
+}
+
+priv fn ref_exists(root: str, name: str) -> bool needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    !invoke(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/$name"], true)?.is_empty()
+}
+
+priv fn validate_name(name: str) fails { Problem } {
+    if name.is_empty() || name.starts_with("-") || name.starts_with("refs/") || name == "HEAD" || name.contains("..") || name.contains("@{") {
+        fail refused("Invalid branch. Choose a plain local branch name.")
+    }
+}
+
+priv fn target_ref(root: str, name: str, primary: str) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let target = name.clone()
+    if target.is_empty() {
+        if ref_exists(root, "main")? { target = "main" }
+        else if ref_exists(root, "master")? { target = "master" }
+        else { target = primary.clone() }
+    }
+    if target.is_empty() || target.starts_with("-") { fail refused("No target. Specify --target with a local branch or commit.") }
+    if !target.starts_with("refs/") && ref_exists(root, target)? { return "refs/heads/$target" }
+    if target == "HEAD" && !primary.is_empty() { return "refs/heads/$primary" }
+    if target == "HEAD" { return commit(root, target)? }
+    target
+}
+
+priv fn check_branch(root: str, name: str, rules: Rules, primary: str) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let target = rules.target.clone()
+    let protected = rules.protected.clone()
+    validate_name(name)?
+    let _ = git(root, ["check-ref-format", "--branch", name.clone()])?
+    let remote = line(invoke(root, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], true)?)
+    if name == "main" || name == "master" || name == primary || target == name || target == "refs/heads/$name" ||
+        remote == "refs/remotes/origin/$name" || protected.contains(name) || protected.contains("refs/heads/$name") ||
+        ref_exists(root, name)? {
+        fail refused("Protected or existing branch. Choose a new, nonprotected branch.")
+    }
+}
+
+priv struct Observation { head: str, token: str, locked: bool }
+
+priv fn inspect(item: Work) -> Observation needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    if identity(item.common)? != item.repository || physical(item.path)? != item.path {
+        fail refused("Repository or checkout identity changed. Inspect the registration.")
+    }
+    let record = registration(registrations(item.common)?, item.path)
+    let pointer = "${item.path}/.git"
+    if branch_of(record) != item.branch || !(std.sys.Fs.stat(pointer)?.kind is .File) || common_dir(item.path)? != item.common {
+        fail refused("Branch or Git registration changed. Inspect git worktree list.")
+    }
+    let admin = line(git(item.path, ["rev-parse", "--absolute-git-dir"])?)
+    if admin != "${item.common}/worktrees/${item.id}" || physical(admin)? != admin ||
+        line(std.sys.Fs.read_text("$admin/gitdir") ?? "") != pointer {
+        fail refused("Worktree backlink mismatch. Inspect Git metadata.")
+    }
+    let token = "${identity(item.path)?}/${identity(admin)?}/$admin"
+    let head = commit(item.path, "HEAD")?
+    if (!item.registration.is_empty() && item.registration != token) || !record.contains("\0HEAD $head\0") ||
+        line(git(item.path, ["symbolic-ref", "HEAD"])?) != "refs/heads/${item.branch}" {
+        fail refused("Unexpected worktree identity or HEAD. Inspect history before continuing.")
+    }
+    Observation { head, token, locked: record.contains("\0locked") }
+}
+
+// Never retry an uncertain mutation. Missing evidence leaves the intent on hold.
+priv fn reconcile(mut item: Work) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    if identity(item.common)? != item.repository { return }
+    if item.phase == "removing" && !std.sys.Fs.exists(item.path)? {
+        if !std.sys.Fs.exists("${item.common}/worktrees/${item.id}")? &&
+            registration(registrations(item.common)?, item.path).is_empty() &&
+            commit(item.common, "refs/heads/${item.branch}")? == item.removing_head {
+            item.phase = "cleaned"
+        }
+        return
+    }
+    let observed = inspect(item)?
+    if item.phase == "creating" && observed.head == item.base {
+        item.registration = observed.token.clone()
+        item.phase = "active"
+    } else if item.phase == "removing" && observed.head == item.removing_head {
+        item.phase = "active"
+        item.plan = ""
+    }
+}
+
+priv fn create(mut db: bsqlite.Database, opts: Options, common: str, rules: Rules, primary: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let id = nonce()?
+    let branch = if opts.branch.is_empty() {
+        rules.branch.value.replace("{id}", id[0..10]).replace("{slug}", slug(opts.task))
+    } else { opts.branch.clone() }
+    check_branch(common, branch, rules, primary)?
+    let parent = "${opts.state}/worktrees"
+    let directory = "$parent/${digest(common)[0..24]}"
+    let item = Work { id: id.clone(), task: opts.task.clone(), path: "$directory/$id", branch: branch.clone(),
+        target: rules.target.clone(), base: rules.revision.clone(), common: common.clone(), repository: identity(common)? }
+    if opts.dry { item.phase = "preview"
+        return std.json.encode(item) }
+    private_dir(parent)?
+    private_dir(directory)?
+    if std.sys.Fs.exists(item.path)? { fail refused("Worktree path exists. Retry with a new work ID.") }
+    save(mut db, item, true)?
+    let _ = git(common, ["worktree", "add", "-b", branch.clone(), "--", item.path.clone(), item.base.clone()])?
+    reconcile(mut item)?
+    if item.phase != "active" { fail refused("Creation uncertain. Inspect git worktree list before continuing.") }
+    save(mut db, item, false)?
+    std.json.encode(item)
+}

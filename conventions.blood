@@ -1,0 +1,99 @@
+namespace deck_forge
+
+@derive(std.Json)
+priv struct Settings {
+    target: str = "", protected: Vec<str> = [],
+    branch: str = "", commit: str = "", pr_title: str = "", pr_body: str = ""
+}
+
+@derive(std.Json)
+priv struct Field { value: str, source: str }
+
+@derive(std.Json)
+priv struct Rules {
+    revision: str, settings: str, target: str, protected: Vec<str>,
+    branch: Field, commit: Field, pr_title: Field, pr_body: Field, guidance: Vec<str>
+}
+
+priv fn choose(repo: str, project: str, fallback: str) -> Field {
+    if !repo.is_empty() { return Field { value: repo.clone(), source: "repository" } }
+    if !project.is_empty() { return Field { value: project.clone(), source: "project" } }
+    Field { value: fallback.clone(), source: "default" }
+}
+
+priv fn settings(text: str) -> Settings fails { Problem } {
+    std.json.decode(text) catch {
+        std.json.Bad { .. } => fail refused("Invalid settings. Check the JSON fields in the project or repository settings.")
+    }
+}
+
+priv fn project_settings(path: str) -> Settings needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return Settings {} }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 65536)?
+    settings(data.to_str() ?? "")?
+}
+
+priv fn blob(root: str, revision: str, path: str) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let entry = git(root, ["ls-tree", "-z", revision.clone(), "--", path.clone()])?
+    if !entry.starts_with("100") { return "" }
+    let text = git(root, ["cat-file", "blob", "$revision:$path"])?
+    if text.len() > 65536 { fail refused("Convention file exceeds 64 KiB. Shorten it before proceeding.") }
+    text
+}
+
+priv fn resolve(root: str, revision: str, target: str, project: Settings, file: str, creating: bool) -> Rules needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let config = blob(root, revision, ".deck-forge.json")?
+    let repo = if config.is_empty() { Settings {} } else { settings(config)? }
+    let body = repo.pr_body.clone()
+    let source = "repository"
+    let guidance: Vec<str> = []
+    // Standalone tasks do not yet have a file scope. Preserve scoped rule
+    // locations for the caller without interpreting prose or executing it.
+    let files = git(root, ["ls-tree", "-rz", "--name-only", revision.clone()])?
+    let names = split_paths(files)
+    if creating { check_filters(root, revision, names)? }
+    for name in names {
+        if name == "AGENTS.md" || name.ends_with("/AGENTS.md") || name == "CONTRIBUTING.md" || name == ".github/CONTRIBUTING.md" {
+            guidance.push(name.clone())
+        }
+        let lower = std.text.ascii_lower_str(name)
+        if lower != ".github/pull_request_template.md" && lower != "pull_request_template.md" &&
+            lower != "docs/pull_request_template.md" && !lower.starts_with(".github/pull_request_template/") { continue }
+        let value = blob(root, revision, name)?
+        if !value.is_empty() {
+            if !body.is_empty() && value != body { fail refused("Conflicting PR templates. Select one in the repository.") }
+            body = value.clone()
+            source = "repository:$name"
+        }
+    }
+    let pr_body = choose(body, project.pr_body, "## Summary\n\n{task}\n\n## Tests\n")
+    if !body.is_empty() { pr_body.source = source.clone() }
+    Rules {
+        revision: revision.clone(), settings: file.clone(), target: target.clone(), protected: project.protected.clone(),
+        branch: choose(repo.branch, project.branch, "deck/task-{id}-{slug}"),
+        commit: choose(repo.commit, project.commit, "feat: {task}"),
+        pr_title: choose(repo.pr_title, project.pr_title, "{task}"), pr_body, guidance
+    }
+}
+
+priv fn slug(task: str) -> str {
+    let out = ""
+    let separator = false
+    for i in 0..task.len() {
+        let b = task.byte(i)
+        if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) {
+            if separator && !out.is_empty() { out.push("-") }
+            out.push(task[i..i+1])
+            separator = false
+        } else { separator = true }
+        if out.len() >= 40 { break }
+    }
+    if out.is_empty() { "task" } else { out }
+}
+
+test "repository priority is independent per field" {
+    assert choose("repo", "project", "default").value == "repo"
+    assert choose("", "project", "default").source == "project"
+    assert choose("", "", "default").source == "default"
+    assert slug("--issue / a\nb") == "issue-a-b"
+}

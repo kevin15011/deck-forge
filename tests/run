@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+export PYTHONDONTWRITEBYTECODE=1
+export FORGE_TEST_BIN="$PWD/deck-forge"
+blood build --dev -o "$FORGE_TEST_BIN"
+# Two compiler processes at most. Real Git cases use three worker threads.
+python3 tests/recovery.py &
+recovery=$!
+python3 tests/cli.py &
+integration=$!
+result=0
+blood test || result=1
+wait "$integration" || result=1
+wait "$recovery" || result=1
+exit "$result"

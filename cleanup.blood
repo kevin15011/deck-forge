@@ -1,0 +1,191 @@
+namespace deck_forge
+
+@derive(std.Json)
+priv struct Plan {
+    id: str, work: Status, ignored: Vec<str>, unmerged: Vec<str>, discard: str,
+    expires_ns: i64, branch_retained: bool = true, warning: str = ""
+}
+
+// Read through one no-follow descriptor and reuse a fixed buffer even
+// for large files. Never persist file contents.
+priv fn file_digest(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) { fail refused("Expected a regular file. Inspect the worktree and retry.") }
+    let hash = std.hash.Blake3.new()
+    let data = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < st.len {
+        data.clear()
+        let count = std.sys.Fs.read_at(fd, at, 262144, mut data)?
+        if count == 0 { fail refused("File changed during cleanup. Plan again.") }
+        hash.update(data.view_of())
+        at += count
+    }
+    if at != st.len || std.sys.Fs.stat_fd(fd)?.changed.ns != st.changed.ns {
+        fail refused("File changed during cleanup. Plan again.")
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn tree_digest(path: str, depth: u64, ignored: Set<str>) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if depth > 128 { fail refused("Tree too deep. Inspect nested directories before cleanup.") }
+    let entries: Vec<str> = []
+    for entry in std.sys.Fs.list(path)? {
+        if depth > 0 && entry.name == ".git" { fail refused("Nested repository. Move it outside before cleanup.") }
+        let child = "$path/${entry.name}"
+        let st = std.sys.Fs.stat(child)?
+        let value = match st.kind {
+            .File => if ignored.contains(child) {
+                "ignored:${st.len}:${st.modified.ns}:${st.changed.ns}"
+            } else { file_digest(child)? },
+            .Symlink => digest(std.sys.Fs.read_link(child)?),
+            .Dir => tree_digest(child, depth+1, ignored)?,
+            .Other => fail refused("Special file in worktree. Move it outside before cleanup."),
+        }
+        entries.push("${std.json.encode(entry.name)}:${st.inode}:${st.mode}:$value")
+    }
+    entries.sort()
+    digest(std.json.encode(entries))
+}
+
+priv fn check_admin(admin: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    for entry in std.sys.Fs.list(admin)? {
+        let name = entry.name.clone()
+        if name.ends_with(".lock") || (name.ends_with("_HEAD") && name != "ORIG_HEAD" && name != "FETCH_HEAD") || name.starts_with("rebase-") || name == "sequencer" || name == "modules" {
+            fail refused("Git operation or submodule metadata present. Finish it or inspect the checkout.")
+        }
+    }
+}
+
+// An absent checkout does not imply permission to forget an operation.
+// Bind confirmation to the exact state even when no Git action remains.
+priv fn absent_plan(item: Work) -> (Plan, str) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    check_ancestors(item.path)?
+    let root = item.common.clone()
+    if identity(root)? != item.repository || physical(root)? != root {
+        fail refused("Repository identity changed. Inspect the Git common directory.")
+    }
+    let admin = "$root/worktrees/${item.id}"
+    let records = registrations(root)?
+    let record = registration(records, item.path)
+    let matches: u64 = 0
+    for entry in records {
+        if entry.starts_with("worktree ${item.path}\0") { matches += 1 }
+    }
+    if matches > 1 { fail refused("Multiple registrations for missing path. Inspect git worktree list.") }
+    let branch = ref_exists(root, item.branch)?
+    let metadata = std.sys.Fs.exists(admin)?
+    let registered = !record.is_empty()
+    let expires = item.planned + 300_000_000_000
+    if item.phase == "creating" && item.registration.is_empty() && !branch && !metadata && !registered {
+        let plan = Plan { id: item.plan.clone(), work: summary(item, "creating"), ignored: [], unmerged: [],
+            discard: "", expires_ns: expires, branch_retained: false,
+            warning: "No checkout, registration or branch found. Check for a running Git process before clearing this creation intent." }
+        return (plan, digest(std.json.encode(plan)))
+    }
+    if (item.phase != "active" && item.phase != "removing") || !branch || !metadata || !registered {
+        fail refused("Missing checkout (${item.phase}), registration=$registered, admin=$metadata, branch=$branch. Inspect git worktree list.")
+    }
+    let head = commit(root, "refs/heads/${item.branch}")?
+    let suffix = "/${identity(admin)?}/$admin"
+    if !item.registration.ends_with(suffix) || physical(admin)? != admin ||
+        !(std.sys.Fs.stat("$admin/gitdir")?.kind is .File) || !(std.sys.Fs.stat("$admin/commondir")?.kind is .File) ||
+        line(std.sys.Fs.read_text("$admin/gitdir") ?? "") != "${item.path}/.git" ||
+        line(std.sys.Fs.read_text("$admin/commondir") ?? "") != "../.." {
+        fail refused("Missing checkout with changed registration or backlink. Inspect worktree metadata.")
+    }
+    if branch_of(record) != item.branch || !record.contains("\0HEAD $head\0") ||
+        (item.phase == "removing" && head != item.removing_head) ||
+        line(std.sys.Fs.read_text("$admin/HEAD") ?? "") != "ref: refs/heads/${item.branch}" {
+        fail refused("Missing checkout with unexpected branch or HEAD. Inspect history.")
+    }
+    if record.contains("\0locked") { fail refused("Missing worktree is locked. Inspect the lock before retrying.") }
+    check_admin(admin)?
+    check_helpers(root)?
+    let work = summary(item, "missing")
+    work.head = head.clone()
+    work.changes = split_paths(git(root, ["--git-dir=$admin", "diff-index", "--cached", "--no-renames", "--name-only", "-z", head, "--"])?)
+    let plan = Plan { id: item.plan.clone(), work, ignored: [], unmerged: [], discard: "", expires_ns: expires,
+        warning: "Directory missing and may have moved. Removing its registration discards the index (staged paths in work.changes) and worktree metadata. A moved checkout will lose its Git link. The branch and moved files remain." }
+    let evidence = tree_digest(admin, 0, Set.new<str>())?
+    let fingerprint = digest("${std.json.encode(plan)}:$record:$evidence")
+    plan.discard = fingerprint[0..24].clone()
+    (plan, fingerprint)
+}
+
+priv fn snapshot(item: Work) -> (Plan, str) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    if item.phase == "cleaned" { fail refused("Already cleaned. Check worktree list.") }
+    if !std.sys.Fs.exists(item.path)? { return absent_plan(item)? }
+    let status = status_of(item)?
+    if (status.state != "clean" && status.state != "changed") || status.locked {
+        fail refused("Checkout exists with state ${status.state}, locked=${status.locked}. Inspect git worktree list.")
+    }
+    let path = item.path.clone()
+    let admin = line(git(path, ["rev-parse", "--absolute-git-dir"])?)
+    check_admin(admin)?
+    let tracked = split_paths(git(path, ["ls-files", "-v", "-z", "--stage", "--"])?)
+    for entry in tracked {
+        if !entry.starts_with("H ") || entry.starts_with("H 160000 ") {
+            fail refused("Hidden index flags, conflicts or submodules. Resolve them before cleanup.")
+        }
+    }
+    let ignored = split_paths(git(path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--"])?)
+    let unmerged = git(path, ["rev-list", "${status.target_oid}..${status.head}", "--"])?.lines()
+    let plan = Plan { id: item.plan.clone(), work: status.clone(), ignored, unmerged, discard: "",
+        expires_ns: item.planned + 300_000_000_000 }
+    let excluded = Set.new<str>()
+    for name in plan.ignored { let _ = excluded.insert("$path/$name") }
+    let index = file_digest("$admin/index")?
+    let fingerprint = digest("${std.json.encode(plan)}:$index:${tree_digest(path, 0, excluded)?}")
+    if !plan.ignored.is_empty() || !plan.unmerged.is_empty() || status.state == "changed" {
+        plan.discard = fingerprint[0..24].clone()
+    }
+    (plan, fingerprint)
+}
+
+priv fn cleanup(mut db: bsqlite.Database, original: Work, opts: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let item = original.clone()
+    if opts.plan {
+        item.planned = std.sys.Clock.wall().ns
+        item.plan = nonce()?
+        let (plan, fingerprint) = snapshot(item)?
+        item.observed = fingerprint.clone()
+        if !opts.dry { save(mut db, item, false)? }
+        return std.json.encode(plan)
+    }
+    if item.plan != opts.confirm || !fresh(item.planned) {
+        fail refused("Unknown or expired plan. Run cleanup --plan again.")
+    }
+    let (plan, fingerprint) = snapshot(item)?
+    if fingerprint != item.observed { fail refused("Worktree changed. Run cleanup --plan again.") }
+    if plan.discard != opts.loss {
+        fail refused("Review the warning and work at risk with --plan. Supply the matching --discard token separately.")
+    }
+    if opts.dry { return std.json.encode(plan) }
+    if plan.work.state == "creating" {
+        // No external effect. The freshly revalidated plan authorizes only
+        // tombstoning this intent under the writer lock.
+        if !fresh(item.planned) { fail refused("Expired plan. Run cleanup --plan again.") }
+        item.phase = "cleaned"
+        save(mut db, item, false)?
+        return std.json.encode(item)
+    }
+    item.phase = "removing"
+    item.removing_head = plan.work.head.clone()
+    save(mut db, item, false)?
+    let (_, current) = snapshot(original)?
+    if current != fingerprint || !fresh(item.planned) {
+        fail refused("Worktree changed or plan expired. Run cleanup --plan again.")
+    }
+    let args: Vec<str> = ["worktree", "remove"]
+    if plan.work.state == "changed" { args.push("--force") }
+    args.push("--")
+    args.push(item.path.clone())
+    let _ = git(item.common, args)?
+    reconcile(mut item)?
+    if item.phase != "cleaned" { fail refused("Cleanup uncertain. Inspect Git registration and branch.") }
+    save(mut db, item, false)?
+    std.json.encode(item)
+}

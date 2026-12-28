@@ -1,0 +1,146 @@
+namespace deck_forge
+
+priv struct Problem { code: u8, message: str }
+
+priv fn refused(message: str) -> Problem { Problem { code: 3, message: message.clone() } }
+priv fn digest(bytes: [u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
+
+// Git appends one LF. Whitespace, including another LF, belongs to the path.
+priv fn line(s: str) -> str {
+    if s.ends_with("\n") { s[0..s.len()-1].clone() } else { s.clone() }
+}
+
+priv fn execute(program: str, cwd: str, args: Vec<str>, optional: bool, mutation: bool = false) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0",
+        "GIT_ALLOW_PROTOCOL=", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1"])
+    cmd.timeout_ns = if mutation { 600_000_000_000 } else { 30_000_000_000 }
+    let result = std.sys.run_bytes(cmd, 16_777_216)?
+    if result.truncated || result.timed_out {
+        fail refused("Git timed out or exceeded 16 MiB. Inspect the repository before retrying.")
+    }
+    if result.status is .Code { code } {
+        if code == 0 {
+            return result.stdout.to_str() catch {
+                std.Malformed => fail refused("Invalid UTF-8 from Git. Check file names and templates.")
+            }
+        }
+        if optional && code == 1 { return "" }
+    }
+    let err = result.stderr.to_str() ?? "invalid UTF-8"
+    fail refused("$program failed (${std.json.encode(line(err))}). Check paths, refs and repository state.")
+}
+
+priv fn invoke(cwd: str, args: Vec<str>, optional: bool) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let argv: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false", "-c", "submodule.recurse=false", "-c", "gc.auto=0",
+        "-c", "maintenance.auto=false", "-c", "core.quotePath=false", "--no-pager", "--literal-pathspecs"]
+    for a in args { argv.push(a.clone()) }
+    let mutation = args.len() >= 2 && args[0] == "worktree" && (args[1] == "add" || args[1] == "remove")
+    execute("/usr/bin/git", cwd, argv, optional, mutation)?
+}
+
+priv fn git(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } { invoke(cwd, args, false)? }
+
+priv fn physical(path: str) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } { line(execute("/bin/pwd", path, ["-P"], false)?) }
+
+priv fn common_dir(path: str) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    physical(line(git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?))?
+}
+
+priv fn check_helpers(path: str) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let keys = invoke(path, ["config", "--name-only", "--get-regexp",
+        "^(filter\\..*\\.(clean|smudge|process)|extensions\\.partialclone|remote\\..*\\.promisor|core\\.alternaterefscommand|includeif\\..*\\.path|extensions\\.worktreeconfig)$"], true)?
+    if !keys.is_empty() {
+        fail refused("Repository helpers or partial clone configured. Use a complete repository without external filters.")
+    }
+}
+
+priv fn commit(path: str, name: str) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    line(git(path, ["rev-parse", "--verify", "--end-of-options", "$name^{commit}"])?)
+}
+
+priv fn identity(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if !(st.kind is .Dir) { fail refused("Expected an ordinary directory. Check for replaced paths or links.") }
+    // Mount device numbers can change between invocations. Bind this
+    // inode to the physical path and nonce-named Git registration in inspect.
+    if st.inode == 0 { fail refused("Missing inode. Check filesystem identity support.") }
+    "${st.inode}"
+}
+
+priv fn within(path: str, root: str) -> bool {
+    root == "/" || path == root || path.starts_with("$root/")
+}
+
+// Check existing ancestors before mkdir. A symlink into a checkout must
+// never cause even an empty state directory to appear there.
+priv fn check_ancestors(path: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let current = ""
+    for component in path.split("/") {
+        if component.is_empty() { continue }
+        current.push("/")
+        current.push(component)
+        if !std.sys.Fs.exists(current)? { break }
+        if !(std.sys.Fs.stat(current)?.kind is .Dir) {
+            fail refused("Unsafe state path. Use physical directories without symlinks.")
+        }
+    }
+}
+
+priv fn private_dir(path: str) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        let _ = execute("/bin/mkdir", "/", ["-p", "-m", "700", path.clone()], false)?
+    }
+    let st = std.sys.Fs.stat(path)?
+    let .Some(uid) = std.os.current_euid() else { fail refused("Cannot identify state owner. Use a supported Unix host.") }
+    if !(st.kind is .Dir) || (st.mode & 511) != 448 || physical(path)? != path ||
+        line(execute("/usr/bin/find", "/", [path.clone(), "-prune", "-user", "$uid", "-print"], false)?) != path {
+        fail refused("State needs a private physical directory. Use an absolute canonical path with mode 0700.")
+    }
+}
+
+test "path boundaries preserve whitespace" {
+    assert line("é \n\n") == "é \n"
+    assert within("/a/b", "/a")
+    assert !within("/ab", "/a")
+}
+
+test "missing state parent is allowed but a file in its place fails closed" {
+    provide { std.sys.MemFs } {
+        check_ancestors("/missing/state")?
+        std.sys.Fs.write("/blocked", [1u8])?
+        let rejected = try {
+            check_ancestors("/blocked/state")?
+            false
+        } catch { Problem { code, .. } => code == 3, e => fail e }
+        assert rejected
+    }
+}
+
+// Ask Git to resolve nested patterns, macros and info/attributes at the
+// exact commit we will check out. Bound both argument bytes and count.
+priv fn check_filters(root: str, revision: str, names: Vec<str>) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let i: u64 = 0
+    while i < names.len() {
+        let args: Vec<str> = ["--work-tree=.", "check-attr", "--source=$revision", "-z", "filter", "--"]
+        let start = i
+        let size: u64 = 0
+        while i < names.len() && size < 65536 && i - start < 2048 {
+            args.push(names[i].clone())
+            size += names[i].len() + 1
+            i += 1
+        }
+        let fields = git(root, args)?.split("\0")
+        if fields.len() < (i - start) * 3 { fail refused("Incomplete attributes. Check the repository and Git version.") }
+        for j in 0..(i - start) {
+            let value = fields[3*j+2].clone()
+            if value != "unspecified" && value != "unset" {
+                fail refused("Unsupported Git filter on ${std.json.encode(names[start+j])}. Choose a target without LFS or other checkout filters.")
+            }
+        }
+    }
+}

@@ -1,0 +1,70 @@
+namespace deck_forge
+
+// One row is the atomic unit of recovery, including any pending operation.
+@derive(std.Json)
+priv struct Work {
+    id: str, task: str, path: str, branch: str, target: str, base: str,
+    common: str, repository: str, registration: str = "", phase: str = "creating",
+    plan: str = "", observed: str = "", planned: i64 = 0, removing_head: str = ""
+}
+
+priv fn nonce() -> str needs { std.sys.Random } fails { Problem } {
+    std.enc.hex_str(std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => fail refused("Cannot generate an identifier. Check system entropy.")
+    })
+}
+
+priv fn scalar(rows: bsqlite.RowSet) -> i64 {
+    if rows.len() == 1 && rows.rows[0].vals[0] is .Int(n) { return n }
+    -1
+}
+
+priv fn prepare(mut db: bsqlite.Database, dry: bool) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let version = scalar(db.query("PRAGMA user_version")?)
+    if version != 1 && version != 0 { fail refused("Unknown schema. Check the Forge version.") }
+    if dry { return }
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?
+    let mode = db.query("PRAGMA journal_mode")?
+    let wal = if mode.len() == 1 && mode.rows[0].vals[0] is .Text(s) { (s.to_str() ?? "") == "wal" } else { false }
+    if !wal || scalar(db.query("PRAGMA synchronous")?) != 2 || scalar(db.query("PRAGMA foreign_keys")?) != 1 {
+        fail refused("Cannot verify SQLite durability. Check WAL and FULL support.")
+    }
+    if version == 0 {
+        let _ = db.exec("BEGIN; CREATE TABLE worktrees(id TEXT PRIMARY KEY, record TEXT NOT NULL); PRAGMA user_version=1; COMMIT;")?
+    }
+}
+
+priv fn load_items(mut db: bsqlite.Database) -> Vec<Work> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let items: Vec<Work> = []
+    if scalar(db.query("PRAGMA user_version")?) == 0 { return items }
+    let rows = db.query("SELECT record FROM worktrees ORDER BY rowid")?
+    for row in rows.rows {
+        let .Text(bytes) = row.vals[0] else { fail refused("Invalid record. Inspect forge.db.") }
+        let item: Work = std.json.decode(bytes.to_str() ?? "") catch {
+            std.json.Bad { .. } => fail refused("Unreadable record. Inspect forge.db.")
+        }
+        items.push(move item)
+    }
+    items
+}
+
+priv fn save(mut db: bsqlite.Database, item: Work, insert: bool) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let sql = if insert { "INSERT INTO worktrees(record,id) VALUES (?,?)" } else { "UPDATE worktrees SET record=? WHERE id=?" }
+    let values: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(std.json.encode(item))), .Text(std.bytes.of_str(item.id))]
+    if db.exec_params(sql, values)? != 1 { fail refused("State write uncertain. Reopen Forge to reconcile.") }
+}
+
+priv fn fresh(planned: i64) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    planned > 0 && now >= planned && now - planned < 300_000_000_000
+}
+
+test "clock rollback and expiry invalidate plans" {
+    provide { std.sys.Clock.Test } {
+        assert !fresh(1)
+        std.sys.Clock.sleep(std.time.millis(1))
+        assert fresh(1)
+        std.sys.Clock.sleep(std.time.millis(300001))
+        assert !fresh(1)
+    }
+}

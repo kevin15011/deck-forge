@@ -1,0 +1,182 @@
+namespace deck_forge
+
+priv struct Options {
+    command: str = "", project: str = "", task: str = "", branch: str = "", target: str = "",
+    state: str = "", id: str = "", plan: bool = false, confirm: str = "", loss: str = "",
+    dry: bool = false, json: bool = false
+}
+
+priv fn response(flag: str) -> str {
+    if flag == "--version" { "deck-forge 0.1.0\n" } else {
+        "Usage: deck-forge [--state-dir PATH] [--json] [--dry-run] COMMAND\n  worktree create --project PATH --task TASK [--branch NAME] [--target REF]\n  worktree list|overlaps --project PATH\n  worktree status ID\n  worktree cleanup ID (--plan | --confirm PLAN_ID [--discard LOSS_ID])\n  conventions --project PATH\n  --help | --version\n"
+    }
+}
+
+priv fn usage() -> Problem { Problem { code: 2, message: "Invalid or missing arguments. See deck-forge --help." } }
+
+priv fn parse(args: Vec<str>) -> Options fails { Problem } {
+    let opts = Options {}
+    let seen: Vec<str> = []
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("--") {
+            words.push(a.clone())
+            continue
+        }
+        if seen.contains(a) { fail usage() }
+        seen.push(a.clone())
+        if a == "--json" { opts.json = true }
+        else if a == "--dry-run" { opts.dry = true }
+        else if a == "--plan" { opts.plan = true }
+        else if a == "--help" || a == "--version" { opts.command = a.clone() }
+        else {
+            if i == args.len() || args[i].is_empty() { fail usage() }
+            let v = args[i].clone()
+            i += 1
+            match a {
+                "--project" => opts.project = v.clone(),
+                "--branch" => opts.branch = v.clone(),
+                "--target" => opts.target = v.clone(),
+                "--task" => opts.task = v.clone(),
+                "--state-dir" => opts.state = v.clone(),
+                "--confirm" => opts.confirm = v.clone(),
+                "--discard" => opts.loss = v.clone(),
+                _ => fail usage(),
+            }
+        }
+    }
+    if !opts.command.is_empty() { return opts }
+    if words.len() == 1 && words[0] == "conventions" { opts.command = "conventions" }
+    else if words.len() >= 2 && words[0] == "worktree" {
+        opts.command = words[1].clone()
+        if words.len() == 3 { opts.id = words[2].clone() }
+        if words.len() > 3 || opts.command == "conventions" { fail usage() }
+    } else { fail usage() }
+    let cmd = opts.command.clone()
+    let by_id = cmd == "status" || cmd == "cleanup"
+    if !by_id && cmd != "create" && cmd != "list" && cmd != "overlaps" && cmd != "conventions" { fail usage() }
+    if by_id == opts.id.is_empty() || by_id != opts.project.is_empty() { fail usage() }
+    if cmd == "create" {
+        if opts.task.trim().is_empty() { fail usage() }
+    } else if !opts.task.is_empty() || !opts.branch.is_empty() || !opts.target.is_empty() { fail usage() }
+    if cmd == "cleanup" {
+        if opts.plan != opts.confirm.is_empty() || (opts.plan && !opts.loss.is_empty()) { fail usage() }
+    } else if opts.plan || !opts.confirm.is_empty() || !opts.loss.is_empty() { fail usage() }
+    opts
+}
+
+test "version identifies the program" {
+    assert response("--version").starts_with("deck-forge ")
+}
+
+priv fn project_rules(opts: Options, common: str) -> Rules needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let file = "${opts.state}/${digest(common)[0..24]}.json"
+    let project = project_settings(file)?
+    let records = registrations(common)?
+    let primary = branch_of(records[0])
+    let requested = if opts.target.is_empty() { project.target.clone() } else { opts.target.clone() }
+    let target = target_ref(common, requested, primary)?
+    let revision = commit(common, target)?
+    resolve(common, revision, target, project, file, opts.command == "create")?
+}
+
+priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved: Option<Rules>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    prepare(mut db, opts.dry)?
+    let statuses: Vec<Status> = []
+    let chosen: Option<Work> = .None
+    for stored in load_items(mut db)? {
+        let item = stored.clone()
+        if !opts.dry && (item.phase == "creating" || item.phase == "removing") {
+            reconcile(mut item) ?? ()
+            if stored.phase != item.phase { save(mut db, item, false)? }
+        }
+        if item.id == opts.id { chosen = .Some(item.clone()) }
+        if (opts.command == "list" || opts.command == "overlaps") && item.common == common && item.phase != "cleaned" {
+            statuses.push(status_of(item) ?? summary(item, "unreadable"))
+        }
+    }
+    if opts.command == "status" || opts.command == "cleanup" {
+        let .Some(item) = chosen else { fail refused("Unknown work ID. Check worktree list and --state-dir.") }
+        if opts.command == "status" { return std.json.encode(status_of(item)?) }
+        return cleanup(mut db, item, opts)?
+    }
+    if opts.command == "list" { return std.json.encode(statuses) }
+    if opts.command == "overlaps" { return overlaps(statuses) }
+    let .Some(rules) = resolved else { fail usage() }
+    let primary = branch_of(registrations(common)?[0])
+    if opts.command == "conventions" { return std.json.encode(rules) }
+    create(mut db, opts, common, rules, primary)?
+}
+
+priv fn run(opts: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let state = opts.state.clone()
+    if !state.starts_with("/") || state.contains("/../") || state.contains("/./") || state.ends_with("/..") ||
+        state.ends_with("/.") || state.contains("//") || state.ends_with("/") {
+        fail refused("Use an absolute canonical state directory without a trailing slash.")
+    }
+    check_ancestors(state)?
+    let common = ""
+    if !opts.project.is_empty() {
+        common = common_dir(opts.project)?
+        check_helpers(common)?
+        guard_location(state, common, registrations(common)?)?
+    }
+    let path = "$state/forge.db"
+    if !opts.id.is_empty() && !std.sys.Fs.exists(path)? { fail refused("State unavailable. Check --state-dir and work ID.") }
+    let exists = std.sys.Fs.exists(state)?
+    if exists { private_dir(state)? }
+    let resolved: Option<Rules> = if opts.command == "create" || opts.command == "conventions" {
+        .Some(project_rules(opts, common)?)
+    } else { .None }
+    if !exists && !opts.dry { private_dir(state)? }
+    if opts.dry {
+        let db = if std.sys.Fs.exists(path)? { bsqlite.Database.open(path)? } else { bsqlite.Database.open_memory_rw()? }
+        defer bsqlite.Database.close(move db)
+        return dispatch(mut db, opts, common, resolved)?
+    }
+    std.sys.Fs.with_lock("$state/writer.lock", .Exclusive, || -> str {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+        dispatch(mut db, opts, common, resolved)?
+    })?
+}
+
+priv fn default_state() -> str needs { std.sys.Env } fails { Problem } {
+    let root = std.os.env("XDG_STATE_HOME") ?? ""
+    if root.is_empty() {
+        let home = std.os.env("HOME") ?? ""
+        if home.is_empty() { fail refused("Missing HOME. Specify --state-dir.") }
+        root = "$home/.local/state"
+    }
+    "$root/deck2/deck-forge"
+}
+
+priv fn report(problem: Problem, json: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json { std.sys.Stdio.write_out("{\"error\":${std.json.encode(problem.message)},\"code\":${problem.code}}\n")? }
+    else { std.sys.Stdio.eprintln(problem.message) }
+    problem.code
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let opts = if args.is_empty() { Options { command: "--help" } } else {
+        parse(args) catch { e => return report(e, args.contains("--json"))? }
+    }
+    if opts.command == "--help" || opts.command == "--version" {
+        std.sys.Stdio.write_out(response(opts.command))?
+        return 0
+    }
+    if opts.state.is_empty() { opts.state = default_state() catch { e => return report(e, opts.json)? } }
+    let output = run(opts) catch {
+        Problem { code, message } => return report(Problem { code, message: message.clone() }, opts.json)?,
+        std.sys.IoError { kind, .. } => return report(Problem { code: 4, message: "I/O error ($kind). Check paths, permissions, Git and file sizes." }, opts.json)?,
+        e => return report(Problem { code: 4, message: "Database error (${bsqlite.error_text(e)}). Check state and reopen Forge." }, opts.json)?,
+    }
+    let display = if opts.json { output.clone() } else { std.json.format_pretty(output) ?? output.clone() }
+    std.sys.Stdio.write_out("$display\n")?
+    0
+}

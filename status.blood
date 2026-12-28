@@ -1,0 +1,90 @@
+namespace deck_forge
+
+@derive(std.Json)
+priv struct Status {
+    id: str, path: str, branch: str, target: str, state: str, head: str = "", target_oid: str = "",
+    ahead: u64 = 0, behind: u64 = 0, locked: bool = false, changes: Vec<str> = [],
+    session: Option<str> = .None, pr: Option<str> = .None
+}
+
+priv fn split_paths(data: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for name in data.split("\0") {
+        if !name.is_empty() { paths.push(name.clone()) }
+    }
+    paths
+}
+
+priv fn summary(item: Work, state: str) -> Status {
+    Status { id: item.id.clone(), path: item.path.clone(), branch: item.branch.clone(),
+        target: item.target.clone(), state: state.clone() }
+}
+
+priv fn status_of(item: Work) -> Status needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let result = summary(item, item.phase)
+    if item.phase != "active" { return result }
+    if !std.sys.Fs.exists(item.path)? {
+        result.state = "missing"
+        return result
+    }
+    let seen = inspect(item) ?? {
+        result.state = "identity-mismatch"
+        return result
+    }
+    check_helpers(item.path)?
+    result.head = seen.head.clone()
+    result.locked = seen.locked
+    result.target_oid = commit(item.common, item.target)?
+    let counts = line(git(item.path, ["rev-list", "--count", "--left-right", "${result.head}...${result.target_oid}", "--"])?).split("\t")
+    if counts.len() != 2 { fail refused("Invalid revision counts. Inspect git rev-list.") }
+    result.ahead = std.num.parse_u64(counts[0]) catch { _ => fail refused("Invalid ahead count. Check Git history.") }
+    result.behind = std.num.parse_u64(counts[1]) catch { _ => fail refused("Invalid behind count. Check Git history.") }
+    result.changes = split_paths(git(item.path, ["status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none"])?)
+    result.state = if result.changes.is_empty() { "clean" } else { "changed" }
+    result
+}
+
+priv fn changed_paths(status: Status) -> Vec<str> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    // Disabling rename detection reports deletion and addition independently.
+    let path = status.path.clone()
+    let base = line(git(path, ["merge-base", status.target_oid.clone(), status.head.clone()])?)
+    let committed = git(path, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", base, status.head.clone(), "--"])?
+    let staged = git(path, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", "--cached", status.head.clone(), "--"])?
+    let dirty = git(path, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", "--"])?
+    let untracked = git(path, ["ls-files", "-z", "--others", "--exclude-standard", "--"])?
+    split_paths("$committed$staged$dirty$untracked")
+}
+
+@derive(std.Json)
+priv struct Overlap { path: str, ids: Vec<str> }
+
+@derive(std.Json)
+priv struct Unavailable { id: str, state: str }
+
+@derive(std.Json)
+priv struct Report { overlaps: Vec<Overlap>, unavailable: Vec<Unavailable> }
+
+priv fn overlaps(statuses: Vec<Status>) -> str needs { std.sys.Process } {
+    let unavailable: Vec<Unavailable> = []
+    let owners = Map.new<str, Vec<str>>()
+    let result: Vec<Overlap> = []
+    for status in statuses {
+        if status.state != "clean" && status.state != "changed" {
+            unavailable.push(Unavailable { id: status.id.clone(), state: status.state.clone() })
+            continue
+        }
+        let paths = changed_paths(status) ?? {
+            unavailable.push(Unavailable { id: status.id.clone(), state: "unreadable" })
+            continue
+        }
+        for path in paths {
+            let ids = owners.remove(path) ?? []
+            if !ids.contains(status.id) { ids.push(status.id.clone()) }
+            owners.insert(path.clone(), move ids)
+        }
+    }
+    for (path, ids) in owners.entries() {
+        if ids.len() > 1 { result.push(Overlap { path: path.clone(), ids: ids.clone() }) }
+    }
+    std.json.encode(Report { overlaps: result, unavailable })
+}
