@@ -54,6 +54,9 @@ priv fn options(ch: Channel, msg: Incoming) -> Options fails { std.json.Bad, Pro
         opts.key = a.key.clone()
         opts.payload = digest(std.json.encode(a))
         project = a.projectId.clone()
+    } else if one_of(msg.op, "config.get config.set enabled.set run") {
+        opts.automation = .Some(automation_args(ch, msg, mut opts)?)
+        return opts
     } else { fail wire_error("UNSUPPORTED") }
     if project != ch.project || (ch.mode != "work" && opts.command != "list" && opts.command != "status") {
         fail wire_error("UNAUTHORIZED")
@@ -75,28 +78,29 @@ priv fn local_failure(mut db: bsqlite.Database, opts: Options, code: str) -> Pro
     wire_error("UNKNOWN_OUTCOME")
 }
 
-priv fn rejection(id: str, code: str) -> str {
-    let retry = if code == "BUSY" { "true,\"retryAfterMs\":250" } else { "false" }
+priv fn rejection(id: str, code: str, detail: str = "") -> str {
+    let message = if detail == "legacy_id" { "legacy_id" } else { code.clone() }
+    let retry = if code == "BUSY" { "true,\"retryAfterMs\":250" } else if code == "GITHUB_UNAVAILABLE" { "true" } else { "false" }
     let outcome = if code == "UNKNOWN_OUTCOME" { "unknown" } else { "not_applied" }
-    "{\"v\":1,\"id\":${std.json.encode(id)},\"ok\":false,\"error\":{\"code\":\"$code\",\"message\":\"$code\",\"retryable\":$retry,\"outcome\":\"$outcome\"}}"
+    "{\"v\":1,\"id\":${std.json.encode(id)},\"ok\":false,\"error\":{\"code\":\"$code\",\"message\":\"$message\",\"retryable\":$retry,\"outcome\":\"$outcome\"}}"
 }
 
 priv fn serve(ch: Channel, msg: Incoming, end: u64) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
     if msg.op == "hello" { fail invalid() }
     let opts = options(ch, msg) catch {
-        Problem { wire, .. } => return transmit(rejection(msg.id, wire), end)?,
+        Problem { wire, message, .. } => return transmit(rejection(msg.id, wire, message), end)?,
         _ => return transmit(rejection(msg.id, "INVALID"), end)?,
     }
     // Reserve 250 ms to serialize and write. Carry the remaining duration
     // onto the monotonic clock available in the process-only Git helpers.
-    if opts.command == "list" || opts.command == "status" {
+    if opts.command == "list" || opts.command == "status" || opts.automation is .Some(_) {
         let left = end.saturating_sub(std.sys.Clock.now())
         opts.until = std.sync.wait_clock_ns() + left.saturating_sub(250_000_000)
     }
     let reading: Option<Sample> = if opts.command == "list" { .Some(measure(opts.state, opts.until)) } else { .None }
     if !opts.key.is_empty() && !connected() { fail invalid() }
     let result = run(opts, reading) catch {
-        Problem { wire, .. } => return transmit(rejection(msg.id, wire), end)?,
+        Problem { wire, message, .. } => return transmit(rejection(msg.id, wire, message), end)?,
         std.sys.IoError { kind, .. } => {
             let code = if kind is .WouldBlock { "BUSY" } else { "STORAGE" }
             return transmit(rejection(msg.id, code), end)?
@@ -131,6 +135,18 @@ priv fn finish_receipt(mut db: bsqlite.Database, item: Work, op: str) needs { st
         [value(mutation_result(item, op)), value(item.id), value(op)])?
 }
 
+priv fn replay_receipt(mut db: bsqlite.Database, opts: Options) -> str needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let rows = db.query_params("SELECT payload,result,operation FROM rpc_receipts WHERE key=?", [value(opts.key)])?
+    if rows.len() == 1 {
+        let row = rows.rows[0].vals
+        if field(row[0])? != opts.payload || field(row[2])? != opts.rpc { fail wire_error("CONFLICT") }
+        let result = field(row[1])?
+        if result.is_empty() || result == "unknown" { fail wire_error("UNKNOWN_OUTCOME") }
+        return result
+    }
+    ""
+}
+
 priv fn serve_local(mut db: bsqlite.Database, opts: Options, common: str, observe: bool, sample: Option<Sample>) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let statuses: Vec<Status> = []
     let chosen: Option<Work> = .None
@@ -153,14 +169,8 @@ priv fn serve_local(mut db: bsqlite.Database, opts: Options, common: str, observ
         }
     }
     if !opts.key.is_empty() && !observe {
-        let rows = db.query_params("SELECT payload,result,operation FROM rpc_receipts WHERE key=?", [value(opts.key)])?
-        if rows.len() == 1 {
-            let row = rows.rows[0].vals
-            if field(row[0])? != opts.payload || field(row[2])? != opts.rpc { fail wire_error("CONFLICT") }
-            let result = field(row[1])?
-            if result.is_empty() || result == "unknown" { fail wire_error("UNKNOWN_OUTCOME") }
-            return result
-        }
+        let replay = replay_receipt(mut db, opts)?
+        if !replay.is_empty() { return replay }
     }
     if opts.command == "list" {
         let .Some(resources) = sample else { fail invalid() }

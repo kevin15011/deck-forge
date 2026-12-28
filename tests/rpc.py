@@ -14,12 +14,12 @@ import ledger
 
 
 class Peer:
-    def __init__(self, f, binary=cli.BIN, host="h1", dry=False):
+    def __init__(self, f, binary=cli.BIN, host="h1", dry=False, env=None):
         self.cap = secrets.token_hex(32)
         self.p = subprocess.Popen([binary, "rpc", "--state-dir", f.state,
                                    "--project-id", "p1", "--project", f.repo],
                                   stdin=-1, stdout=-1, stderr=-1, start_new_session=True,
-                                  env={"PATH": "/usr/bin:/bin", "HOME": f.env["HOME"]})
+                                  env={"PATH": f.env["PATH"], "HOME": f.env["HOME"], **(env or {})})
         self.hello = dict(v=1, id="d1", op="hello", args=dict(
             min=1, max=1, nonce="n1", cap=self.cap, hostId=host,
             scope=dict(project="p1", mode="work", revision=1), dryRun=dry))
@@ -111,8 +111,7 @@ def operations(f):
     assert set(peer.start()) == set(contract.schema["forge"]) - {"hello"}
     golden = [json.loads(s) for s in (contract.root / "protocol-v1.jsonl").read_text().splitlines()]
     assert peer.call("work.inspect", workId="w") == golden[4]
-    for op in ("run", "config.get", "config.set", "enabled.set", "other"):
-        assert peer.call(op)["error"]["code"] == "UNSUPPORTED"
+    assert peer.call("other")["error"]["code"] == "UNSUPPORTED"
     assert peer.call("work.create", **{**create, "openPr": True})["error"]["code"] == "UNSUPPORTED"
     assert peer.call("work.create", **create, extra=True)["error"]["code"] == "INVALID"
     work = peer.call("work.create", **create)["result"]
@@ -285,13 +284,15 @@ def budget(f, probe):
 
 def upgrade(f):
     f.create()
+    ledger.rows(f, "drop table issues")
+    ledger.rows(f, "drop table automation")
     ledger.rows(f, "drop table rpc_receipts")
     ledger.rows(f, "pragma user_version=2")
     replay_peer = Peer(f)
     replay_peer.start()
     assert replay_peer.call("work.create", **create)["ok"]
     replay_peer.close()
-    assert ledger.rows(f, "pragma user_version") == [(3,)]
+    assert ledger.rows(f, "pragma user_version") == [(4,)]
     assert len(f.cli("list")) == 2
 
 

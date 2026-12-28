@@ -1,5 +1,5 @@
 {"v":1,"id":"d1","op":"hello","args":{"min":1,"max":1,"nonce":"n1","cap":"00000000000000000000000000000000","scope":{"project":"p1","mode":"work","revision":1},"hostId":"h1","dryRun":false}}
-{"v":1,"id":"d1","ok":true,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["status","work.inspect","work.create","cleanup.plan","cleanup.apply"]}}
+{"v":1,"id":"d1","ok":true,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["config.get","config.set","enabled.set","run","status","work.inspect","work.create","cleanup.plan","cleanup.apply"]}}
 {"v":1,"id":"f1","cap":"00000000000000000000000000000000","op":"operation.get","args":{"key":"turn:w:initial"}}
 {"v":1,"id":"d2","cap":"00000000000000000000000000000000","op":"work.inspect","args":{"projectId":"p1","workId":"w"}}
 {"v":1,"id":"d2","ok":false,"error":{"code":"NOT_FOUND","message":"NOT_FOUND","outcome":"not_applied","retryable":false}}
@@ -12,3 +12,5 @@
 {"v":1,"id":"d5","ok":true,"result":{"workId":"w1","state":"incomplete","branch":"deck/task","path":"/sandbox/w1"}}
 {"v":1,"id":"d6","cap":"00000000000000000000000000000000","op":"work.inspect","args":{"projectId":"p1","workId":"w1"}}
 {"v":1,"id":"d6","ok":true,"result":{"worktree":{"id":"w1","state":"incomplete","path":"/sandbox/w1","branch":"deck/task","target":"main","head":"","target_oid":"","ahead":0,"behind":0,"locked":false,"changes":[],"session":null,"pr":null},"overlaps":[],"reason":"Overlaps incomplete. Some worktrees could not be checked."}}
+{"v":1,"id":"d7","cap":"0000000000000000000000000000000000000000000000000000000000000000","op":"config.get","args":{"projectId":"p1"}}
+{"v":1,"id":"d7","ok":true,"result":{"revision":0,"enabled":false,"config":null}}

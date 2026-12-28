@@ -1,7 +1,7 @@
 namespace deck_forge
 
 priv struct Options {
-    command: str = "", project: str = "", task: str = "", branch: str = "", target: str = "",
+    automation: Option<Automation> = .None, command: str = "", project: str = "", task: str = "", branch: str = "", target: str = "",
     state: str = "", id: str = "", plan: bool = false, confirm: str = "", loss: str = "",
     dry: bool = false, json: bool = false,
     rpc: str = "", key: str = "", payload: str = "", observed: str = "",
@@ -159,6 +159,9 @@ priv fn run(opts: Options, measured: Option<Sample> = .None) -> str needs { std.
     if opts.rpc.is_empty() && !opts.id.is_empty() && !std.sys.Fs.exists(path)? { fail refused("State unavailable. Check --state-dir and work ID.") }
     let exists = std.sys.Fs.exists(state)?
     if exists { private_dir(state, opts.until)? }
+    if opts.automation is .Some(request) {
+        return automate(opts, common, request)?
+    }
     let resolved: Option<Rules> = if opts.rpc.is_empty() && (opts.command == "create" || opts.command == "conventions") {
         .Some(project_rules(opts, common)?)
     } else { .None }
@@ -179,8 +182,8 @@ priv fn run(opts: Options, measured: Option<Sample> = .None) -> str needs { std.
             let probe = bsqlite.Database.open(path)?
             defer bsqlite.Database.close(move probe)
             let version = scalar(probe.query("PRAGMA user_version")?)
-            if version > 3 || version < 0 { fail refused("Unknown schema. Check the Forge version.") }
-            if reading && version < 3 { return dispatch(mut probe, opts, common, resolved, true)? }
+            if version > 4 || version < 0 { fail refused("Unknown schema. Check the Forge version.") }
+            if reading && version < 4 { return dispatch(mut probe, opts, common, resolved, true)? }
         }
         let db = bsqlite.Database.open_rw(path)?
         defer bsqlite.Database.close(move db)

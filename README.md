@@ -6,6 +6,23 @@ branches after cleanup. Ignored-file copying is opt-in.
 For the private Deck child, launch arguments, operation support and crash
 recovery rules, see [protocol v1](protocol-v1.md).
 
+## GitHub issue queue
+
+The private RPC child can preview and queue issues on GitHub.com. Give the
+launcher a trusted PATH containing the user's authenticated `gh` and its
+normal home or credential configuration. The local worktree CLI needs neither.
+
+Start with `config.get`, save the approved repository, label, user IDs and
+project settings with `config.set`, then preview `run` on a dry-run channel.
+Automation starts disabled. Enabling with `enabled.set` verifies the IDs.
+Every configuration replacement turns automation off again. Organization
+repositories require explicit human users.
+
+Manual and scheduled runs report a decision per issue and share one durable
+queue. A run starts zero jobs. It creates no checkout, session, comment or PR.
+Deck supplies the schedule. See [the RPC contract](protocol-v1.md) for limits,
+reason codes and retry rules. The test suite uses a local fake `gh`.
+
 ## Build and test
 
 Use Blood 0.0.25 (tested with store vintage `e480e909`), Clang 18 and system
@@ -80,10 +97,10 @@ hidden index flags, special files or nesting above
 Use `--state-dir /absolute/private/path` or the default
 `${XDG_STATE_HOME:-~/.local/state}/deck2/deck-forge`. Use a physical path
 outside the repository, owned by you with mode 0700. Forge creates it if
-absent. It holds `forge.db` (SQLite schema 3, WAL, FULL), a writer lock and
+absent. It holds `forge.db` (SQLite schema 4, WAL, FULL), a writer lock and
 `worktrees/PROJECT_ID/WORK_ID`. After an interruption, the next normal run
-checks the Git registration and recorded identities. The first create or
-cleanup write upgrades schema 1 or 2 in transactional steps. Read commands and dry
+checks the Git registration and recorded identities. The first create, cleanup or
+automation write upgrades schemas 1 through 3 in transactional steps. Read commands and dry
 runs leave the schema unchanged. Worktree commands never retry a previous
 creation. A temporary Git or filesystem error leaves the intent open for
 another observation. An interrupted copy requires inspection. A persistent

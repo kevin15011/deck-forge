@@ -11,8 +11,11 @@ python3 tests/cli.py &
 integration=$!
 python3 tests/rpc.py &
 rpc=$!
+python3 tests/github.py &
+github=$!
 result=0
 blood test || result=1
+wait "$github" || result=1
 wait "$rpc" || result=1
 wait "$integration" || result=1
 wait "$recovery" || result=1

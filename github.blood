@@ -1,0 +1,227 @@
+namespace deck_forge
+
+priv const BIND_QUERY: str = "query ForgeBindings($$owner:String!,$$name:String!,$$label:String!,$$users:[ID!] = []) { repository(owner:$$owner,name:$$name){id owner{kind:__typename id} label(name:$$label){id} } users:nodes(ids:$$users){id kind:__typename} }"
+priv const LIST_QUERY: str = "query ForgeIssues($$owner:String!,$$name:String!,$$label:String!,$$after:String) { repository(owner:$$owner,name:$$name){id owner{kind:__typename id} label(name:$$label){id} issues(first:100,after:$$after,states:[OPEN],labels:[$$label],orderBy:{field:CREATED_AT,direction:ASC}){totalCount pageInfo{hasNextPage endCursor} nodes{id number}}}  }"
+priv const ISSUE_QUERY: str = "query ForgeIssue($$owner:String!,$$name:String!,$$label:String!,$$number:Int!,$$branch:String!,$$after:String) { repository(owner:$$owner,name:$$name){id owner{kind:__typename id} label(name:$$label){id} pullRequests(headRefName:$$branch,states:[OPEN,CLOSED,MERGED],first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id headRefName}} issue(number:$$number){id number state labels(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id}} closedByPullRequestsReferences(includeClosedPrs:true,first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id}} timelineItems(first:100,after:$$after,itemTypes:[LABELED_EVENT,UNLABELED_EVENT,CROSS_REFERENCED_EVENT,CONNECTED_EVENT]){totalCount pageInfo{hasNextPage endCursor} nodes{kind:__typename ... on LabeledEvent{id createdAt label{id} actor{kind:__typename ... on User{id}}} ... on UnlabeledEvent{id createdAt label{id}} ... on CrossReferencedEvent{id source{kind:__typename}} ... on ConnectedEvent{id source{kind:__typename} subject{kind:__typename}}}}}}  }"
+
+@derive(std.Json)
+priv struct Entity { id: str = "", kind: str = "", headRefName: str = "" }
+@derive(std.Json)
+priv struct Page { hasNextPage: bool, endCursor: Option<str> }
+@derive(std.Json)
+priv struct Links { totalCount: u64, pageInfo: Page, nodes: Vec<Entity> }
+@derive(std.Json)
+priv struct IssueRef { id: str, number: i64 }
+@derive(std.Json)
+priv struct IssueList { totalCount: u64, pageInfo: Page, nodes: Vec<IssueRef> }
+@derive(std.Json)
+priv struct Event {
+    kind: str, id: str, createdAt: str = "", label: Option<Entity> = .None, actor: Option<Entity> = .None,
+    source: Option<Entity> = .None, subject: Option<Entity> = .None
+}
+@derive(std.Json)
+priv struct History { totalCount: u64, pageInfo: Page, nodes: Vec<Event> }
+@derive(std.Json)
+priv struct Issue {
+    id: str, number: i64, state: str, labels: Links, closedByPullRequestsReferences: Links, timelineItems: History
+}
+@derive(std.Json)
+priv struct Repository {
+    id: str, owner: Entity, label: Option<Entity>, issues: Option<IssueList> = .None,
+    issue: Option<Issue> = .None, pullRequests: Option<Links> = .None
+}
+@derive(std.Json)
+priv struct GraphData { repository: Repository, users: Option<Vec<Entity>> = .None }
+@derive(std.Json)
+priv struct GraphResponse { data: GraphData, @std.Json(raw: true) errors: str = "" }
+
+priv fn incomplete() -> Problem { refused("incomplete_evidence") }
+
+// Next-generation IDs carry a type separator absent from legacy base64 IDs.
+priv fn require_node(id: str) fails { Problem } {
+    if !opaque(id) { fail incomplete() }
+    if !id.contains("_") { fail Problem { code: 3, wire: "INVALID", message: "legacy_id" } }
+}
+
+priv fn graphql(c: Config, env: Vec<str>, until: u64, query: str, extra: Vec<str>) -> Repository needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command("gh")
+    cmd.cwd = "/"
+    cmd.env = .Some(env.clone())
+    cmd.args = ["api", "graphql", "--hostname", "github.com", "-H", "X-Github-Next-Global-ID: 1", "-f", "query=$query",
+        "-f", "owner=${c.owner}", "-f", "name=${c.repository}", "-f", "label=${c.label}"]
+    for arg in extra { cmd.args.push(arg.clone()) }
+    let left = until.saturating_sub(std.sync.wait_clock_ns())
+    if left == 0 { fail incomplete() }
+    cmd.timeout_ns = if left < 5_000_000_000 { left } else { 5_000_000_000 }
+    let result = std.sys.run_bytes(cmd, 4194304) catch { _ => fail incomplete() }
+    let .Code { code } = result.status else { fail incomplete() }
+    if code != 0 {
+        let diagnostic = result.stderr.to_str() ?? ""
+        if code == 4 || diagnostic.contains("HTTP 401") || diagnostic.contains("gh auth login") {
+            fail Problem { code: 3, wire: "UNAUTHORIZED", message: "incomplete_evidence" }
+        }
+        fail incomplete()
+    }
+    if result.truncated || result.timed_out { fail incomplete() }
+    let src = result.stdout.to_str() catch { _ => fail incomplete() }
+    let p = std.json.Pull.new(src)
+    if !(unique_fields(mut p, 0) ?? false) || !p.at_end() { fail incomplete() }
+    let reply: GraphResponse = std.json.decode(src) catch { _ => fail incomplete() }
+    if !reply.errors.is_empty() { fail incomplete() }
+    let repo = reply.data.repository
+    require_node(repo.id)?
+    require_node(repo.owner.id)?
+    if repo.id != c.repositoryId { fail refused("repository_changed") }
+    if repo.owner.id != c.ownerId || repo.owner.kind != c.ownerType { fail refused("owner_changed") }
+    let .Some(label) = repo.label else { fail refused("label_changed") }
+    require_node(label.id)?
+    if label.id != c.labelId { fail refused("label_changed") }
+    if query == BIND_QUERY {
+        let .Some(users) = reply.data.users else { fail incomplete() }
+        if users.len() != c.allowedUserIds.len() { fail incomplete() }
+        for i in 0..users.len() {
+            require_node(users[i].id)?
+            if users[i].kind != "User" || users[i].id != c.allowedUserIds[i] { fail refused("user_changed") }
+        }
+    }
+    repo.clone()
+}
+
+priv fn bindings(c: Config, env: Vec<str>, until: u64) needs { std.sys.Process } fails { Problem } {
+    let args: Vec<str> = []
+    for id in c.allowedUserIds {
+        args.push("-f")
+        args.push("users[]=$id")
+    }
+    let _ = graphql(c, env, until, BIND_QUERY, args)?
+}
+
+priv struct Pages { seen: Set<str>, cursor: str = "", total: u64 = 0 }
+
+priv fn next_page(mut pages: Pages, page: Page, total: u64, count: u64, size: u64) -> bool fails { Problem } {
+    if pages.cursor.is_empty() { pages.total = total }
+    if total != pages.total || count > total || size > 100 || page.hasNextPage != (count < total) { fail incomplete() }
+    if !page.hasNextPage { return false }
+    let .Some(cursor) = page.endCursor else { fail incomplete() }
+    if size == 0 || cursor.is_empty() || cursor.len() > 2048 || cursor.contains("\0") ||
+        !pages.seen.insert(cursor.clone()) { fail incomplete() }
+    pages.cursor = cursor.clone()
+    true
+}
+
+priv fn issues(c: Config, env: Vec<str>, until: u64) -> Vec<IssueRef> needs { std.sys.Process } fails { Problem } {
+    let pages = Pages { seen: Set.new<str>() }
+    let found: Vec<IssueRef> = []
+    let ids = Set.new<str>()
+    let numbers = Set.new<i64>()
+    loop {
+        let args: Vec<str> = if pages.cursor.is_empty() { [] } else { ["-f", "after=${pages.cursor}"] }
+        let repo = graphql(c, env, until, LIST_QUERY, args)?
+        let .Some(page) = repo.issues else { fail incomplete() }
+        if page.totalCount > 3000 { fail incomplete() }
+        for item in page.nodes {
+            require_node(item.id)?
+            if item.number <= 0 || item.number > 2147483647 ||
+                !ids.insert(item.id.clone()) || !numbers.insert(item.number) { fail incomplete() }
+            found.push(item.clone())
+        }
+        if !next_page(mut pages, page.pageInfo, page.totalCount, found.len(), page.nodes.len())? { break }
+    }
+    found
+}
+
+priv fn issue_branch(number: i64) -> str { "deck/issue-$number-forge" }
+
+priv fn complete(links: Links) -> bool fails { Problem } {
+    if links.pageInfo.hasNextPage || links.totalCount != links.nodes.len() || links.totalCount > 100 { return false }
+    let seen = Set.new<str>()
+    for node in links.nodes {
+        require_node(node.id)?
+        if !seen.insert(node.id.clone()) { return false }
+    }
+    true
+}
+
+priv fn eligibility(c: Config, events: Vec<Event>) -> str {
+    let result = "missing_history"
+    let last = ""
+    for event in events {
+        if event.kind == "CrossReferencedEvent" || event.kind == "ConnectedEvent" {
+            if event.kind == "ConnectedEvent" {
+                let .Some(subject) = event.subject else { return "incomplete_evidence" }
+                if subject.kind == "PullRequest" { return "associated_pr" }
+                if subject.kind != "Issue" { return "incomplete_evidence" }
+            }
+            let .Some(node) = event.source else { return "incomplete_evidence" }
+            if node.kind == "Issue" { continue }
+            if node.kind != "PullRequest" { return "incomplete_evidence" }
+            return if event.kind == "ConnectedEvent" { "associated_pr" } else { "review_mention" }
+        }
+        if !one_of(event.kind, "LabeledEvent UnlabeledEvent") { return "incomplete_evidence" }
+        let .Some(label) = event.label else { return "incomplete_evidence" }
+        if !opaque(label.id) { return "incomplete_evidence" }
+        if !label.id.contains("_") { return "legacy_id" }
+        if label.id != c.labelId { continue }
+        if event.createdAt.len() != 20 || !event.createdAt.ends_with("Z") { return "ambiguous_history" }
+        // A later application strictly newer than every earlier timestamp
+        // resolves an old tie or inversion without guessing the order.
+        if event.createdAt <= last {
+            result = "ambiguous_history"
+            continue
+        }
+        last = event.createdAt.clone()
+        result = "label_removed"
+        if event.kind == "LabeledEvent" {
+            result = "missing_actor"
+            if event.actor is .Some(actor) {
+                if actor.kind != "User" { result = "nonhuman_actor" }
+                else if !opaque(actor.id) { result = "missing_actor" }
+                else if !actor.id.contains("_") { result = "legacy_id" }
+                else if (c.ownerType == "User" && actor.id == c.ownerId) || c.allowedUserIds.contains(actor.id) {
+                    result = "eligible"
+                } else { result = "unauthorized_actor" }
+            }
+        }
+    }
+    result
+}
+
+// Reusable before execution and publication. Every page repeats the mutable
+// issue and association checks, and must still identify the same issue.
+priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef) -> str needs { std.sys.Process } fails { Problem } {
+    let pages = Pages { seen: Set.new<str>() }
+    let events: Vec<Event> = []
+    let ids = Set.new<str>()
+    let branch = issue_branch(item.number)
+    loop {
+        let args: Vec<str> = ["-F", "number=${item.number}", "-f", "branch=$branch"]
+        if !pages.cursor.is_empty() {
+            args.push("-f")
+            args.push("after=${pages.cursor}")
+        }
+        let repo = graphql(c, env, until, ISSUE_QUERY, args)?
+        let .Some(issue) = repo.issue else { fail incomplete() }
+        let .Some(prs) = repo.pullRequests else { fail incomplete() }
+        require_node(issue.id)?
+        if issue.id != item.id || issue.number != item.number { return "issue_changed" }
+        if issue.state != "OPEN" { return "not_open" }
+        if !complete(issue.labels)? || !complete(prs)? || !complete(issue.closedByPullRequestsReferences)? { fail incomplete() }
+        let present = false
+        for label in issue.labels.nodes { if label.id == c.labelId { present = true } }
+        if !present { return "label_missing" }
+        if !issue.closedByPullRequestsReferences.nodes.is_empty() { return "associated_pr" }
+        for pr in prs.nodes {
+            if pr.headRefName == branch { return "associated_pr" }
+            if pr.headRefName.is_empty() { fail incomplete() }
+        }
+        let page = issue.timelineItems
+        if page.totalCount > 20000 { fail incomplete() }
+        for event in page.nodes {
+            require_node(event.id)?
+            if !ids.insert(event.id.clone()) { fail incomplete() }
+            events.push(event.clone())
+        }
+        if !next_page(mut pages, page.pageInfo, page.totalCount, events.len(), page.nodes.len())? { break }
+    }
+    eligibility(c, events)
+}

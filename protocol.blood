@@ -1,7 +1,7 @@
 namespace deck_forge
 
 priv struct Channel {
-    state: str, root: str, project: str, cap: str = "", host: str = "",
+    gh_env: Vec<str> = [], state: str, root: str, project: str, cap: str = "", host: str = "",
     revision: i64 = 0, mode: str = "", dry: bool = true,
     input: std.bytes.Bytes, offset: u64 = 0, ids: Set<str>, serial: u64 = 0
 }
@@ -130,23 +130,30 @@ priv fn handshake(mut ch: Channel) needs { std.os.Libc, std.sys.Stdio, std.sys.C
     ch.revision = h.scope.revision
     ch.mode = h.scope.mode.clone()
     ch.dry = h.dryRun
-    let features = if ch.mode == "read" { "[\"status\",\"work.inspect\"]" } else if ch.dry {
-        "[\"status\",\"work.inspect\",\"work.create\",\"cleanup.plan\"]"
-    } else { "[\"status\",\"work.inspect\",\"work.create\",\"cleanup.plan\",\"cleanup.apply\"]" }
+    let features = if ch.mode == "read" { "[\"config.get\",\"status\",\"work.inspect\"]" } else if ch.dry {
+        "[\"config.get\",\"status\",\"work.inspect\",\"run\",\"work.create\",\"cleanup.plan\"]"
+    } else { "[\"config.get\",\"status\",\"work.inspect\",\"run\",\"work.create\",\"cleanup.plan\",\"config.set\",\"enabled.set\",\"cleanup.apply\"]" }
     transmit(reply(msg.id, "{\"protocol\":1,\"version\":\"0.1.0\",\"nonce\":${std.json.encode(h.nonce)},\"features\":$features}"), end)?
 }
 
-priv fn protocol(args: Vec<str>) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+priv fn protocol(args: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
     if args.len() != 7 || args[1] != "--state-dir" || args[3] != "--project-id" || args[5] != "--project" ||
         !opaque(args[4]) || !args[6].starts_with("/") { fail invalid() }
     let ch = Channel { state: args[2].clone(), project: args[4].clone(), root: args[6].clone(),
         input: std.bytes.Bytes.new(), ids: Set.new<str>() }
+    ch.gh_env = ["GH_PROMPT_DISABLED=1", "GIT_TERMINAL_PROMPT=0", "GH_NO_UPDATE_NOTIFIER=1", "GH_PAGER=cat"]
+    for key in ["PATH", "HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GH_TOKEN", "GITHUB_TOKEN", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+        "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        let v = std.os.env(key) ?? ""
+        if !v.is_empty() { ch.gh_env.push("$key=$v") }
+    }
     handshake(mut ch)?
     loop {
         let end = deadline(10)
         let src = receive(mut ch, end)?
         if src.is_empty() { return }
         let msg = incoming(mut ch, src)?
+        if msg.op == "run" { end += 50_000_000_000 }
         serve(ch, msg, end)?
     }
 }

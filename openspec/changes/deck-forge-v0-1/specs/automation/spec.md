@@ -18,6 +18,12 @@ Scheduled and manual scans SHALL share one ledger and admit each issue at most o
 - **WHEN** manual and scheduled scans overlap
 - **THEN** no work is admitted for it
 
+#### Scenario: More issues than one scan can examine
+- **GIVEN** more labeled issues than the time budget allows, many of them ineligible
+- **WHEN** scans repeat
+- **THEN** each scan continues after the last examined issue
+- **AND** every issue is eventually examined
+
 ### Requirement: Capacity limits (Q-01)
 Forge SHALL respect global and per-project limits and CPU, memory and disk thresholds, and keep the remaining work queued. Unknown measurements SHALL postpone admission.
 

@@ -63,7 +63,7 @@ Deck launches a verified executable by absolute path with private pipes and a mi
 - No capability in process arguments, environment, logs or permanent configuration.
 - Git and `gh` subprocesses never inherit the protocol pipes.
 - Maximum frame size 1 MiB. Reject invalid UTF-8, duplicate object fields, invalid types and unknown operations.
-- Handshake deadline 3 seconds. Default RPC deadline 10 seconds. Model calls may use 45 seconds.
+- Handshake deadline 3 seconds. Default RPC deadline 10 seconds. Model calls may use 45 seconds. `run` may use 60 seconds.
 - Use host-generated cryptographic randomness. Forge treats the capability as opaque.
 - Close the channel on malformed framing, capability mismatch or incompatible major version.
 
@@ -109,7 +109,7 @@ Subsequent envelopes:
 
 `outcome` is `not_applied`, `applied` or `unknown`. It reflects whether the durable intent was committed, never the wording of a message. A busy writer lock answers `BUSY`, retryable and `not_applied`. An error answered to a replayed key describes only that attempt. If an earlier attempt with the same key ended `unknown`, it stays unknown until a replay returns its receipt. A timeout or broken connection after a mutating request implies `unknown` until reconciled.
 
-Standard error codes include `INVALID`, `UNAUTHORIZED`, `INCOMPATIBLE`, `DISABLED`, `STALE`, `CONFLICT`, `BUSY`, `NOT_FOUND`, `PROFILE_UNAVAILABLE`, `MODEL_UNAVAILABLE`, `APPROVAL_REQUIRED`, `RATE_LIMITED`, `STORAGE`, `UNSAFE` and `UNKNOWN_OUTCOME`.
+Standard error codes include `INVALID`, `UNAUTHORIZED`, `INCOMPATIBLE`, `DISABLED`, `STALE`, `CONFLICT`, `BUSY`, `GITHUB_UNAVAILABLE` (retryable), `NOT_FOUND`, `PROFILE_UNAVAILABLE`, `MODEL_UNAVAILABLE`, `APPROVAL_REQUIRED`, `RATE_LIMITED`, `STORAGE`, `UNSAFE` and `UNKNOWN_OUTCOME`.
 
 ### 4.3 Forge calls into Deck
 
@@ -159,7 +159,7 @@ No protocol operation accepts a raw runner executable, arbitrary model identifie
 
 Deck owns global installation and enablement. Forge owns operational configuration. Deck retains an authorization projection containing the approved repository, target, profile, policy revision and permissions. Changes use compare-and-swap revisions and reconcile both sides before new work. A partial update fails closed.
 
-`enabled.set` authorizes project automation separately from global installation. A read-only preview remains available when automation is off. Manual issue execution uses the same enabled-state authorization as scheduling.
+`enabled.set` authorizes project automation separately from global installation. A read-only preview remains available when automation is off. Manual issue execution uses the same enabled-state authorization as scheduling. Replacing the configuration turns automation off until it is enabled again.
 
 ### 4.5 Idempotency and continuity
 
@@ -333,6 +333,12 @@ Use the user’s authenticated `gh` and system Git. Resolve and bind immutable r
 GitHub exposes label events and their actors in its [issue event documentation](https://docs.github.com/en/rest/using-the-rest-api/issue-event-types). Use paginated GraphQL connections for stable identities and linked PRs, including `closedByPullRequestsReferences(includeClosedPrs:true)`, with relevant timeline references and exact branch matches as additional evidence. See the [GitHub GraphQL schema](https://github.com/octokit/graphql-schema/blob/main/schema.graphql) and [`gh api` pagination](https://cli.github.com/manual/gh_api).
 
 A pre-existing associated open, merged or closed PR prevents new automatic work. An incidental mention with unclear linkage requires review. An incomplete scan is never evidence of absence.
+
+Send `X-Github-Next-Global-ID: 1` on every GraphQL call and store only IDs in that format. By default GitHub still returns deprecated IDs for older objects, so a change of default would make processed issues look new. Refuse the old format instead of translating it. Deck obtains configuration IDs with the same header.
+
+One issue costs about one second of GitHub time. A scan skips issues already in the ledger, saves the last examined issue and resumes after it, wrapping around. Issues left for lack of time are reported apart from incomplete evidence. Keep only the last 100 `run` receipts. Replaying an older key scans again, and the ledger still prevents duplicates.
+
+The automatic branch for issue N is `deck/issue-N-forge`.
 
 ### Publication
 

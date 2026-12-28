@@ -13,10 +13,11 @@ Requirement IDs refer to `specs/`. A slice is done when its acceptance passes on
 - [x] 2. Safe copying of approved ignored files (WT-03). Depends on 1
 - [x] 3. Durable ledger: migrations, intents, crash recovery, queue, resource gates (Q-01, RC-01). Depends on 1
 - [x] 4. Protocol v1 schemas, transcripts and stateful fake Deck (FC-01, RC-02, RC-03 simulated)
-- [ ] 5. GitHub eligibility and duplicate prevention (GH-01, GH-02). Depends on 3, 4
+- [x] 5. GitHub eligibility and duplicate prevention (GH-01, GH-02). Depends on 3, 4
 - [ ] 6. Visible-session workflow against the fake (AI-01). Depends on 2, 3, 4, 5
   - Limit repeated failed preparations, so one item cannot hold its slot forever
   - Settle automatic work and release its slot when its worktree is cleaned
+  - Let the user admit an issue held only because a PR mentions it
 - [ ] 7. PR publication, CI and reviewer follow-up (PR-01, PR-02, PR-03). Depends on 6
 - [ ] 8. Two-platform release candidate and dry-run (DEV-01). Depends on 7 and a macOS runner
 

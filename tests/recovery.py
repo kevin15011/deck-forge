@@ -11,6 +11,7 @@ import tempfile
 import cli
 import ledger
 import fake_deck
+import github
 import rpc
 
 
@@ -68,6 +69,16 @@ sys.exit(code)
         if std.sys.Fs.exists("${opts.state}/budget") ?? false {
             Sample { taken: 0, busy: 0, memory: Space {}, disk: Space {} }
         } else { measure(opts.state, opts.until) }"""))
+    source = folder / "automation.blood"
+    source.write_text(source.read_text().replace("enqueue(mut db, Request", """
+                    if !std.sys.Fs.exists("${opts.state}/short-scan")? { let _ = git(common, ["boundary"])? }
+                    enqueue(mut db, Request"""))
+    # Advance the observation clock to its deadline after two issue reads. Start past the normal ten seconds.
+    source.write_text(source.read_text()
+                      .replace("let start: u64 = 0", "let fetched: u64 = 0\n    let start: u64 = 0")
+                      .replace("a.last = item.number", "fetched += 1\n            a.last = item.number")
+                      .replace("let now = std.sync.wait_clock_ns()",
+                               "let now = if fetched >= 2 { until } else { std.sync.wait_clock_ns()+12_000_000_000 }"))
     source = folder / "cleanup.blood"
     checkpoint = "if current != fingerprint"
     source.write_text(source.read_text().replace(checkpoint, """
@@ -194,6 +205,6 @@ with tempfile.TemporaryDirectory() as directory:
             exercise.__name__ = test.__name__
             return exercise
 
-        rpc_cases = [rpc.crash_replay, rpc.incomplete, rpc.budget, rpc.unproven, rpc.expired]
+        rpc_cases = [github.progress, github.crash_scan, rpc.crash_replay, rpc.incomplete, rpc.budget, rpc.unproven, rpc.expired]
         list(pool.map(cli.run, [ledger.live, partial_copy, occupied, interrupted_copy,
                                 recovery, mismatch, *map(rpc_case, rpc_cases)]))
