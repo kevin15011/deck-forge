@@ -10,7 +10,7 @@ Requirement IDs refer to `specs/`. A slice is done when its acceptance passes on
 ## deck-forge repository
 
 - [x] 1. Mode 1 CLI: create, list, status, overlaps, conventions, cleanup plan and confirmed cleanup, minimal state (WT-01, WT-02, WT-04, WT-05, CV-01)
-- [ ] 2. Safe copying of approved ignored files (WT-03). Depends on 1
+- [x] 2. Safe copying of approved ignored files (WT-03). Depends on 1
 - [ ] 3. Durable ledger: migrations, intents, crash recovery, queue, resource gates (Q-01, RC-01). Depends on 1
 - [ ] 4. Protocol v1 schemas, transcripts and stateful fake Deck (FC-01, RC-02, RC-03 simulated)
 - [ ] 5. GitHub eligibility and duplicate prevention (GH-01, GH-02). Depends on 3, 4

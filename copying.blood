@@ -1,0 +1,171 @@
+namespace deck_forge
+
+// Start at / so even the physical checkout path is traversed without following
+// links. Each recursive call holds its parent open until the leaf is bound.
+priv fn open_component(dir: std.os.DirFd, parts: Vec<str>, i: u64, start: u64, create: bool) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let name = parts[i].clone()
+    if i + 1 == parts.len() {
+        let flags = if create { std.sys.open_flags(.CreateNew) | std.os.o_nofollow() }
+            else { std.sys.open_flags(.ReadNonBlockNoFollow) }
+        return dir.open_at_bytes(name, flags, 384)?
+    }
+    let child = dir.open_dir_at_nofollow(name) catch {
+        std.os.Errno { code } => {
+            if !create || i < start || code != std.os.ENOENT { fail std.os.Errno { code } }
+            dir.mkdir_at_bytes(name, 448)?
+            dir.open_dir_at_nofollow(name)?
+        }
+    }
+    defer child.close_quiet()
+    open_component(child, parts, i + 1, start, create)?
+}
+
+priv fn copy_fd(root: str, path: str, create: bool) -> std.os.Fd needs { std.os.Libc } fails { Problem } {
+    let dir = std.os.DirFd.open_dir("/") catch { _ => fail refused("Cannot open filesystem root.") }
+    defer dir.close_quiet()
+    open_component(dir, "$root/$path".split("/"), 1, root.split("/").len(), create) catch {
+        _ => fail refused("Cannot safely open $path. Check for links, missing sources or existing destinations.")
+    }
+}
+
+priv fn check_source(st: std.sys.Stat, path: str) fails { Problem } {
+    if !(st.kind is .File) || st.nlink != 1 || st.len > 1048576 {
+        fail refused("Expected a single-link regular file of at most 1 MiB at $path.")
+    }
+}
+
+priv fn check_ignored(root: str, path: str) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    if !git(root, ["ls-files", "-z", "--", path.clone()])?.is_empty() ||
+        invoke(root, ["check-ignore", "--", path.clone()], true)?.is_empty() {
+        fail refused("Copy path must be untracked and ignored by Git: $path")
+    }
+}
+
+priv fn validate_paths(paths: Vec<str>) fails { Problem } {
+    if paths.len() > 32 { fail refused("Approve at most 32 ignored files.") }
+    let seen = Set.new<str>()
+    for path in paths {
+        let lower = std.text.ascii_lower_str(path)
+        if path.is_empty() || path.split("/").len() > 64 { fail refused("Expected a file path at most 64 components deep.") }
+        if seen.contains(lower) { fail refused("Duplicate or case-ambiguous copy path.") }
+        let _ = seen.insert(lower.clone())
+        for part in lower.split("/") {
+            if part.is_empty() || part == "." || part == ".." || part == ".git" || part == ".gitignore" ||
+                part == ".gitattributes" || part == ".gitmodules" || part.ends_with(".") || part.ends_with(" ") {
+                fail refused("Use exact relative file paths outside Git metadata.")
+            }
+            for i in 0..part.len() {
+                let b = part.byte(i)
+                if b < 32 || b > 126 || "*?[]:\\{}".contains(part[i..i+1]) {
+                    fail refused("Use plain ASCII copy paths without glob or pathspec syntax.")
+                }
+            }
+        }
+    }
+}
+
+// Git has no check-ignore --source. Require identical applicable ignore files
+// before relying on the primary checkout's result, then ask Git again in situ.
+priv fn preflight(root: str, common: str, revision: str, paths: Vec<str>, names: Vec<str>) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    validate_paths(paths)?
+    if physical(root)? != root || common_dir(root)? != common ||
+        !invoke(root, ["config", "--get", "core.excludesfile"], true)?.is_empty() {
+        fail refused("Copy requires a physical primary checkout and standard Git excludes.")
+    }
+
+    let checked = Set.new<str>()
+    for path in paths {
+        let key = std.text.ascii_lower_str(path)
+        for tracked in names {
+            let lower = std.text.ascii_lower_str(tracked)
+            // A differently cased tracked directory can redirect the copy
+            // to a spelling that Git inventories under another name.
+            for i in 0..key.len() {
+                if i >= lower.len() || lower.byte(i) != key.byte(i) { break }
+                if key.byte(i) == 47 && tracked[0..i] != path[0..i] {
+                    fail refused("Ambiguous target directory for $path.")
+                }
+            }
+            if within(lower, key) || within(key, lower) {
+                fail refused("Target conflicts with copy path: $path")
+            }
+        }
+        let parent = ""
+        for part in path.split("/") {
+            let name = "$parent$part"
+            let ignore = "${parent}.gitignore"
+            let exact = for entry in std.sys.Fs.list("$root/$parent")? {
+                if entry.name == part { break true }
+            } else { false }
+            if !exact { fail refused("Missing approved source or wrong case: $name") }
+            let st = std.sys.Fs.stat("$root/$name")?
+            if name == path {
+                check_source(st, path)?
+                let fd = copy_fd(root, path, false)?
+                defer std.sys.Fs.close_quiet(move fd)
+                if std.sys.Fs.stat_fd(fd)? != st { fail refused("Source changed: $path") }
+            } else if !(st.kind is .Dir) { fail refused("Unsafe copy parent: $name") }
+            if !checked.contains(ignore) {
+                let _ = checked.insert(ignore.clone())
+                if std.sys.Fs.exists("$root/$ignore")? != names.contains(ignore) {
+                    fail refused("Source and target ignore rules differ at $ignore.")
+                }
+                if names.contains(ignore) {
+                    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$root/$ignore", 65536)?
+                    let text = bytes.to_str() catch { _ => fail refused("Expected UTF-8 in $ignore.") }
+                    if text != blob(common, revision, ignore)? {
+                        fail refused("Source and target ignore rules differ at $ignore.")
+                    }
+                }
+            }
+            parent = "$name/"
+        }
+        if !git(root, ["ls-tree", "-z", "HEAD", "--", path.clone()])?.is_empty() {
+            fail refused("Source path tracked at HEAD: $path")
+        }
+        check_ignored(root, path)?
+    }
+}
+
+priv fn copy_one(source: str, dest: str, path: str) needs { std.os.Libc, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let input = copy_fd(source, path, false)?
+    defer std.sys.Fs.close_quiet(move input)
+    let st = std.sys.Fs.stat_fd(input)?
+    check_source(st, path)?
+    if std.sys.Fs.stat("$source/$path")? != st { fail refused("Replaced source: $path") }
+    let output = copy_fd(dest, path, true)?
+    defer std.sys.Fs.close_quiet(move output)
+    let created = std.sys.Fs.stat_fd(output)?
+    if (created.mode & 511) != 384 || created.nlink != 1 { fail refused("Unsafe destination permissions: $path") }
+    let buf = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    while offset < st.len {
+        buf.clear()
+        let n = std.sys.Fs.read_at(input, offset, st.len - offset, mut buf)?
+        if n == 0 || std.sys.Fs.write_at(output, offset, buf.view_of())? != n {
+            fail refused("Incomplete copy of $path. Inspect the checkout before cleanup.")
+        }
+        offset += n
+    }
+    std.sys.Fs.sync(output, .Stable)?
+    let written = std.sys.Fs.stat_fd(output)?
+    if std.sys.Fs.stat_fd(input)? != st || written.nlink != 1 || written.len != st.len ||
+        (written.mode & 511) != 384 || std.sys.Fs.stat("$dest/$path")? != written {
+        fail refused("File changed while copying $path.")
+    }
+}
+
+priv fn copy_files(item: Work) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let source = main_path(registrations(item.common)?[0])?
+    if common_dir(source)? != item.common { fail refused("Primary checkout changed during creation.") }
+    for path in item.copy_ignored {
+        check_ignored(source, path)?
+        check_ignored(item.path, path)?
+    }
+    for path in item.copy_ignored {
+        copy_one(source, item.path, path)?
+        if git(item.path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", path.clone()])? != "$path\0" {
+            fail refused("Cannot confirm ignored destination: $path")
+        }
+    }
+}

@@ -2,7 +2,7 @@
 
 Manage local Git worktrees without Deck or GitHub. Each task starts on a new
 branch at a pinned commit. Forge leaves the main checkout alone and keeps
-branches after cleanup. It does not copy ignored files.
+branches after cleanup. Ignored-file copying is opt-in.
 
 ## Build and test
 
@@ -21,7 +21,7 @@ blood build -o deck-forge
 The test command builds a development binary, runs Blood tests and uses
 Python 3 with SQLite for temporary Git repositories and crash tests.
 The crash probe builds a temporary copy whose Git wrapper kills only the
-probe after a successful add or remove. macOS remains unverified.
+probe after add, during copying or after remove. It also tests a destination collision. macOS remains unverified.
 
 ## Commands
 
@@ -113,11 +113,62 @@ All fields are optional. Use exact branch names in `protected`.
 Each template has an independent value and source. Tracked
 `.deck-forge.json` template fields and standard PR templates at the target
 revision take priority over local settings, then English defaults apply.
-Conflicting PR bodies require a repository decision. Only the local file
-controls target and protection. Creation substitutes literal `{id}` and
+Conflicting PR bodies require a repository decision. Only the local file controls target,
+protection and copy approvals. Creation substitutes literal `{id}` and
 `{slug}` in branch names. Commit and PR formats are reported for later use.
 Scoped AGENTS and contribution files are listed as guidance. No prose or
 template code runs.
+
+## Copying ignored files
+
+Agents, builds and commands in the new checkout can read every copied file.
+To opt in, edit the local JSON file named by `conventions` in the private
+state directory. Keep it separate from repository files and hard links.
+
+```json
+{
+  "copy_ignored": [".env", "config/local.env"],
+  "allow_unattended_copy": false
+}
+```
+
+Both settings appear in `conventions`. The list defaults to empty. The
+separate consent defaults to false and is reserved for future unattended
+work. It cannot enable copying by itself. Manual creates use the list.
+Repository templates cannot grant either permission.
+
+Use up to 32 exact project-relative paths, each at most 64 components deep.
+Use printable ASCII with exact case, no globs, braces, backslashes, colons,
+trailing spaces or trailing dots. Git metadata and control files
+(`.git`, `.gitignore`, `.gitattributes`, `.gitmodules`) are reserved at any
+depth. Case variants and duplicate approvals are refused. Each source must
+be a regular, single-link file of at most 1 MiB in the primary checkout.
+Missing files fail the whole request so a typo cannot silently leave a
+checkout without required configuration. A create with `--dry-run` shows
+`copy_ignored` and checks metadata without reading approved contents.
+
+Both checkouts must ignore each file and neither may track it. Forge
+checks the pinned tree for conflicts before creation. To predict Git's
+ignore decision, it requires matching UTF-8 `.gitignore` files along the
+path (up to 64 KiB each) and refuses a configured `core.excludesFile`.
+Shared `.git/info/exclude` rules work. Forge verifies the actual checkout
+again before copying. It opens each path component relative to a directory
+descriptor without following links, creates missing parents with mode 0700
+and creates each file exclusively with mode 0600. It records approved paths
+and completion in SQLite, without file contents or content digests.
+
+Stop other writers during creation. Git checks and filesystem operations
+are separate. Concurrent renames, changes to ignore rules or index updates
+can invalidate the checks, even with open descriptors. Later changes to
+ignore rules or forced staging can expose copied files. macOS filesystem
+case folding and descriptor behavior remain unverified.
+
+If preparation stops, use `worktree list` and inspect any `incomplete`
+checkout for partial files. Forge never resumes copying. Use the usual
+cleanup plan and confirmation, including the discard token for ignored
+files, then create a fresh worktree with a new branch.
+
+## Git environment
 
 Forge calls `/usr/bin/git` with an isolated environment, no system/global
 Git configuration, no hooks, no fsmonitor, no transport and no external

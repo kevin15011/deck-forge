@@ -5,6 +5,7 @@ namespace deck_forge
 priv struct Work {
     id: str, task: str, path: str, branch: str, target: str, base: str,
     common: str, repository: str, registration: str = "", phase: str = "creating",
+    copy_ignored: Vec<str> = [], copy_complete: bool = false,
     plan: str = "", observed: str = "", planned: i64 = 0, removing_head: str = ""
 }
 

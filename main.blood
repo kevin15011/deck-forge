@@ -72,7 +72,7 @@ test "version identifies the program" {
     assert response("--version").starts_with("deck-forge ")
 }
 
-priv fn project_rules(opts: Options, common: str) -> Rules needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn project_rules(opts: Options, common: str) -> Rules needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     let file = "${opts.state}/${digest(common)[0..24]}.json"
     let project = project_settings(file)?
     let records = registrations(common)?
@@ -80,10 +80,10 @@ priv fn project_rules(opts: Options, common: str) -> Rules needs { std.sys.Fs, s
     let requested = if opts.target.is_empty() { project.target.clone() } else { opts.target.clone() }
     let target = target_ref(common, requested, primary)?
     let revision = commit(common, target)?
-    resolve(common, revision, target, project, file, opts.command == "create")?
+    resolve(common, revision, target, project, file, opts.command == "create", main_path(records[0])?)?
 }
 
-priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved: Option<Rules>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved: Option<Rules>) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
     prepare(mut db, opts.dry)?
     let statuses: Vec<Status> = []
     let chosen: Option<Work> = .None
@@ -111,7 +111,7 @@ priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved:
     create(mut db, opts, common, rules, primary)?
 }
 
-priv fn run(opts: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+priv fn run(opts: Options) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let state = opts.state.clone()
     if !state.starts_with("/") || state.contains("/../") || state.contains("/./") || state.ends_with("/..") ||
         state.ends_with("/.") || state.contains("//") || state.ends_with("/") {
@@ -161,7 +161,7 @@ priv fn report(problem: Problem, json: bool) -> u8 needs { std.sys.Stdio } fails
     problem.code
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let args = std.os.args()
     let opts = if args.is_empty() { Options { command: "--help" } } else {
         parse(args) catch { e => return report(e, args.contains("--json"))? }

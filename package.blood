@@ -3,5 +3,6 @@ Package {
     version: "0.1.0"
     entry: "deck_forge.main"
     toolchain: "0.0.25"
+    ffi: Ffi {}
     deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
 }

@@ -111,14 +111,14 @@ priv fn reconcile(mut item: Work) needs { std.sys.Fs, std.sys.Process } fails { 
     let observed = inspect(item)?
     if item.phase == "creating" && observed.head == item.base {
         item.registration = observed.token.clone()
-        item.phase = "active"
+        item.phase = if item.copy_ignored.is_empty() || item.copy_complete { "active" } else { "incomplete" }
     } else if item.phase == "removing" && observed.head == item.removing_head {
-        item.phase = "active"
+        item.phase = if item.copy_ignored.is_empty() || item.copy_complete { "active" } else { "incomplete" }
         item.plan = ""
     }
 }
 
-priv fn create(mut db: bsqlite.Database, opts: Options, common: str, rules: Rules, primary: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+priv fn create(mut db: bsqlite.Database, opts: Options, common: str, rules: Rules, primary: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let id = nonce()?
     let branch = if opts.branch.is_empty() {
         rules.branch.value.replace("{id}", id[0..10]).replace("{slug}", slug(opts.task))
@@ -126,7 +126,7 @@ priv fn create(mut db: bsqlite.Database, opts: Options, common: str, rules: Rule
     check_branch(common, branch, rules, primary)?
     let parent = "${opts.state}/worktrees"
     let directory = "$parent/${digest(common)[0..24]}"
-    let item = Work { id: id.clone(), task: opts.task.clone(), path: "$directory/$id", branch: branch.clone(),
+    let item = Work { copy_ignored: rules.copy_ignored.clone(), id: id.clone(), task: opts.task.clone(), path: "$directory/$id", branch: branch.clone(),
         target: rules.target.clone(), base: rules.revision.clone(), common: common.clone(), repository: identity(common)? }
     if opts.dry { item.phase = "preview"
         return std.json.encode(item) }
@@ -136,6 +136,12 @@ priv fn create(mut db: bsqlite.Database, opts: Options, common: str, rules: Rule
     save(mut db, item, true)?
     let _ = git(common, ["worktree", "add", "-b", branch.clone(), "--", item.path.clone(), item.base.clone()])?
     reconcile(mut item)?
+    if item.phase == "incomplete" {
+        save(mut db, item, false)?
+        copy_files(item)?
+        item.copy_complete = true
+        item.phase = "active"
+    }
     if item.phase != "active" { fail refused("Creation uncertain. Inspect git worktree list before continuing.") }
     save(mut db, item, false)?
     std.json.encode(item)

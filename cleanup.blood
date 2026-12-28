@@ -85,7 +85,7 @@ priv fn absent_plan(item: Work) -> (Plan, str) needs { std.sys.Fs, std.sys.Proce
             warning: "No checkout, registration or branch found. Check for a running Git process before clearing this creation intent." }
         return (plan, digest(std.json.encode(plan)))
     }
-    if (item.phase != "active" && item.phase != "removing") || !branch || !metadata || !registered {
+    if (item.phase != "active" && item.phase != "incomplete" && item.phase != "removing") || !branch || !metadata || !registered {
         fail refused("Missing checkout (${item.phase}), registration=$registered, admin=$metadata, branch=$branch. Inspect git worktree list.")
     }
     let head = commit(root, "refs/heads/${item.branch}")?
@@ -118,7 +118,9 @@ priv fn absent_plan(item: Work) -> (Plan, str) needs { std.sys.Fs, std.sys.Proce
 priv fn snapshot(item: Work) -> (Plan, str) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     if item.phase == "cleaned" { fail refused("Already cleaned. Check worktree list.") }
     if !std.sys.Fs.exists(item.path)? { return absent_plan(item)? }
-    let status = status_of(item)?
+    let checkout = item.clone()
+    if item.phase == "incomplete" { checkout.phase = "active" }
+    let status = status_of(checkout)?
     if (status.state != "clean" && status.state != "changed") || status.locked {
         fail refused("Checkout exists with state ${status.state}, locked=${status.locked}. Inspect git worktree list.")
     }
@@ -135,8 +137,13 @@ priv fn snapshot(item: Work) -> (Plan, str) needs { std.sys.Fs, std.sys.Process 
     let unmerged = git(path, ["rev-list", "${status.target_oid}..${status.head}", "--"])?.lines()
     let plan = Plan { id: item.plan.clone(), work: status.clone(), ignored, unmerged, discard: "",
         expires_ns: item.planned + 300_000_000_000 }
+    if item.phase == "incomplete" {
+        plan.work.state = "incomplete"
+        plan.warning = "Copy interrupted. The checkout may contain partial files. Inspect before discarding."
+    }
     let excluded = Set.new<str>()
     for name in plan.ignored { let _ = excluded.insert("$path/$name") }
+    for name in item.copy_ignored { let _ = excluded.insert("$path/$name") }
     let index = file_digest("$admin/index")?
     let fingerprint = digest("${std.json.encode(plan)}:$index:${tree_digest(path, 0, excluded)?}")
     if !plan.ignored.is_empty() || !plan.unmerged.is_empty() || status.state == "changed" {
@@ -180,7 +187,7 @@ priv fn cleanup(mut db: bsqlite.Database, original: Work, opts: Options) -> str 
         fail refused("Worktree changed or plan expired. Run cleanup --plan again.")
     }
     let args: Vec<str> = ["worktree", "remove"]
-    if plan.work.state == "changed" { args.push("--force") }
+    if !plan.work.changes.is_empty() { args.push("--force") }
     args.push("--")
     args.push(item.path.clone())
     let _ = git(item.common, args)?

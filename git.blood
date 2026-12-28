@@ -37,7 +37,8 @@ priv fn execute(program: str, cwd: str, args: Vec<str>, optional: bool, mutation
 priv fn invoke(cwd: str, args: Vec<str>, optional: bool) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let argv: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
         "-c", "core.untrackedCache=false", "-c", "submodule.recurse=false", "-c", "gc.auto=0",
-        "-c", "maintenance.auto=false", "-c", "core.quotePath=false", "--no-pager", "--literal-pathspecs"]
+        "-c", "maintenance.auto=false", "-c", "core.quotePath=false", "--no-pager"]
+    if args.is_empty() || args[0] != "check-ignore" { argv.push("--literal-pathspecs") }
     for a in args { argv.push(a.clone()) }
     let mutation = args.len() >= 2 && args[0] == "worktree" && (args[1] == "add" || args[1] == "remove")
     execute("/usr/bin/git", cwd, argv, optional, mutation)?
