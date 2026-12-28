@@ -92,9 +92,10 @@ priv fn serve(mut ch: Channel, msg: Incoming, end: u64) needs { std.os.Libc, std
         Problem { wire, message, .. } => return transmit(rejection(msg.id, wire, message), end)?,
         _ => return transmit(rejection(msg.id, "INVALID"), end)?,
     }
+    if opts.command == "cleanup" { opts.env = ch.gh_env.clone() }
     // Reserve 250 ms to serialize and write. Carry the remaining duration
     // onto the monotonic clock available in the process-only Git helpers.
-    if opts.command == "list" || opts.command == "status" || opts.automation is .Some(_) {
+    if opts.command == "list" || opts.command == "status" || opts.command == "cleanup" || opts.automation is .Some(_) {
         let left = end.saturating_sub(std.sys.Clock.now())
         opts.until = std.sync.wait_clock_ns() + left.saturating_sub(250_000_000)
     }
@@ -172,7 +173,7 @@ priv fn serve_local(mut db: bsqlite.Database, opts: Options, common: str, observ
         if opts.command == "list" && item.phase != "cleaned" {
             if count >= opts.cursor && statuses.len() < opts.limit &&
                 (statuses.is_empty() || std.sync.wait_clock_ns() < extra) {
-                statuses.push(status_of(item, opts.until) ?? summary(item, "unreadable"))
+                statuses.push(recorded_status(mut db,item,opts.until) ?? summary(item, "unreadable"))
             }
             count += 1
         }
@@ -195,12 +196,12 @@ priv fn serve_local(mut db: bsqlite.Database, opts: Options, common: str, observ
     }
     let .Some(item) = chosen else { fail wire_error("NOT_FOUND") }
     if opts.command == "status" {
-        let requested = status_of(item, opts.until) ?? summary(item, "unreadable")
+        let requested = recorded_status(mut db,item,opts.until) ?? summary(item, "unreadable")
         statuses.push(requested.clone())
         let partial = for other in items {
             if other.common != common || other.id == item.id || other.phase == "cleaned" { continue }
             if std.sync.wait_clock_ns() >= extra { break true }
-            statuses.push(status_of(other, opts.until) ?? summary(other, "unreadable"))
+            statuses.push(recorded_status(mut db,other,opts.until) ?? summary(other, "unreadable"))
         } else { false }
         let report = overlaps(statuses, opts.until)
         let matches: Vec<Overlap> = []
@@ -211,7 +212,7 @@ priv fn serve_local(mut db: bsqlite.Database, opts: Options, common: str, observ
         let session = ""
         if scalar(db.query("PRAGMA user_version")?) >= 5 {
             if reason.is_empty() {
-                let deferred = db.query_params("SELECT w.reason FROM workflow f JOIN work_items w ON w.id=f.work_id WHERE w.id=? AND (f.deferrals>0 OR f.git_reads>0)", [value(item.id)])?
+                let deferred = db.query_params("SELECT w.reason FROM workflow f JOIN work_items w ON w.id=f.work_id WHERE w.id=? AND (f.deferrals>0 OR f.git_reads>0 OR w.state='attention')", [value(item.id)])?
                 if !deferred.is_empty() {
                     reason = ",\"reason\":"
                     reason.push(std.json.encode(field(deferred.rows[0].vals[0])?))
@@ -228,6 +229,7 @@ priv fn serve_local(mut db: bsqlite.Database, opts: Options, common: str, observ
                 session = ",\"session\":{\"sessionId\":${std.json.encode(receipt.sessionId)},\"contractRevision\":${receipt.contractRevision},\"commandId\":$last,\"state\":${std.json.encode(field(row[2])?)},\"stopped\":$stopped}"
             }
         }
+        session.push(inspection(mut db,item.id)?)
         return "{\"worktree\":${std.json.encode(requested)},\"overlaps\":${std.json.encode(matches)}$session$reason}"
     }
     if !opts.plan && opts.observed != item.observed { fail refused("UNSAFE") }

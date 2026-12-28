@@ -1,5 +1,6 @@
 """Exercise the production RPC loop against durable fake peers."""
 import concurrent.futures
+import os
 import fcntl
 import json
 import sqlite3
@@ -15,13 +16,20 @@ from rpc import Peer
 
 
 class Workflow:
-    def __init__(self, f, mode="ok", binary=cli.BIN, copy=False):
+    def __init__(self, f, mode="ok", binary=None, copy=False):
         self.f = f
-        self.binary = binary
+        self.binary = binary or Path(os.environ["FORGE_PROBE"])
+        self.raw = False
+        root = f.repo.parent
+        if not (root / "origin").exists():
+            f.git("clone", "-q", "--bare", ".", root / "origin")
+            (root / "base").write_text(f.git("rev-parse", "main").decode().strip())
+        f.git("remote", "add", "origin", "git@fixture:owner/repo.git")
+        (f.repo / ".git/automatic").touch()
         self.mode = f.repo.parent / "mode"
         self.mode.write_text(mode)
         github.install(f, f.repo.parent)
-        self.deck = Deck(f, binary)
+        self.deck = Deck(f, self.binary)
         self.n = 0
         self.peer = self.connect()
         self.db = f.state / "forge.db"
@@ -29,6 +37,7 @@ class Workflow:
             cpuPercent=100, memoryKiB=1, memoryPercent=1, diskKiB=1, diskPercent=1))
         github.ok(self.peer.call("config.set", key="set", expectedRevision=0, config=config))
         github.ok(self.peer.call("enabled.set", key="enable", expectedRevision=1, enabled=True))
+        (f.state / "short-scan").touch()
         self.scan = github.ok(github.scan(self.peer, "scan"))
 
     def connect(self):
@@ -44,6 +53,13 @@ class Workflow:
             db.execute(statement)
 
     def step(self, lose="", hook=None, op="run", **args):
+        if op == "work.resume":
+            args.setdefault("expectedRevision", rows(self.f, "select revision from automation")[0][0])
+        if not self.raw and op == "run" and rows(self.f, """select 1 from work_items w join workflow f on f.work_id=w.id
+                where w.state='preparing' and f.due=0 and not exists(select 1 from delivery d where d.work_id=w.id and d.target_oid!='')"""):
+            self.raw = True
+            self.step()
+            self.raw = False
         p = self.peer
         self.n += 1
         p.seq += 1
@@ -54,12 +70,14 @@ class Workflow:
         contract.frame(request)
         p.send(request)
         while True:
-            msg = p.receive()
+            msg = p.receive(300 if op == "run" else 10)
             if msg["id"] == request["id"]:
                 contract.frame(msg, op)
                 return github.ok(msg)
             contract.frame(msg)
             name = msg["op"]
+            if name == "session.send":
+                assert "commit" in msg["args"]["instructions"] and "Never push" in msg["args"]["instructions"]
             self.deck.calls.append(name)
             with (self.f.state / "writer.lock").open("r") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -88,10 +106,17 @@ class Workflow:
 def publish(f):
     (f.repo / "secret").write_text("opt-in")
     w = Workflow(f, copy=True)
-    # Retain a populated v4 queue through schema 5 backfill.
+    # Preserve queued work through both migrations, with explicit re-enablement.
     with closing(sqlite3.connect(w.db)) as db, db:
+        db.execute("drop table delivery")
         db.execute("drop table workflow")
         db.execute("pragma user_version=4")
+    assert not github.ok(w.peer.call("config.get"))["enabled"]
+    w.raw = True
+    w.step()
+    w.raw = False
+    assert not github.ok(w.peer.call("config.get"))["enabled"]
+    github.ok(w.peer.call("enabled.set", key="again", expectedRevision=2, enabled=True))
     w.step(lose="model.analyze")
     w.step()
     assert w.state() == [("queued", 0)]
@@ -169,7 +194,7 @@ def mention(f):
     w.step()
     assert w.state() == [("attention", 0)] and not f.cli("list")
     github.error(w.peer.call("work.resume", key="bypass", workId=receipt["workId"],
-                             expectedState="attention"), "APPROVAL_REQUIRED")
+                             expectedState="attention", expectedRevision=2), "APPROVAL_REQUIRED")
     revise(w)
     again = github.ok(w.peer.call("issue.approve", **dict(args, key="approve-again", expectedRevision=4)))
     assert again["workId"] == receipt["workId"] and w.state() == [("preparing", 1)]
@@ -288,10 +313,11 @@ def preparations(f):
 
 
 def crash_tree(f, probe):
-    w = Workflow(f)
+    w = Workflow(f, binary=probe)
     w.step()
     w.step()
     w.peer.close()
+    (f.repo / ".git/automatic").unlink()
     w.binary = probe
     w.peer = w.connect()
     try:
@@ -448,7 +474,7 @@ def git_outage(f):
     tree, = f.cli("list")
     (Path(tree["path"]) / "a").write_text("changed")
     w.deck.data.update(phase="completed", stopped=True)
-    target = f.repo / ".git/refs/heads/main"
+    target = f.repo / ".git/objects" / tree["head"][:2] / tree["head"][2:]
     saved = target.rename(target.with_name("away"))
     for attempt in range(3):
         w.change("update workflow set due=0")

@@ -21,9 +21,15 @@ priv fn journal(ch: Channel, a: Admission, receipt: str = "", recovering: bool =
                 let .Some(seen) = inspect(tree, g.flow.opts.until)? else { fail wire_error("UNSAFE") }
                 if seen.head != tree.base || seen.locked { fail wire_error("UNSAFE") }
             }
+            let _ = db.exec("BEGIN")?
+            if a.kind == "session.send" && ch.guard is .Some(g) {
+                let _ = db.exec_params("UPDATE delivery SET production_config=?,production_issue=? WHERE work_id=?",
+                    [value(std.json.encode(g.flow.config)),value(g.job.fingerprint),value(a.work)])?
+            }
             let stage = if a.kind == "session.create" { "workspace_ready" } else { "session_ready" }
             if db.exec_params("INSERT INTO attempts(operation_key,work_id,kind,expected,outcome,started) SELECT ?,id,?,?,'unknown',? FROM work_items WHERE id=? AND state=?",
                 [value(a.key), value(a.kind), value(expected), .Int(now), value(a.work), value(stage)])? != 1 { fail invalid() }
+            let _ = db.exec("COMMIT")?
             return (true, "")
         }
         let row = rows.rows[0].vals

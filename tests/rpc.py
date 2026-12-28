@@ -29,8 +29,8 @@ class Peer:
         self.p.stdin.write(json.dumps(frame).encode() + b"\n")
         self.p.stdin.flush()
 
-    def receive(self):
-        if not select.select([self.p.stdout], [], [], 10)[0]:
+    def receive(self, timeout=10):
+        if not select.select([self.p.stdout], [], [], timeout)[0]:
             os.killpg(self.p.pid, signal.SIGKILL)
             self.p.wait()
             raise TimeoutError("outcome unknown")
@@ -288,12 +288,13 @@ def upgrade(f):
     ledger.rows(f, "drop table issues")
     ledger.rows(f, "drop table automation")
     ledger.rows(f, "drop table rpc_receipts")
+    ledger.rows(f, "drop table delivery")
     ledger.rows(f, "pragma user_version=2")
     replay_peer = Peer(f)
     replay_peer.start()
     assert replay_peer.call("work.create", **create)["ok"]
     replay_peer.close()
-    assert ledger.rows(f, "pragma user_version") == [(5,)]
+    assert ledger.rows(f, "pragma user_version") == [(6,)]
     assert len(f.cli("list")) == 2
 
 

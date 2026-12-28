@@ -2,6 +2,7 @@
 """Installed only on a fixture's PATH. Scripted GitHub GraphQL responses."""
 import json
 import os
+import signal
 from pathlib import Path
 import sys
 import time
@@ -10,6 +11,33 @@ home = Path(os.environ["HOME"])
 assert os.environ["GH_PROMPT_DISABLED"] == "1"
 assert sys.argv[1:5] == ["api", "graphql", "--hostname", "github.com"]
 assert sys.argv[5:7] == ["-H", "X-Github-Next-Global-ID: 1"]
+if "--input" in sys.argv:
+    request = json.load(sys.stdin)
+    assert request["query"].count("createPullRequest(input:") == 1 and request["query"].count("mutation ") == 1
+    payload = request["variables"]["input"]
+    assert payload["repositoryId"] == payload["headRepositoryId"] == "R_repo"
+    assert payload["maintainerCanModify"] is payload["draft"] is False
+    assert "SYNTHETIC_VALUE" not in payload["body"] and "Closes #1" in payload["body"]
+    kill = (home / "kill").read_text() if (home / "kill").exists() else ""
+    if kill == "pr-intent":
+        os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit()
+    (home / "input").write_text(json.dumps(payload))
+    with (home / "creates").open("a") as log:
+        log.write("1")
+    head = (home / "origin/refs/heads" / payload["headRefName"]).read_text().strip()
+    pr = dict(id="PR_1", number=1, url="https://github.com/owner/repo/pull/1",
+              state={"pr-closed":"CLOSED", "pr-merged":"MERGED"}.get(kill, "OPEN"),
+              headRefName=payload["headRefName"], baseRefName=payload["baseRefName"], headRefOid="a"*40 if kill == "pr-drift" else head,
+              headRepository=dict(id="R_repo"), baseRepository=dict(id="R_repo"),
+              author=dict(id="U_other" if kill == "pr-foreign" else "U_owner"),
+              body="" if kill == "pr-unmarked" else payload["body"])
+    (home / "pr").write_text(json.dumps([pr, dict(pr, id="PR_2")] if kill == "pr-duplicate" else [pr]))
+    if kill:
+        os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit()
+    print(json.dumps(dict(data=dict(createPullRequest=dict(pullRequest=dict(id="PR_1"))))))
+    sys.exit()
 assert all(a in ("-f", "-F") for a in sys.argv[7::2])
 fields = dict(arg.split("=", 1) for arg in sys.argv[8::2])
 assert fields["label"] == "--help"
@@ -29,7 +57,17 @@ def page(nodes, total=None, cursor=None):
                 pageInfo=dict(hasNextPage=bool(cursor), endCursor=cursor))
 
 
-if "ForgeBindings(" in query:
+published = json.loads((home / "pr").read_text()) if (home / "pr").exists() else []
+if mode == "merged":
+    published[0]["state"] = "MERGED"
+if "ForgeTarget(" in query:
+    repo.update(defaultBranchRef=dict(name="main"), ref=dict(target=dict(oid=(home / "base").read_text())))
+    data["viewer"] = dict(id="U_owner")
+elif "ForgePulls(" in query:
+    repo["matches"] = page(published)
+elif "ForgePull(" in query:
+    data["node"] = next(pr for pr in published if pr["id"] == fields["id"])
+elif "ForgeBindings(" in query:
     if "users[]" not in fields and "$users:[ID!]!" in query:
         sys.exit(1)
     if mode == "offline":
@@ -117,6 +155,16 @@ else:
     repo["issue"] = dict(id=f"I_{n}", number=n, state="CLOSED" if mode == "closed" else "OPEN",
                          labels=page([label], 2 if mode == "truncated" else 1),
                          closedByPullRequestsReferences=page(prs), timelineItems=timeline)
+    if published:
+        repo["pullRequests"] = page(published)
+        repo["issue"]["closedByPullRequestsReferences"] = page(published)
+        events.append(dict(kind="ConnectedEvent", id="E_link", subject=dict(kind="Issue", id="I_1"),
+                           source=dict(kind="PullRequest", id="PR_1")))
+        repo["issue"]["timelineItems"] = page(events)
     if "state title body" in query:
         repo["issue"].update(title="--help", body="edited" if mode == "edited" else "SYNTHETIC_VALUE\x1b[2J")
+if mode == "ok" and not published and (home / "respond").exists():
+    name = query.split("(")[0].removeprefix("query Forge").lower()
+    if name in ("bindings", "issue", "target", "pulls"):
+        (home / (name + ".cached")).write_text(" ".join(sys.argv[1:]) + "\n" + json.dumps(response) + "\n")
 print(json.dumps(response))

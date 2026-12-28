@@ -1,0 +1,135 @@
+namespace deck_forge
+
+priv fn locator_part(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." || s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45 || b == 46 || b == 95) { return false }
+    }
+    true
+}
+
+priv fn origin_matches(url: str, repo: str) -> bool {
+    let name = if url.ends_with(".git") { url[0..url.len()-4].clone() } else { url.clone() }
+    if name == "https://github.com/$repo" { return true }
+    let host = if name.starts_with("git@") && name.ends_with(":$repo") { name[4..name.len()-repo.len()-1].clone() }
+        else if name.starts_with("ssh://git@") && name.ends_with("/$repo") { name[10..name.len()-repo.len()-1].clone() }
+        else { return false }
+    host == "github.com" || (locator_part(host) && !host.contains("."))
+}
+
+priv fn transport(root: str, c: Config, until: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let repo = "${c.owner}/${c.repository}"
+    if !locator_part(c.owner) || !locator_part(c.repository) { fail refused("unsafe_transport") }
+    if std.sys.Fs.exists("$root/info/grafts")? || std.sys.Fs.exists("$root/shallow")? ||
+        std.sys.Fs.exists("$root/objects/info/alternates")? { fail refused("unsafe_transport") }
+    let keys = git(root, ["config","--local","--no-includes","--name-only","--list","-z"], until)?
+    for key in split_paths(keys) {
+        for prefix in ["include.", "includeif.", "url.", "credential.", "http.", "https.", "filter.", "protocol.", "extensions.", "trace2.", "core.sshcommand", "core.gitproxy", "core.alternaterefscommand", "core.askpass", "core.proxy", "core.worktree", "core.attributesfile", "core.excludesfile"] {
+            if key.starts_with(prefix) && key != "extensions.objectformat" { fail refused("unsafe_transport") }
+        }
+        if key.starts_with("remote.") && (key.contains("://") || key.ends_with(".proxy") || key.ends_with(".proxyauthmethod") ||
+            key.ends_with(".vcs") || key.ends_with(".receivepack") || key.ends_with(".uploadpack") || key.ends_with(".promisor")) {
+            fail refused("unsafe_transport")
+        }
+    }
+    let origin = invoke(root, ["config","--local","--no-includes","--get-all","remote.origin.url"], true, until)?
+    if origin.split("\n").len() != 2 { fail refused("unsafe_transport") }
+    let push = invoke(root, ["config","--local","--no-includes","--get-all","remote.origin.pushurl"], true, until)?
+    if !origin_matches(line(origin),repo) || (!push.is_empty() && push != origin) ||
+        line(git(root, ["rev-parse","--is-shallow-repository"], until)?) != "false" { fail refused("unsafe_transport") }
+    "https://github.com/$repo.git"
+}
+
+// Ask Git for the path with its normal system, global and repository
+// precedence. This command only reads configuration and receives no secrets.
+priv fn hook_required(tree: Work, env: Vec<str>, until: u64) -> bool needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let vars: Vec<str> = ["PATH=/usr/bin:/bin","LC_ALL=C","GIT_ALLOW_PROTOCOL=","GIT_OPTIONAL_LOCKS=0"]
+    for entry in env {
+        if entry.starts_with("HOME=") || entry.starts_with("XDG_CONFIG_HOME=") { vars.push(entry.clone()) }
+    }
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = tree.path.clone()
+    cmd.env = .Some(vars)
+    cmd.args = ["--no-pager","-c","core.fsmonitor=false","config","--path","--get","core.hooksPath"]
+    cmd.timeout_ns = until.saturating_sub(std.sync.wait_clock_ns())
+    if cmd.timeout_ns == 0 { fail refused("local_read") }
+    let result = std.sys.run_bytes(cmd,65536)?
+    if result.truncated || result.timed_out || !(result.status is .Code { code: 0 } || result.status is .Code { code: 1 }) { fail refused("local_read") }
+    let hooks = line(result.stdout.to_str() catch { _ => fail refused("local_read") })
+    if hooks == "/dev/null" { return false }
+    let dir = if hooks.is_empty() { "${tree.common}/hooks" } else if hooks.starts_with("/") { hooks.clone() } else { "${tree.path}/$hooks" }
+    std.sys.Fs.exists("$dir/pre-push")?
+}
+
+priv fn trusted_gh() -> str needs { std.sys.Fs } fails { Problem } {
+    for path in ["/usr/bin/gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
+        if std.sys.Fs.exists(path) ?? false { return path.clone() }
+    }
+    fail refused("unsafe_transport")
+}
+
+priv fn network(root: str, env: Vec<str>, args: Vec<str>, until: u64) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let gh = trusted_gh()?
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = root.clone()
+    let vars: Vec<str> = ["PATH=/usr/bin:/bin","LC_ALL=C","GIT_CONFIG_GLOBAL=/dev/null","GIT_CONFIG_NOSYSTEM=1",
+        "GIT_ALLOW_PROTOCOL=https","GIT_NO_REPLACE_OBJECTS=1","GIT_NO_LAZY_FETCH=1","GIT_OPTIONAL_LOCKS=0"]
+    for v in env { if !v.starts_with("PATH=") { vars.push(v.clone()) } }
+    cmd.env = .Some(vars)
+    cmd.args = ["-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","core.untrackedCache=false",
+        "-c","gc.auto=0","-c","maintenance.auto=false","-c","submodule.recurse=false","-c","http.followRedirects=false",
+        "-c","push.gpgSign=false","-c","push.pushOption=","-c","push.negotiate=false",
+        "-c","fetch.prune=false","-c","fetch.pruneTags=false","-c","fetch.writeCommitGraph=false",
+        "-c","push.followTags=false","-c","credential.helper=","-c","credential.helper=$gh auth git-credential","--no-pager"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    let left = until.saturating_sub(std.sync.wait_clock_ns())
+    if left == 0 { fail refused("remote_unavailable") }
+    let cap: u64 = if args[0] == "ls-remote" { 5_000_000_000 } else { 60_000_000_000 }
+    cmd.timeout_ns = if left < cap { left } else { cap }
+    let result = std.sys.run_bytes(cmd, 16777216) catch { _ => fail refused("remote_unavailable") }
+    if result.truncated || result.timed_out { fail refused("remote_unavailable") }
+    let output = result.stdout.to_str() catch { _ => fail refused("remote_unavailable") }
+    if result.status is .Code { code: 0 } { return output }
+    // Only a per-ref negative receipt counts as rejection. Network errors
+    // and lost replies never consume this budget.
+    if args[0] == "push" {
+        for row in output.lines() {
+            if row.starts_with("!\t") && (row.contains("\t[remote rejected]") || row.contains("\t[rejected]")) { return "push_rejected" }
+        }
+    }
+    fail refused("remote_unavailable")
+}
+
+priv fn oid(s: str) -> bool {
+    if s.len() != 40 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+priv struct Refs { target: str = "", head: str = "" }
+
+priv fn remote_refs(flow: Flow, c: Config, branch: str) -> Refs needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    let url = transport(flow.common,c,flow.opts.until)?
+    let target = "refs/heads/${c.target}"
+    let work = "refs/heads/$branch"
+    let data = network(flow.common,a.env,["ls-remote","--refs","--",url,target.clone(),work.clone()],flow.opts.until)?
+    let refs = Refs {}
+    for entry in data.lines() {
+        let parts = entry.split("\t")
+        if parts.len() != 2 || !oid(parts[0]) { fail incomplete() }
+        if parts[1] == target && refs.target.is_empty() { refs.target = parts[0].clone() }
+        else if parts[1] == work && refs.head.is_empty() { refs.head = parts[0].clone() }
+        else { fail incomplete() }
+    }
+    refs
+}
+
+test "origin identifies one repository without redirecting transport" {
+    for good in ["https://github.com/o/r.git", "git@github.com:o/r", "ssh://git@alias/o/r.git"] { assert origin_matches(good,"o/r") }
+    for bad in ["git@evil.test:o/r", "git@alias:o/r2", "ssh://git@github.com:22/o/r", "https://x@github.com/o/r", "file:///o/r"] { assert !origin_matches(bad,"o/r") }
+}

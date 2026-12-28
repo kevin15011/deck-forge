@@ -2,7 +2,7 @@ namespace deck_forge
 
 priv const BIND_QUERY: str = "query ForgeBindings($$owner:String!,$$name:String!,$$label:String!,$$users:[ID!] = []) { repository(owner:$$owner,name:$$name){id owner{kind:__typename id} label(name:$$label){id} } users:nodes(ids:$$users){id kind:__typename} }"
 priv const LIST_QUERY: str = "query ForgeIssues($$owner:String!,$$name:String!,$$label:String!,$$after:String) { repository(owner:$$owner,name:$$name){id owner{kind:__typename id} label(name:$$label){id} issues(first:100,after:$$after,states:[OPEN],labels:[$$label],orderBy:{field:CREATED_AT,direction:ASC}){totalCount pageInfo{hasNextPage endCursor} nodes{id number}}}  }"
-priv const ISSUE_QUERY: str = "query ForgeIssue($$owner:String!,$$name:String!,$$label:String!,$$number:Int!,$$branch:String!,$$after:String) { repository(owner:$$owner,name:$$name){id owner{kind:__typename id} label(name:$$label){id} pullRequests(headRefName:$$branch,states:[OPEN,CLOSED,MERGED],first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id headRefName}} issue(number:$$number){id number state labels(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id}} closedByPullRequestsReferences(includeClosedPrs:true,first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id}} timelineItems(first:100,after:$$after,itemTypes:[LABELED_EVENT,UNLABELED_EVENT,CROSS_REFERENCED_EVENT,CONNECTED_EVENT]){totalCount pageInfo{hasNextPage endCursor} nodes{kind:__typename ... on LabeledEvent{id createdAt label{id} actor{kind:__typename ... on User{id}}} ... on UnlabeledEvent{id createdAt label{id}} ... on CrossReferencedEvent{id source{kind:__typename}} ... on ConnectedEvent{id source{kind:__typename} subject{kind:__typename}}}}}}  }"
+priv const ISSUE_QUERY: str = "query ForgeIssue($$owner:String!,$$name:String!,$$label:String!,$$number:Int!,$$branch:String!,$$after:String) { repository(owner:$$owner,name:$$name){id owner{kind:__typename id} label(name:$$label){id} pullRequests(headRefName:$$branch,states:[OPEN,CLOSED,MERGED],first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id headRefName}} issue(number:$$number){id number state labels(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id}} closedByPullRequestsReferences(includeClosedPrs:true,first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id}} timelineItems(first:100,after:$$after,itemTypes:[LABELED_EVENT,UNLABELED_EVENT,CROSS_REFERENCED_EVENT,CONNECTED_EVENT]){totalCount pageInfo{hasNextPage endCursor} nodes{kind:__typename ... on LabeledEvent{id createdAt label{id} actor{kind:__typename ... on User{id}}} ... on UnlabeledEvent{id createdAt label{id}} ... on CrossReferencedEvent{id source{kind:__typename ... on PullRequest{id}}} ... on ConnectedEvent{id source{kind:__typename ... on PullRequest{id}} subject{kind:__typename ... on PullRequest{id}}}}}}}  }"
 
 @derive(std.Json)
 priv struct Entity { id: str = "", kind: str = "", headRefName: str = "" }
@@ -28,10 +28,12 @@ priv struct Issue {
 @derive(std.Json)
 priv struct Repository {
     id: str, owner: Entity, label: Option<Entity>, issues: Option<IssueList> = .None,
+    ref: Option<TargetRef> = .None, defaultBranchRef: Option<BranchName> = .None,
+    matches: Option<PullPage> = .None, actor: str = "", known: Option<Pull> = .None,
     issue: Option<Issue> = .None, pullRequests: Option<Links> = .None
 }
 @derive(std.Json)
-priv struct GraphData { repository: Repository, users: Option<Vec<Entity>> = .None }
+priv struct GraphData { viewer: Option<Entity> = .None, node: Option<Pull> = .None, repository: Repository, users: Option<Vec<Entity>> = .None }
 @derive(std.Json)
 priv struct GraphResponse { data: GraphData, @std.Json(raw: true) errors: str = "" }
 
@@ -73,6 +75,9 @@ priv fn graphql(c: Config, env: Vec<str>, until: u64, query: str, extra: Vec<str
     require_node(repo.owner.id)?
     if repo.id != c.repositoryId { fail refused("repository_changed") }
     if repo.owner.id != c.ownerId || repo.owner.kind != c.ownerType { fail refused("owner_changed") }
+    if reply.data.viewer is .Some(viewer) { repo.actor = viewer.id.clone() }
+    repo.known = reply.data.node.clone()
+    if query.contains("ForgePull") { return repo }
     let .Some(label) = repo.label else { fail refused("label_changed") }
     require_node(label.id)?
     if label.id != c.labelId { fail refused("label_changed") }
@@ -142,18 +147,18 @@ priv fn complete(links: Links) -> bool fails { Problem } {
     true
 }
 
-priv fn eligibility(c: Config, events: Vec<Event>, mut mentions: Vec<str>) -> str {
+priv fn eligibility(c: Config, events: Vec<Event>, mut mentions: Vec<str>, own: str = "") -> str {
     let result = "missing_history"
     let last = ""
     for event in events {
         if event.kind == "CrossReferencedEvent" || event.kind == "ConnectedEvent" {
             if event.kind == "ConnectedEvent" {
                 let .Some(subject) = event.subject else { return "incomplete_evidence" }
-                if subject.kind == "PullRequest" { return "associated_pr" }
-                if subject.kind != "Issue" { return "incomplete_evidence" }
+                if subject.kind == "PullRequest" && (own.is_empty() || subject.id != own) { return "associated_pr" }
+                if !one_of(subject.kind, "Issue PullRequest") { return "incomplete_evidence" }
             }
             let .Some(node) = event.source else { return "incomplete_evidence" }
-            if node.kind == "Issue" { continue }
+            if node.kind == "Issue" || (node.kind == "PullRequest" && !own.is_empty() && node.id == own) { continue }
             if node.kind != "PullRequest" { return "incomplete_evidence" }
             if event.kind == "ConnectedEvent" { return "associated_pr" }
             if mentions.len() >= 100 { return "incomplete_evidence" }
@@ -189,7 +194,7 @@ priv fn eligibility(c: Config, events: Vec<Event>, mut mentions: Vec<str>) -> st
     result
 }
 
-priv struct Evidence { text: str = "", mentions: Vec<str> = [], read_text: bool = false }
+priv struct Evidence { own: str = "", text: str = "", mentions: Vec<str> = [], read_text: bool = false }
 @derive(std.Json)
 priv struct IssueText { issueId: str, title: str, body: str }
 
@@ -217,9 +222,9 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut 
         let present = false
         for label in issue.labels.nodes { if label.id == c.labelId { present = true } }
         if !present { return "label_missing" }
-        if !issue.closedByPullRequestsReferences.nodes.is_empty() { return "associated_pr" }
+        for pr in issue.closedByPullRequestsReferences.nodes { if pr.id != evidence.own { return "associated_pr" } }
         for pr in prs.nodes {
-            if pr.headRefName == branch { return "associated_pr" }
+            if pr.headRefName == branch && pr.id != evidence.own { return "associated_pr" }
             if pr.headRefName.is_empty() { fail incomplete() }
         }
         if evidence.read_text {
@@ -238,6 +243,6 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut 
         }
         if !next_page(mut pages, page.pageInfo, page.totalCount, events.len(), page.nodes.len())? { break }
     }
-    let reason = eligibility(c, events, mut evidence.mentions)
+    let reason = eligibility(c, events, mut evidence.mentions, evidence.own)
     if reason == "eligible" && !evidence.mentions.is_empty() { "review_mention" } else { reason }
 }

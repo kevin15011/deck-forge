@@ -20,5 +20,5 @@
 {"v":1,"id":"f2","cap":"00000000000000000000000000000000","op":"model.analyze","args":{"projectId":"p1","key":"analysis:k","profileId":"agent","profileRevision":1,"purpose":"planning","schemaVersion":1,"input":"{\"untrustedIssue\":{\"issueId\":\"I_1\",\"title\":\"Repair title\",\"body\":\"\"},\"knownWork\":[]}"}}
 {"v":1,"id":"f2","ok":true,"result":{"analysisId":"a1","output":{"decision":"ask_user","summary":"Ambiguous title","instructions":[],"acceptance":[],"priority":1,"dependencies":[],"likelyPaths":[],"evidenceIds":["I_1"],"needsUser":true,"reason":"Which title?"}}}
 {"v":1,"id":"d9","ok":true,"result":{"runId":"r1","coalesced":false,"partial":false,"examined":0,"queued":0,"started":0,"blocked":1,"actions":[{"issueId":"I_1","number":1,"workId":"w2","reason":"attention","detail":"Which title?"}]}}
-{"v":1,"id":"d10","cap":"00000000000000000000000000000000","op":"work.resume","args":{"projectId":"p1","workId":"w2","key":"resume1","expectedState":"attention"}}
+{"v":1,"id":"d10","cap":"00000000000000000000000000000000","op":"work.resume","args":{"projectId":"p1","workId":"w2","key":"resume1","expectedState":"attention","expectedRevision":2}}
 {"v":1,"id":"d10","ok":true,"result":{"workId":"w2","state":"queued"}}

@@ -10,7 +10,7 @@ recovery rules, see [protocol v1](protocol-v1.md).
 
 The private RPC child can preview and queue issues on GitHub.com. Give the
 launcher a trusted PATH containing the user's authenticated `gh` and its
-normal home or credential configuration. The local worktree CLI needs neither.
+normal home or credential configuration. Manual worktrees need neither. Cleanup of a published worktree rechecks GitHub.
 
 Start with `config.get`, save the approved repository, label, user IDs and
 project settings with `config.set`, then preview `run` on a dry-run channel.
@@ -25,16 +25,40 @@ can plan one queued issue. A checkout and an analysis require separate calls.
 Follow `nextWakeAt` until work settles. Only automation `copyPaths` authorizes
 unattended copying.
 
-Forge opens one visible Deck session and admits one initial turn per issue.
-A completed turn with verified changes stops at `publishing`. Forge does not
-push, open PRs, respond to approvals or send follow-ups. Use `issue.approve`
-to review incidental mentions and `work.resume` to continue from attention.
-For an interrupted turn, write a new message in Deck before resuming.
-Disabling automation still permits observation. Cleanup needs proof that
-execution has stopped and retains the issue association.
+**Enabling automation authorizes Forge to create and update its own GitHub
+branches, open pull requests and run up to three correction turns per PR with
+the selected profile.** Schema 6 disables previously enabled projects for
+renewed consent. This release stops at monitoring. It sends one initial turn
+and no corrections, never marks a PR ready and never approves or merges it.
 
-See [the RPC contract](protocol-v1.md) for limits, reason codes and retry rules.
-Tests use a local fake `gh` and stateful fake Deck.
+For automatic work, use a complete clone with one matching origin. Forge
+compares GitHub and Git observations, fetches the remote target without
+updating local branches, tracking refs or FETCH_HEAD, and pins the checkout
+and visible Deck session to that commit. Network Git uses GitHub.com HTTPS
+and a fixed gh credential helper from /usr/bin, /opt/homebrew/bin or
+/usr/local/bin. The repository URL never supplies a command or destination. Attention with
+`unsafe_transport` means the clone is shallow or its local Git configuration
+redirects or filters content, for example through `url.*`, `http.*`,
+`credential.*`, `filter.*`, `include.*`, `extensions.*` or a second origin.
+Move those settings out of the repository and resume.
+
+The agent implements, validates and commits explicit task paths. Forge checks
+the full unpublished history, including intermediate files and commit
+messages. Its local credential patterns catch some accidental disclosures.
+They cannot detect arbitrary secrets. Review findings in `work.inspect`.
+Forge never runs project hooks. A local, global or system pre-push hook requires a manual push of
+the exact inspected commit or explicit `skipPushHooks` approval for projects
+relying on CI.
+
+Use `issue.approve` to review incidental mentions. For `work.resume`, use
+the current configuration revision and the inspected observation digest
+for changed work. An interrupted turn requires a new message in Deck.
+Disabling pauses new effects while outstanding attempts and sessions settle.
+Open PRs consume no execution slots. Edits to an associated PR and changes
+to its branch stay visible without authorizing further pushes. Cleanup reads
+the PR when planning and again before removal, including for detached work.
+Only a closed or merged PR permits removal. Forge retains the local branch
+and issue association.
 
 ## Build and test
 
@@ -53,7 +77,7 @@ blood build -o deck-forge
 The test command builds a development binary, runs Blood tests and uses
 Python 3 with SQLite for temporary Git repositories and crash tests.
 The crash probe builds a temporary copy whose Git wrapper kills only the
-probe after add, during copying or after remove. It also tests a destination collision. macOS remains unverified.
+probe at selected recovery boundaries. The instrumented build routes network Git to a temporary bare repository and uses fake GitHub and Deck peers. macOS remains unverified.
 
 ## Commands
 
@@ -110,10 +134,10 @@ hidden index flags, special files or nesting above
 Use `--state-dir /absolute/private/path` or the default
 `${XDG_STATE_HOME:-~/.local/state}/deck2/deck-forge`. Use a physical path
 outside the repository, owned by you with mode 0700. Forge creates it if
-absent. It holds `forge.db` (SQLite schema 5, WAL, FULL), a writer lock and
+absent. It holds `forge.db` (SQLite schema 6, WAL, FULL), a writer lock and
 `worktrees/PROJECT_ID/WORK_ID`. After an interruption, the next normal run
 checks the Git registration and recorded identities. The first create, cleanup or
-automation write upgrades schemas 1 through 4 in transactional steps. Read commands and dry
+automation write upgrades schemas 1 through 5 in transactional steps. Read commands and dry
 runs leave the schema unchanged. Worktree commands never retry a previous
 creation. A temporary Git or filesystem error leaves the intent open for
 another observation. An interrupted copy requires inspection. A persistent

@@ -23,7 +23,7 @@ def migration(f):
     path = f.state / "forge.db"
     # Recreate the exact v1 schema with real Git registrations on every CI run.
     with closing(sqlite3.connect(path)) as db, db:
-        for table in ("workflow", "issues", "automation", "rpc_receipts", "queue", "attempts", "runs", "work_items", "projects"):
+        for table in ("delivery", "workflow", "issues", "automation", "rpc_receipts", "queue", "attempts", "runs", "work_items", "projects"):
             db.execute("drop table if exists " + table)
         db.execute("pragma user_version=1")
     cli.edit_record(f, pending["id"], lambda w: w.update(phase="incomplete", copy_ignored=["secret"]))
@@ -47,11 +47,12 @@ def migration(f):
         db.execute("drop table attempts")
     for item in [ready, pending, removing]:
         plan = f.cli("cleanup", item["id"], "--plan")
-        assert rows(f, "pragma user_version") == [(5,)]
+        assert rows(f, "pragma user_version") == [(6,)]
         f.cli("cleanup", item["id"], "--confirm", plan["id"])
     assert not f.cli("list")
     for version in (2, 3, 4):
         with closing(sqlite3.connect(path)) as db, db:
+            db.execute("drop table delivery")
             db.execute("drop table workflow")
             if version < 4:
                 db.execute("drop table issues")
@@ -66,7 +67,7 @@ def migration(f):
             assert not rows(f, "select name from sqlite_master where name='workflow'")
             (f.state / "kill-five").unlink()
         f.create("--branch", f"migrate-{version}")
-        assert rows(f, "pragma user_version") == [(5,)]
+        assert rows(f, "pragma user_version") == [(6,)]
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("pragma user_version=123")
     before = path.read_bytes()
@@ -175,7 +176,7 @@ def pairs():
     edges = dict(discovered="queued excluded attention", queued="preparing attention",
                  preparing="workspace_ready attention queued", workspace_ready="session_ready attention queued",
                  session_ready="working attention queued", working="publishing waiting_user attention",
-                 waiting_user="working", publishing="monitoring attention",
+                 waiting_user="working", publishing="monitoring attention closed merged",
                  monitoring="fix_queued ready closed merged attention", fix_queued="fixing",
                  fixing="publishing waiting_user attention", ready="monitoring closed merged",
                  attention="working", closed="cleaned", merged="cleaned",

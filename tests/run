@@ -15,13 +15,17 @@ os.environ["FORGE_TEST_BIN"] = str(Path.cwd() / "deck-forge")
 import recovery
 
 
-with tempfile.TemporaryDirectory() as directory, concurrent.futures.ThreadPoolExecutor(6) as pool:
+with tempfile.TemporaryDirectory() as directory, concurrent.futures.ThreadPoolExecutor(7) as pool:
     probe = pool.submit(recovery.instrument, Path(directory))
     subprocess.run(["blood", "build", "--dev", "-o", os.environ["FORGE_TEST_BIN"]], check=True)
     # Only the probe build can still be compiling alongside blood test.
     checks = [pool.submit(subprocess.run, [sys.executable, f"tests/{suite}.py"], check=True)
-              for suite in ("workflow", "cli", "rpc", "github")]
+              for suite in ("cli", "rpc", "github")]
     checks.append(pool.submit(subprocess.run, ["blood", "test"], check=True))
-    recovery.run(probe.result())
+    binary = probe.result()
+    for suite in ("workflow", "publication"):
+        checks.append(pool.submit(subprocess.run, [sys.executable, f"tests/{suite}.py"],
+                                  env=dict(os.environ, FORGE_PROBE=str(binary)), check=True))
+    recovery.run(binary)
     for check in checks:
         check.result()

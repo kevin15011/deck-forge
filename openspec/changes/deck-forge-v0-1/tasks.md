@@ -15,7 +15,7 @@ Requirement IDs refer to `specs/`. A slice is done when its acceptance passes on
 - [x] 4. Protocol v1 schemas, transcripts and stateful fake Deck (FC-01, RC-02, RC-03 simulated)
 - [x] 5. GitHub eligibility and duplicate prevention (GH-01, GH-02). Depends on 3, 4
 - [x] 6. Visible-session workflow against the fake (AI-01). Depends on 2, 3, 4, 5
-- [ ] 7a. Publication up to an observable PR: fresh base, commit ownership, pre-push verification, push, PR creation, lifecycle and cleanup (PR-03, RC-01). Depends on 6
+- [x] 7a. Publication up to an observable PR: fresh base, commit ownership, pre-push verification, push, PR creation, lifecycle and cleanup (PR-03, RC-01). Depends on 6
 - [ ] 7b. Evidence, correction and readiness (PR-01, PR-02). Depends on 7a
 - [ ] 8. Two-platform release candidate and dry-run (DEV-01). Depends on 7b and a macOS runner
 

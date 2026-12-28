@@ -22,7 +22,7 @@ priv fn scalar(rows: bsqlite.RowSet) -> i64 {
 
 priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
-    if version < 0 || version > 5 { fail refused("Unknown schema. Check the Forge version.") }
+    if version < 0 || version > 6 { fail refused("Unknown schema. Check the Forge version.") }
     if observe { return }
     let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?
     let mode = db.query("PRAGMA journal_mode")?
@@ -56,6 +56,12 @@ priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fa
         let _ = db.exec("CREATE TABLE workflow(work_id TEXT PRIMARY KEY REFERENCES issues(work_id), mentions TEXT NOT NULL DEFAULT '[]', plan TEXT NOT NULL DEFAULT '', fingerprint TEXT NOT NULL DEFAULT '', analysis_key TEXT NOT NULL DEFAULT '', failures INTEGER NOT NULL DEFAULT 0, preparations INTEGER NOT NULL DEFAULT 0, deferrals INTEGER NOT NULL DEFAULT 0, git_reads INTEGER NOT NULL DEFAULT 0, known_work TEXT NOT NULL DEFAULT '[]', due INTEGER NOT NULL DEFAULT 0, command TEXT NOT NULL DEFAULT '', stopped INTEGER NOT NULL DEFAULT 1)")?
         let _ = db.exec("INSERT INTO workflow(work_id) SELECT work_id FROM issues")?
         let _ = db.exec("PRAGMA user_version=5; COMMIT")?
+    }
+    if version < 6 {
+        let _ = db.exec("BEGIN; UPDATE automation SET enabled=0")?
+        let _ = db.exec("CREATE TABLE delivery(work_id TEXT PRIMARY KEY REFERENCES issues(work_id), production_config TEXT NOT NULL DEFAULT '', production_issue TEXT NOT NULL DEFAULT '', accepted_digest TEXT NOT NULL DEFAULT '', hook_digest TEXT NOT NULL DEFAULT '', push_rejections INTEGER NOT NULL DEFAULT 0, observed_digest TEXT NOT NULL DEFAULT '', target_oid TEXT NOT NULL DEFAULT '', candidate_oid TEXT NOT NULL DEFAULT '', published_oid TEXT NOT NULL DEFAULT '', marker TEXT UNIQUE, pr_id TEXT UNIQUE, pr_number INTEGER CHECK(pr_number>0), pr_state TEXT NOT NULL DEFAULT '', pr_head TEXT NOT NULL DEFAULT '', pr_target TEXT NOT NULL DEFAULT '', observed INTEGER NOT NULL DEFAULT 0, sources TEXT NOT NULL DEFAULT '', empty_reads INTEGER NOT NULL DEFAULT 0)")?
+        let _ = db.exec("INSERT INTO delivery(work_id,production_config,production_issue) SELECT i.work_id,i.config,f.fingerprint FROM issues i JOIN workflow f ON i.work_id=f.work_id WHERE f.command!='' OR EXISTS(SELECT 1 FROM attempts a WHERE a.work_id=i.work_id AND a.kind='session.send')")?
+        let _ = db.exec("INSERT OR IGNORE INTO delivery(work_id) SELECT work_id FROM issues; UPDATE work_items SET previous=state,state='attention',reason='publication_consent' WHERE state='publishing'; PRAGMA user_version=6; COMMIT")?
     }
 }
 

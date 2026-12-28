@@ -1,6 +1,7 @@
 namespace deck_forge
 
 priv struct Options {
+    env: Vec<str> = [], pull: Option<Pull> = .None,
     automation: Option<Automation> = .None, command: str = "", project: str = "", task: str = "", branch: str = "", target: str = "",
     state: str = "", id: str = "", plan: bool = false, confirm: str = "", loss: str = "",
     dry: bool = false, json: bool = false,
@@ -74,16 +75,22 @@ test "version identifies the program" {
     assert response("--version").starts_with("deck-forge ")
 }
 
-priv fn project_rules(opts: Options, common: str, automatic: Option<Config> = .None) -> Rules needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn project_rules(opts: Options, common: str, automatic: Option<Config> = .None, pinned: str = "") -> Rules needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     let file = "${opts.state}/${digest(common)[0..24]}.json"
     let project = project_settings(file)?
-    if automatic is .Some(c) { project.copy_ignored = c.copyPaths.clone() }
+    if automatic is .Some(c) {
+        project.copy_ignored = c.copyPaths.clone()
+        project.branch = c.templates.branch.clone()
+        project.commit = c.templates.commit.clone()
+        project.pr_title = c.templates.prTitle.clone()
+        project.pr_body = c.templates.prBody.clone()
+    }
     let records = registrations(common)?
     let primary = branch_of(records[0])
     let requested = if opts.target.is_empty() { project.target.clone() } else { opts.target.clone() }
     let target = target_ref(common, requested, primary)?
-    let revision = commit(common, target)?
-    resolve(common, revision, target, project, file, opts.command == "create", main_path(records[0])?)?
+    let revision = commit(common, if pinned.is_empty() { target.clone() } else { pinned.clone() })?
+    resolve(common, revision, target, project, file, opts.command == "create", main_path(records[0])?, !pinned.is_empty())?
 }
 
 priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved: Option<Rules>, observe: bool = false, sample: Option<Sample> = .None) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
@@ -103,7 +110,7 @@ priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved:
         if !observe { recover(mut db, mut item)? }
         if item.id == opts.id { chosen = .Some(item.clone()) }
         if (opts.command == "list" || opts.command == "overlaps") && item.common == common && item.phase != "cleaned" {
-            statuses.push(status_of(item) ?? summary(item, "unreadable"))
+            statuses.push(recorded_status(mut db,item) ?? summary(item, "unreadable"))
         }
     }
     if opts.command == "status" || opts.command == "cleanup" {
@@ -116,7 +123,7 @@ priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved:
             }
             fail refused("Unknown work ID. Check worktree list and --state-dir.")
         }
-        if opts.command == "status" { return std.json.encode(status_of(item)?) }
+        if opts.command == "status" { return std.json.encode(recorded_status(mut db,item)?) }
         return cleanup(mut db, item, opts)?
     }
     if opts.command == "list" { return std.json.encode(statuses) }
@@ -159,13 +166,15 @@ priv fn project_root(opts: Options) -> str needs { std.os.Libc, std.sys.Fs, std.
     common
 }
 
-priv fn run(opts: Options, measured: Option<Sample> = .None) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+priv fn run(options_in: Options, measured: Option<Sample> = .None) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let opts = options_in.clone()
     let common = project_root(opts)?
     let state = opts.state.clone()
     let path = "$state/forge.db"
     if opts.rpc.is_empty() && !opts.id.is_empty() && !std.sys.Fs.exists(path)? { fail refused("State unavailable. Check --state-dir and work ID.") }
     let exists = std.sys.Fs.exists(state)?
     if exists { private_dir(state, opts.until)? }
+    if opts.command == "cleanup" && std.sys.Fs.exists(path)? { opts.pull = cleanup_observation(path,opts,common)? }
     if opts.automation is .Some(request) {
         return automate(opts, common, request)?
     }
@@ -189,8 +198,8 @@ priv fn run(opts: Options, measured: Option<Sample> = .None) -> str needs { std.
             let probe = bsqlite.Database.open(path)?
             defer bsqlite.Database.close(move probe)
             let version = scalar(probe.query("PRAGMA user_version")?)
-            if version > 5 || version < 0 { fail refused("Unknown schema. Check the Forge version.") }
-            if reading && version < 5 { return dispatch(mut probe, opts, common, resolved, true)? }
+            if version > 6 || version < 0 { fail refused("Unknown schema. Check the Forge version.") }
+            if reading && version < 6 { return dispatch(mut probe, opts, common, resolved, true)? }
         }
         let db = bsqlite.Database.open_rw(path)?
         defer bsqlite.Database.close(move db)
@@ -230,6 +239,8 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs,
         return 0
     }
     if opts.state.is_empty() { opts.state = default_state() catch { e => return report(e, opts.json)? } }
+    if opts.command == "cleanup" { opts.env = github_environment()
+        opts.until = std.sync.wait_clock_ns()+10_000_000_000 }
     let output = run(opts) catch {
         Problem { code, message, .. } => return report(Problem { code, message: message.clone() }, opts.json)?,
         std.sys.IoError { kind, .. } => return report(Problem { code: 4, message: "I/O error ($kind). Check paths, permissions, Git and file sizes." }, opts.json)?,

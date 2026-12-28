@@ -4,6 +4,7 @@ driver for internal ledger operations. No test paths enter the release CLI.
 import concurrent.futures
 import os
 from pathlib import Path
+import sys
 import shutil
 import subprocess
 import tempfile
@@ -21,6 +22,8 @@ def instrument(folder):
     git.write_text("""#!/usr/bin/python3
 import os, signal, subprocess, sys
 args = sys.argv[1:]
+if "boundary" not in args and any(os.path.exists(name) for name in ("automatic", ".git/automatic", "../../../short-scan")):
+    os.execv("/usr/bin/git", ["git", *args])
 parent = f"/proc/{os.getppid()}"
 if os.path.isdir(parent) and b"rpc" in open(parent + "/cmdline", "rb").read().split(bytes(1)):
     pipes = {os.readlink(parent + "/fd/" + str(n)) for n in (0, 1)}
@@ -46,11 +49,36 @@ elif code == 0 and not os.path.exists("partial") and not os.path.exists("kill-re
     os.kill(os.getppid(), signal.SIGKILL)
 sys.exit(code)
 """)
+    git.write_text(git.read_text().replace("/usr/bin/python3", sys.executable + " -S"))
     git.chmod(0o700)
+    network = folder / "network"
+    shutil.copy("tests/network.sh", network)
+    network.chmod(0o700)
     for source in [*Path.cwd().glob("*.blood"), Path("package.lock")]:
         shutil.copy(source, folder)
     source = folder / "git.blood"
-    source.write_text(source.read_text().replace('"/usr/bin/git"', f'"{git}"'))
+    source.write_text(source.read_text().replace('"/usr/bin/git"', f'(if mutation || args.contains("boundary") || args.contains("--ignored") {{ "{git}" }} else {{ "/usr/bin/git" }})'))
+    source = folder / "delivery.blood"
+    point = '\n        let _ = db.exec("COMMIT")?\n    })?\n}'
+    before, finish = source.read_text().split("priv fn finish_step(")
+    assert finish.count(point) == 1
+    finish = finish.replace("needs {", "needs { std.sys.Process,", 1).replace(point, """
+        if outcome == "confirmed" && (std.sys.Fs.exists("${flow.common}/before-${d.kind}") ?? false) {
+            let _ = git(flow.common, ["boundary"]) ?? ""
+        }
+        """ + point, 1)
+    source.write_text(before + "priv fn finish_step(" + finish)
+    source = folder / "network.blood"
+    before, transport = source.read_text().split("priv fn network(")
+    assert transport.count('"/usr/bin/git"') == 1
+    source.write_text((before + "priv fn network(" + transport.replace('"/usr/bin/git"', f'"{network}"'))
+                      .replace('if std.sys.Fs.exists(path) ?? false', 'if path.ends_with("/gh")'))
+    source = folder / "pulls.blood"
+    assert source.read_text().count("trusted_gh()?") == 1
+    source.write_text(source.read_text().replace("trusted_gh()?", '"gh"'))
+    source = folder / "workflow.blood"
+    source.write_text(source.read_text().replace("measure(flow.opts.state, flow.opts.until, flow.config.thresholds)",
+        "Sample { taken: std.sys.Clock.wall().ns, busy: 1, memory: Space { available: 100, total: 100 }, disk: Space { available: 100, total: 100 } }"))
     shutil.copy("tests/probe.txt", folder / "probe.blood")
     shutil.copy("tests/client.txt", folder / "client.blood")
     source = folder / "admission.blood"

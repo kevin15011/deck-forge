@@ -1,0 +1,61 @@
+namespace deck_forge
+
+@derive(std.Json)
+priv struct Sources { branch: str, commit: str, prTitle: str, prBody: str }
+
+priv fn escape_text(s: str) -> str {
+    s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("@","&#64;").replace("[","\\[").replace("]","\\]").replace("\u{0060}","\\\u{0060}")
+}
+
+priv fn render(template: str, task: str, job: Job, c: Config, plain: bool = false) -> str fails { Problem } {
+    let parts = template.split("{")
+    let result = parts[0].clone()
+    for i in 1..parts.len() {
+        let part = parts[i]
+        let number = "${job.issue.number}"
+        let matched = for key in ["task","number","issue","branch","target","workId"] {
+            if !part.starts_with("$key}") { continue }
+            let text = if key == "task" { task } else if key == "issue" { "#$number" }
+                else if key == "branch" { issue_branch(job.issue.number) } else if key == "target" { c.target }
+                else if key == "workId" { job.id } else { number.clone() }
+            if result.len() + text.len() > 32768 { fail refused("invalid_template") }
+            if plain { result.push(text) } else { result.push(escape_text(text)) }
+            result.push(part[key.len()+1..part.len()])
+            break true
+        } else { false }
+        if !matched { result.push("{$part") }
+    }
+    result
+}
+
+priv fn valid_publication(s: str, number: i64, closing: bool) -> bool {
+    let lower = std.text.ascii_lower_str(s)
+    if lower.contains("deck-forge:") || lower.contains("deck-forge&#") || !printable(s.replace("\n","")) { return false }
+    let keyword = false
+    let normalized = lower.replace("\n"," ").replace(":"," ").replace("("," ").replace("*"," ").replace("["," ").replace(">"," ")
+    for word in normalized.split(" ") {
+        if word.is_empty() { continue }
+        if keyword && (word.contains("#") || word.contains("/issues/")) && (!closing || word != "#$number") { return false }
+        keyword = one_of(word,"close closes closed fix fixes fixed resolve resolves resolved")
+    }
+    true
+}
+
+priv fn pull_input(job: Job, c: Config, rules: Rules, marker: str, closing: bool, mut candidate: Candidate, head: str) -> PullInput fails { Problem } {
+    if !valid_publication(candidate.summary,job.issue.number,closing) { fail refused("invalid_template") }
+    let plain = render(rules.pr_title.value,candidate.subject,job,c,true)?
+    let title = plain.replace("@","＠")
+    let body = if rules.pr_body.source == "default" || rules.pr_body.source.starts_with("repository:") {
+        let summary = escape_text(candidate.summary)
+        let template = if rules.pr_body.source == "default" { "" } else { "\n\n${rules.pr_body.value}" }
+        "## Summary\n\n$summary\nForge has not verified test results.$template"
+    } else { render(rules.pr_body.value,candidate.subject,job,c)? }
+    if !printable(title) || title.trim().is_empty() || title.len() > 200 || !valid_publication(title,job.issue.number,closing) ||
+        !valid_publication(body,job.issue.number,closing) { fail refused("invalid_template") }
+    let keyword = if closing { "Closes" } else { "Refs" }
+    body.push("\n\n$keyword #${job.issue.number}\n<!-- deck-forge:v1:$marker -->")
+    if body.len() > 32768 { fail refused("invalid_template") }
+    if secret(plain) || secret(body) { finding(mut candidate,"secret_detected","[publication]",head) }
+    PullInput { repositoryId: c.repositoryId.clone(), headRepositoryId: c.repositoryId.clone(),
+        headRefName: issue_branch(job.issue.number), baseRefName: c.target.clone(), title, body, clientMutationId: "pr:${job.id}" }
+}

@@ -109,7 +109,7 @@ priv fn requeue(mut db: bsqlite.Database, id: str, plan: str, reason: str) needs
 // must first be reconciled against its original authorization.
 priv fn bind_issues(mut db: bsqlite.Database, project: str, revision: i64, c: Config, enabled: bool, only: str = "") needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
     let config = std.json.encode(c)
-    let rows = db.query_params("SELECT w.id,w.state,i.repository,i.config,f.plan,coalesce(t.record,'') FROM issues i JOIN work_items w ON w.id=i.work_id JOIN workflow f ON f.work_id=w.id LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (?='' OR w.id=?) AND f.stopped=1 AND w.state IN ('queued','preparing','workspace_ready','session_ready','attention') AND (i.revision!=? OR ?=0) AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.work_id=w.id AND a.outcome IN ('intent','unknown'))",
+    let rows = db.query_params("SELECT w.id,w.state,i.repository,i.config,f.plan,coalesce(t.record,'') FROM issues i JOIN work_items w ON w.id=i.work_id JOIN workflow f ON f.work_id=w.id LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (?='' OR w.id=?) AND f.stopped=1 AND w.state IN ('queued','preparing','workspace_ready','session_ready','attention','publishing','monitoring') AND (i.revision!=? OR ?=0) AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.work_id=w.id AND a.outcome IN ('intent','unknown'))",
         [value(project),value(only),value(only),.Int(revision),.Int(if enabled { 1 } else { 0 })])?
     for row in rows.rows {
         let v = row.vals
@@ -129,7 +129,7 @@ priv fn bind_issues(mut db: bsqlite.Database, project: str, revision: i64, c: Co
             advance(mut db, id, .Detached, "Repository changed")?
             continue
         }
-        if field(v[3])? != config {
+        if field(v[3])? != config && !one_of(state, "publishing monitoring") {
             if !record.is_empty() {
                 if state != "attention" { advance(mut db, id, .Attention, "Configuration changed")? }
             } else {

@@ -20,7 +20,7 @@ priv fn summary(item: Work, state: str) -> Status {
         target: item.target.clone(), state: state.clone() }
 }
 
-priv fn status_of(item: Work, until: u64 = 0) -> Status needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn status_of(item: Work, until: u64 = 0, pinned: str = "") -> Status needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     let result = summary(item, item.phase)
     if item.phase != "active" { return result }
     if !std.sys.Fs.exists(item.path)? {
@@ -35,7 +35,7 @@ priv fn status_of(item: Work, until: u64 = 0) -> Status needs { std.sys.Fs, std.
     check_helpers(item.path, until)?
     result.head = seen.head.clone()
     result.locked = seen.locked
-    result.target_oid = commit(item.common, item.target, until)?
+    result.target_oid = commit(item.common, if pinned.is_empty() { item.target.clone() } else { pinned.clone() }, until)?
     let counts = line(git(item.path, ["rev-list", "--count", "--left-right", "${result.head}...${result.target_oid}", "--"], until)?).split("\t")
     if counts.len() != 2 { fail refused("Invalid revision counts. Inspect git rev-list.") }
     result.ahead = std.num.parse_u64(counts[0]) catch { _ => fail refused("Invalid ahead count. Check Git history.") }

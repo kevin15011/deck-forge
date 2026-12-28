@@ -141,12 +141,7 @@ priv fn protocol(args: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.Stdio
         !opaque(args[4]) || !args[6].starts_with("/") { fail invalid() }
     let ch = Channel { state: args[2].clone(), project: args[4].clone(), root: args[6].clone(),
         input: std.bytes.Bytes.new(), ids: Set.new<str>() }
-    ch.gh_env = ["GH_PROMPT_DISABLED=1", "GIT_TERMINAL_PROMPT=0", "GH_NO_UPDATE_NOTIFIER=1", "GH_PAGER=cat"]
-    for key in ["PATH", "HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GH_TOKEN", "GITHUB_TOKEN", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
-        "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
-        let v = std.os.env(key) ?? ""
-        if !v.is_empty() { ch.gh_env.push("$key=$v") }
-    }
+    ch.gh_env = github_environment()
     handshake(mut ch)?
     loop {
         let end = deadline(10)
@@ -162,4 +157,14 @@ priv fn protocol(args: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.Stdio
         }
         serve(mut ch, msg, end)?
     }
+}
+
+priv fn github_environment() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["GH_PROMPT_DISABLED=1", "GIT_TERMINAL_PROMPT=0", "GH_NO_UPDATE_NOTIFIER=1", "GH_PAGER=cat"]
+    for key in ["PATH", "HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GH_TOKEN", "GITHUB_TOKEN", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+        "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        let v = std.os.env(key) ?? ""
+        if !v.is_empty() { env.push("$key=$v") }
+    }
+    env
 }

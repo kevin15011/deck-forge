@@ -450,6 +450,8 @@ Resolve outstanding effects against their original intent before rebinding.
 
 `work.resume` accepts a specific observed decision, including current configuration revision, issue digest and candidate head. It sends no turn. A changed observation invalidates the acceptance. For `secret_detected`, `unsupported_content` and `protected_path` it accepts the findings of that exact candidate head only. It cannot accept approved copied files in the history, bypass uncertain effects, execution settlement or correction budgets.
 
+The decision digest excludes the target tip, so an ordinary target advance neither invalidates nor repeats an acceptance. The current target and ancestry are still verified before every effect. Content acceptance and hook consent are recorded separately for the same head. A rejected stale resume stores the refreshed observation, so the next inspection can be accepted.
+
 Before the initial turn, any changed configuration with a checkout keeps going to `attention` as described in section 5. The narrower comparison applies only to already-produced work, against the production snapshot in `delivery`.
 
 ### Fresh automatic base
@@ -488,7 +490,7 @@ Run these checks in order, with bounded reads and a final authorization comparis
 5. Read the current target, work branch and associated PRs. Confirm the expected base and remote head.
 6. Require a clean tracked index and worktree, no unexpected untracked files, no conflicts, hidden index flags, incomplete Git operations or unsupported submodules. Approved ignored copies may remain untracked and ignored.
 7. Prove ancestry from the pinned base to the candidate and from every previously published head to its successor. Require at least one new commit and a nonempty effective tree change. Reject merge commits in the unpublished range for v0.1.
-8. Enumerate every newly published commit, including intermediate changes later deleted or reverted. Inspect both sides of renames using NUL-delimited, rename-disabled Git output. Reject unsafe paths, unsupported modes, submodule entries and LFS pointers. Report changes to `.github/workflows/`, `.github/actions/` or `.gitmodules` as `protected_path`.
+8. Enumerate every newly published commit, including intermediate changes later deleted or reverted. Inspect both sides of renames using NUL-delimited, rename-disabled Git output. Reject unsafe paths, unsupported modes, added or changed submodule entries and LFS pointers. Unchanged submodules are allowed. Report changes to `.github/workflows/`, `.github/actions/` or `.gitmodules` as `protected_path`.
 9. Reject any approved copied path appearing in the index or unpublished history. Apply the original and current copy manifests. Never read or include the copied file as model evidence.
 10. Read newly introduced blobs and commit messages with external diff and text conversion disabled. Apply the bounded content and secret checks below.
 11. Resolve and validate publication templates. Recheck the exact local candidate, current remote OID, applicable authorization and session precedence. Commit the operation intent before spawning the child.
@@ -549,6 +551,8 @@ git push --porcelain --no-follow-tags --recurse-submodules=no
     -- <canonical-url> <candidate-oid>:refs/heads/<branch>
 ```
 
+Three explicit per-ref rejections move the item to `attention` with `push_rejected`. Connectivity failures defer and do not count. After a conflicting remote branch is removed, an explicit resume permits a new push under the same absent-ref lease.
+
 An empty expected OID means the branch must not exist. The exact lease is a compare-and-swap guard against a concurrent writer. Forge must independently prove fast-forward ancestry before using it. Never use `--force`, a `+` push refspec, an implicit lease or a tracking-branch-derived expectation.
 
 A plain fast-forward push alone permits another writer's intermediate descendant to be overwritten by a further descendant. The explicit lease detects that change. Git documents the exact expected-value form in [git-push](https://git-scm.com/docs/git-push).
@@ -607,10 +611,12 @@ Closes #42
 
 Use `Refs #42` for non-default targets. GitHub only interprets closing keywords against the default branch, as documented in [Linking a pull request to an issue](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue).
 
-Before creation and after an uncertain reply, enumerate `repository.pullRequests(headRefName: ..., states: [OPEN,CLOSED,MERGED])` across all pages. Match repository IDs, branch, target, marker, issue reference and intended head. Confirm author identity against the authenticated publication actor. A marker alone grants no authority.
+Before creation and after an uncertain reply, enumerate `repository.pullRequests(headRefName: ..., states: [OPEN,CLOSED,MERGED])` across all pages. Match repository IDs, branch, target, marker, issue reference and intended head. Confirm author identity against the authenticated publication actor. A marker alone grants no authority. The body must contain the issue reference and exactly one marker. Do not compare the rest of the body, because review bots edit it.
+
+These checks prove creation and apply only to adoption. After adoption, follow the immutable PR ID, number and repository. Body edits, retargeting and commits by others are observations. They do not raise attention and never authorize a push.
 
 - One exact match is adopted, including a PR closed or merged before recovery.
-- Any unrelated PR on the branch, conflicting linkage or multiple possible matches requires attention.
+- Any unrelated PR on the branch, conflicting linkage or multiple possible matches requires attention. It settles the creation attempt as a conflict. Local cleanup is then allowed without claiming that PR or creating another.
 - An incomplete lookup defers.
 - A lost creation result followed by an empty lookup remains uncertain. Repeat bounded reads and escalate to `pr_outcome_unknown` after three complete empty observations. Never issue another automatic creation mutation for that uncertain attempt. An explicit `work.resume` after `pr_outcome_unknown` repeats the lookup and, if it is complete and empty, permits one new attempt.
 - Only a definite, authoritative rejection with no created PR permits a fresh attempt under renewed preconditions.

@@ -49,7 +49,7 @@ def configure(f):
     error(peer.call("config.set", **dict(args, config=dict(config, target="next"))), "CONFLICT")
     for trigger in ("manual", "scheduled"):
         error(scan(peer, "off", trigger), "DISABLED")
-    error(scan(peer, "off", "feedback"), "UNSUPPORTED")
+    error(scan(peer, "off", "feedback"), "INVALID")
     assert ok(scan(peer, "observe", "reconcile"))["started"] == 0
     peer.close()
 
@@ -179,7 +179,31 @@ def duplicates(f, root):
 def install(f, root):
     # The macOS /usr/bin/python3 shim can take longer to start than one gh call allows.
     source = Path(__file__).with_name("fake_gh.py").read_text()
-    (root / "gh").write_text(source.replace("#!/usr/bin/python3", "#!" + sys.executable, 1))
+    script = source.replace("#!/usr/bin/python3", "#!" + sys.executable + " -S", 1)
+    if (root / "base").exists():
+        # Replay only identical reads in static workflow fixtures before creation.
+        (root / "respond").write_text(script)
+        (root / "respond").chmod(0o700)
+        script = r"""#!/bin/sh
+IFS= read -r mode < "$HOME/mode"
+if [ "$mode" = ok ] && [ ! -e "$HOME/pr" ] && [ "$GH_PROMPT_DISABLED" = 1 ]; then
+    case "$8" in
+        'query=query ForgeBindings('*) key=bindings ;;
+        'query=query ForgeIssue('*) key=issue ;;
+        'query=query ForgeTarget('*) key=target ;;
+        'query=query ForgePulls('*) key=pulls ;;
+    esac
+    if [ -n "$key" ] && [ -f "$HOME/$key.cached" ]; then
+        { IFS= read -r request && IFS= read -r response; } < "$HOME/$key.cached"
+        if [ "$request" = "$*" ]; then
+            printf '%s\n' "$response"
+            exit
+        fi
+    fi
+fi
+exec "$HOME/respond" "$@"
+"""
+    (root / "gh").write_text(script)
     (root / "gh").chmod(0o700)
     f.env["PATH"] = str(root) + ":/usr/bin:/bin"
 

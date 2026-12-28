@@ -17,7 +17,7 @@ priv struct Config {
     target: str, profileId: str, profileRevision: i64,
     intervalMinutes: i64 = 30, capacity: i64 = 1, thresholds: Thresholds = Thresholds {},
     expectedChecks: Vec<str> = [], reviewers: Vec<str> = [], templates: Templates = Templates {},
-    copyPaths: Vec<str> = []
+    skipPushHooks: bool = false, copyPaths: Vec<str> = []
 }
 
 priv fn valid_list(items: Vec<str>) -> bool {
@@ -66,7 +66,7 @@ priv struct RunArgs { projectId: str, key: str, trigger: str, dryRun: bool }
 priv struct ApproveIssue { projectId: str, key: str, expectedRevision: i64, issueId: str, number: i64 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-priv struct ResumeWork { projectId: str, key: str, workId: str, expectedState: str }
+priv struct ResumeWork { projectId: str, key: str, workId: str, expectedState: str, expectedRevision: i64, observedDigest: str = "" }
 
 priv struct Automation {
     reconcile: bool = false, issue: str = "", number: i64 = 0, mentions: Vec<str> = [],
@@ -107,8 +107,10 @@ priv fn automation_args(ch: Channel, msg: Incoming, mut opts: Options) -> Automa
         payload = std.json.encode(args)
     } else if msg.op == "work.resume" {
         let args: ResumeWork = std.json.decode(msg.args)?
-        if !opaque(args.workId) { fail wire_error("INVALID") }
+        if !opaque(args.workId) || args.expectedRevision < 1 || (!args.observedDigest.is_empty() && args.observedDigest.len() != 64) { fail wire_error("INVALID") }
         if args.expectedState != "attention" { fail wire_error("STALE") }
+        a.expected = args.expectedRevision
+        opts.observed = args.observedDigest.clone()
         a.reconcile = true
         opts.id = args.workId.clone()
         opts.key = args.key.clone()
@@ -117,7 +119,7 @@ priv fn automation_args(ch: Channel, msg: Incoming, mut opts: Options) -> Automa
     } else {
         let args: RunArgs = std.json.decode(msg.args)?
         a.reconcile = args.trigger == "reconcile"
-        if (a.reconcile && ch.dry) || args.trigger == "feedback" { fail wire_error("UNSUPPORTED") }
+        if a.reconcile && ch.dry { fail wire_error("UNSUPPORTED") }
         if !one_of(args.trigger, "manual scheduled reconcile") || args.dryRun != ch.dry { fail wire_error("INVALID") }
         project = args.projectId.clone()
         opts.key = args.key.clone()
@@ -135,7 +137,7 @@ priv struct Snapshot { last: i64 = 0, revision: i64 = 0, enabled: bool = false, 
 
 priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: str, binding: str) -> Snapshot needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
-    if version < 0 || version > 5 { fail wire_error("STORAGE") }
+    if version < 0 || version > 6 { fail wire_error("STORAGE") }
     if version >= 3 && !opts.key.is_empty() && !opts.dry {
         let replay = replay_receipt(mut db, opts)?
         if !replay.is_empty() { return Snapshot { replay } }
@@ -153,7 +155,7 @@ priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: st
         fail wire_error("STALE")
     }
     let .Int(last) = vals[5] else { fail wire_error("STORAGE") }
-    Snapshot { last, revision, enabled: enabled == 1, config: field(vals[3])? }
+    Snapshot { last, revision, enabled: version >= 6 && enabled == 1, config: field(vals[3])? }
 }
 
 @derive(std.Json)
@@ -228,6 +230,7 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
     if a.config.is_empty() { a.config = before.config.clone() }
     if a.config == "null" { fail wire_error("NOT_FOUND") }
     let c: Config = std.json.decode(a.config) catch { _ => fail wire_error("STORAGE") }
+    if opts.rpc == "enabled.set" { a.config = std.json.encode(c) }
     let actions: Vec<Action> = []
     let until = opts.until.saturating_sub(if opts.rpc == "run" { 2_000_000_000 } else { 500_000_000 })
     if opts.rpc == "config.set" {
@@ -246,6 +249,30 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
         if !before.enabled { fail wire_error("DISABLED") }
         let item = IssueRef { id: a.issue.clone(), number: a.number }
         let evidence = Evidence {}
+        let saved = {
+            let db = bsqlite.Database.open(path)?
+            defer bsqlite.Database.close(move db)
+            let rows = db.query_params("SELECT work_id FROM issues WHERE repository=? AND issue=?", [value(c.repositoryId),value(item.id)])?
+            if rows.is_empty() { "" } else { field(rows.rows[0].vals[0])? }
+        }
+        if !saved.is_empty() {
+            let d = {
+                let db = bsqlite.Database.open(path)?
+                defer bsqlite.Database.close(move db)
+                delivery_status(mut db,saved)?
+            }
+            if !d.pr.is_empty() {
+                let intent = {
+                    let db = bsqlite.Database.open(path)?
+                    defer bsqlite.Database.close(move db)
+                    pull_intent(mut db,saved)?
+                }
+                let .Some(pr) = lookup(c,a.env,until,intent.branch,d.pr)? else { fail wire_error("STALE") }
+                check_association(pr,d,intent.repository)?
+                if pr.state != "OPEN" { fail wire_error("STALE") }
+                evidence.own = d.pr.clone()
+            }
+        }
         bindings(c, a.env, until) catch { _ => fail wire_error("GITHUB_UNAVAILABLE") }
         let reason = recheck_issue(c, a.env, until, item, mut evidence) catch { _ => fail wire_error("GITHUB_UNAVAILABLE") }
         if reason != "review_mention" { fail wire_error("STALE") }
@@ -302,7 +329,7 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
             if !held.is_empty() {
                 let work = field(held.rows[0].vals[0])?
                 let previous = field(held.rows[0].vals[1])?
-                if previous != "queued" && !can_resume(mut db, work)? { fail wire_error("BUSY") }
+                if !one_of(previous,"queued publishing monitoring") && !can_resume(mut db, work)? { fail wire_error("BUSY") }
                 for stage in stages() {
                     if stage_name(stage) == previous { advance(mut db, work, stage, "", true)? }
                 }

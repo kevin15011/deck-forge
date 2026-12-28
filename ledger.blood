@@ -24,8 +24,9 @@ priv fn stage_name(stage: Stage) -> str {
     }
 }
 
-priv fn transition(old: Stage, next: Stage, previous: str, resolved: bool) -> bool {
+priv fn transition(old: Stage, next: Stage, previous: str, resolved: bool, terminal_pr: bool = false) -> bool {
     if old == next { return false }
+    if next == .Cleaned && terminal_pr && (old == .Detached || old == .Attention || old == .Monitoring) { return true }
     match old {
         .Excluded | .Detached | .Cleaned => return false,
         .Closed | .Merged => return next == .Cleaned,
@@ -40,7 +41,7 @@ priv fn transition(old: Stage, next: Stage, previous: str, resolved: bool) -> bo
         .SessionReady => next == .Working || next == .Attention || next == .Queued,
         .Working | .Fixing => next == .Publishing || next == .WaitingUser || next == .Attention,
         .WaitingUser => resolved && previous == stage_name(next) && (next == .Working || next == .Fixing),
-        .Publishing => next == .Monitoring || next == .Attention,
+        .Publishing => next == .Monitoring || next == .Attention || next == .Closed || next == .Merged,
         .Monitoring => next == .FixQueued || next == .Ready || next == .Closed || next == .Merged || next == .Attention,
         .FixQueued => next == .Fixing,
         .Ready => next == .Monitoring || next == .Closed || next == .Merged,
@@ -77,12 +78,13 @@ priv fn advance(mut db: bsqlite.Database, id: str, next: Stage, reason: str, res
     if rows.len() == 1 {
         let current = field(rows.rows[0].vals[0])?
         let previous = field(rows.rows[0].vals[1])?
+        let terminal_pr = next == .Cleaned && !db.query_params("SELECT work_id FROM delivery WHERE work_id=? AND pr_id IS NOT NULL AND pr_state IN ('MERGED','CLOSED')",[value(id)])?.is_empty()
         for old in stages() {
-            if current == stage_name(old) && transition(old, next, previous, resolved) {
+            if current == stage_name(old) && transition(old, next, previous, resolved, terminal_pr) {
                 // Retrying a Git observation of settled work needs no agent slot.
                 let verify = old == .Attention && next == .Working && !db.query_params("SELECT work_id FROM workflow WHERE work_id=? AND stopped=1 AND git_reads>=3", [value(id)])?.is_empty()
                 let resume = !verify && (old == .Attention || old == .WaitingUser) &&
-                    (next == .Preparing || next == .WorkspaceReady || next == .SessionReady || next == .Working || next == .Publishing || next == .Fixing)
+                    (next == .Preparing || next == .WorkspaceReady || next == .SessionReady || next == .Working || next == .Fixing)
                 if resume && !can_resume(mut db, id)? { fail refused("No capacity for continuation.") }
                 if db.exec_params("UPDATE work_items SET previous=?,state=?,reason=?,updated=? WHERE id=? AND state=?",
                     [value(current), value(stage_name(next)), value(reason), .Int(std.sys.Clock.wall().ns), value(id), value(current)])? != 1 {
@@ -162,8 +164,9 @@ priv fn finish_cleanup(mut db: bsqlite.Database, item: Work, opts: Options = Opt
         let _ = db.exec_params("UPDATE attempts SET outcome='cancelled',finished=? WHERE operation_key=? AND outcome IN ('intent','held')",
             [.Int(std.sys.Clock.wall().ns), value("worktree:${item.id}")])?
     }
-    if !db.query_params("SELECT w.id FROM work_items w JOIN workflow f ON f.work_id=w.id WHERE w.id=? AND w.state!='detached'", [value(item.id)])?.is_empty() {
-        advance(mut db, item.id, .Detached, "Cleanup confirmed")?
+    let terminal = !db.query_params("SELECT work_id FROM delivery WHERE work_id=? AND pr_id IS NOT NULL AND pr_state IN ('MERGED','CLOSED')",[value(item.id)])?.is_empty()
+    if terminal || !db.query_params("SELECT w.id FROM work_items w JOIN workflow f ON f.work_id=w.id WHERE w.id=? AND w.state!='detached'", [value(item.id)])?.is_empty() {
+        advance(mut db, item.id, if terminal { .Cleaned } else { .Detached }, "Cleanup confirmed")?
         settle(mut db, item.id)?
     }
     let _ = db.exec("COMMIT")?

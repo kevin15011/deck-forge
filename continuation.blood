@@ -1,0 +1,127 @@
+namespace deck_forge
+
+priv fn safe_detail(message: str) -> str {
+    if one_of(message,"unsafe_transport incomplete_evidence legacy_id remote_unavailable target_moved repository_changed owner_changed label_changed label_removed label_missing issue_changed not_open missing_history missing_actor nonhuman_actor unauthorized_actor user_changed ambiguous_history review_mention associated_pr pr_conflict remote_head_changed missing_target session_changed identity_changed protected_branch production_changed candidate_changed history_changed invalid_template commit_convention dirty_checkout unsafe_path unsupported_mode lfs_pointer path_limit commit_limit merge_commit invalid_commit empty_diff no_commit hook_required authorization_changed target_changed") { return message.clone() }
+    for prefix in ["secret_detected ","unsupported_content ","protected_path ","copied_file "] {
+        if message.starts_with(prefix) { return message.clone() }
+    }
+    if message == "copied_file" { return message.clone() }
+    "local_read"
+}
+
+priv fn delivery_step(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery, sample: Option<Sample>) needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    try {
+        if d.kind == "github.pr.create" { settle_pull(flow,job,mut d)? }
+        else if !d.kind.is_empty() { settle_git(flow,job,mut d)? }
+        else if job.state == "publishing" { publish(mut ch,flow,job,mut d)? }
+        else if job.state == "monitoring" { monitor(flow,job,mut d)? }
+        else {
+            let .Some(a) = flow.opts.automation else { fail invalid() }
+            let target = target_info(flow.config,a.env,flow.opts.until)?
+            if target.base != d.target || (commit(flow.common,d.target,flow.opts.until) ?? "") != target.base {
+                fetch_base(flow,job,mut d,target)?
+            } else {
+                let refs = remote_refs(flow,flow.config,issue_branch(job.issue.number))?
+                if refs.target != target.base { fail refused("target_moved") }
+                if !refs.head.is_empty() { fail refused("remote_head_changed") }
+                let .Some(reading) = sample else { fail invalid() }
+                prepare_tree(flow,job,reading,d.target)?
+            }
+        }
+    } catch {
+        Problem { code: 6, .. } => fail invalid(),
+        Problem { wire: "STALE", .. } => return,
+        Problem { wire: "STORAGE", .. } => fail wire_error("STORAGE"),
+        Problem { message, .. } => {
+            let reason = safe_detail(message)
+            // A complete but conflicting lookup is terminal for this create
+            // key. Keep the receipt for inspection and allow local cleanup.
+            let conflict = d.kind == "github.pr.create" && one_of(reason,"pr_conflict remote_head_changed")
+            finish_step(flow,job,d,reason,if conflict { "conflict" } else { "" })?
+        },
+        std.sys.IoError { .. } => finish_step(flow,job,d,"local_read")?,
+        _ => ?,
+    }
+}
+
+priv fn resume_publication(flow: Flow, job: Job) -> str needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    let .Some(tree) = job.tree else { fail wire_error("STORAGE") }
+    let d = load_delivery(flow,job.id)?
+    if !job.stopped || (!d.kind.is_empty() && job.reason != "pr_outcome_unknown") || job.reason.starts_with("copied_file") { fail wire_error("STALE") }
+    // An exact late receipt wins even if the issue closed in the meantime.
+    if job.reason == "pr_outcome_unknown" {
+        if d.kind != "github.pr.create" || !job.current { fail wire_error("STALE") }
+        let intent: Intent = std.json.decode(d.expected) catch { _ => fail wire_error("STORAGE") }
+        let found = creation_match(flow.config,a.env,flow.opts.until,intent) catch {
+            Problem { message, .. } => {
+                if !one_of(message,"pr_conflict remote_head_changed") { fail wire_error("GITHUB_UNAVAILABLE") }
+                finish_step(flow,job,d,message,"conflict")?
+                fail wire_error("STALE")
+            }
+        }
+        if found is .None { return accept_decision(flow,job,d,tree)? }
+        return std.sys.Fs.with_lock(flow.lock,.ExclusiveNonBlocking,|| -> str {
+            let db = bsqlite.Database.open_rw(flow.path)?
+            defer bsqlite.Database.close(move db)
+            authorize(mut db,flow,job)?
+            let _ = db.exec("BEGIN")?
+            advance(mut db,job.id,.Publishing,"pr_pending",true)?
+            let _ = db.exec_params("UPDATE workflow SET due=0 WHERE work_id=?",[value(job.id)])?
+            let result = resume_answer(mut db,flow,job,"publishing")?
+            let _ = db.exec("COMMIT")?
+            result
+        })?
+    }
+    accept_decision(flow,job,d,tree)?
+}
+
+priv fn accept_decision(flow: Flow, job: Job, d: Delivery, tree: Work) -> str needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    let target = target_info(flow.config,a.env,flow.opts.until)?
+    let issue = publication_issue(flow,job,d.pr)?
+    let head = if d.pr.is_empty() { checked_head(tree,flow.opts.until)? } else { d.published.clone() }
+    let observed = decision(flow,job,head,issue,target)
+    let moved = !d.decision.is_empty() && observed != d.decision
+    let rule = job.reason.split(" ")[0]
+    let finding = one_of(rule,"secret_detected unsupported_content protected_path")
+    if !moved && rule == "hook_required" && !flow.config.skipPushHooks && hook_required(tree,a.env,flow.opts.until)? &&
+        remote_refs(flow,flow.config,tree.branch)?.head != head { fail wire_error("APPROVAL_REQUIRED") }
+    let retry_push = job.reason == "remote_head_changed" && d.published.is_empty()
+    if !moved && retry_push && !remote_refs(flow,flow.config,tree.branch)?.head.is_empty() { fail wire_error("STALE") }
+    std.sys.Fs.with_lock(flow.lock,.ExclusiveNonBlocking,|| -> str {
+        let db = bsqlite.Database.open_rw(flow.path)?
+        defer bsqlite.Database.close(move db)
+        authorize(mut db,flow,job)?
+        let _ = db.exec("BEGIN")?
+        if moved {
+            let _ = db.exec_params("UPDATE delivery SET observed_digest=?,candidate_oid=? WHERE work_id=?",[value(observed),value(head),value(job.id)])?
+            // The prior finding does not describe a different candidate.
+            if head != d.candidate && job.reason != "pr_outcome_unknown" {
+                let _ = db.exec_params("UPDATE work_items SET reason='candidate_changed' WHERE id=?",[value(job.id)])?
+            }
+            let _ = db.exec("COMMIT")?
+            fail wire_error("STALE")
+        }
+        if d.decision != flow.opts.observed || !db.query_params("SELECT 1 FROM attempts WHERE work_id=? AND kind='github.pr.create' AND outcome='conflict'",[value(job.id)])?.is_empty() { fail wire_error("STALE") }
+        if retry_push {
+            let _ = db.exec_params("UPDATE attempts SET outcome='absent' WHERE work_id=? AND kind='git.push' AND outcome='conflict'",[value(job.id)])?
+        }
+        if job.reason == "pr_outcome_unknown" {
+            let _ = db.exec_params("UPDATE attempts SET outcome='absent',finished=? WHERE operation_key=? AND outcome='intent'",[.Int(std.sys.Clock.wall().ns),value(d.key)])?
+        }
+        if job.reason == "production_changed" {
+            let _ = db.exec_params("UPDATE delivery SET production_config=?,production_issue=? WHERE work_id=?",[value(std.json.encode(flow.config)),value(issue),value(job.id)])?
+        } else if finding {
+            let _ = db.exec_params("UPDATE delivery SET accepted_digest=? WHERE work_id=?",[value(content_decision(head,flow.config)),value(job.id)])?
+        } else if rule == "hook_required" {
+            let _ = db.exec_params("UPDATE delivery SET hook_digest=? WHERE work_id=?",[value(head),value(job.id)])?
+        }
+        let _ = db.exec_params("UPDATE delivery SET observed_digest='',empty_reads=0,push_rejections=0 WHERE work_id=?",[value(job.id)])?
+        let _ = db.exec_params("UPDATE workflow SET git_reads=0,deferrals=0,due=0 WHERE work_id=?",[value(job.id)])?
+        advance(mut db,job.id,if job.previous == "monitoring" { .Monitoring } else { .Publishing },"",true)?
+        let result = resume_answer(mut db,flow,job,job.previous)?
+        let _ = db.exec("COMMIT")?
+        result
+    })?
+}
