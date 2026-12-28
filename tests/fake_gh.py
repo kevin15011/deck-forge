@@ -75,6 +75,8 @@ else:
             time.sleep(.01)
     if mode == "timeout":
         time.sleep(12)
+    if mode == "first_unreadable" and n == 1:
+        mode = "truncated"
     label = dict(id="LA_label")
     event = dict(kind="LabeledEvent", id="E_first", label=label, createdAt="2026-01-01T00:00:00Z",
                  actor=dict(kind="User", id="U_owner"))
@@ -93,8 +95,10 @@ else:
         event["actor"]["kind"] = "Bot"
     if mode == "deleted":
         event["actor"] = None
-    if mode == "mention" or (mode == "progress" and n < 7):
+    if mode in ("mention", "another") or (mode == "progress" and n < 7):
         events.append(dict(id="U_other", kind="CrossReferencedEvent", source=dict(kind="PullRequest")))
+    if mode == "another":
+        events.append(dict(events[-1], id="E_another"))
     timeline = page(events)
     if mode in ("long", "failed", "repeat"):
         if after and mode == "failed":
@@ -113,4 +117,6 @@ else:
     repo["issue"] = dict(id=f"I_{n}", number=n, state="CLOSED" if mode == "closed" else "OPEN",
                          labels=page([label], 2 if mode == "truncated" else 1),
                          closedByPullRequestsReferences=page(prs), timelineItems=timeline)
+    if "state title body" in query:
+        repo["issue"].update(title="--help", body="edited" if mode == "edited" else "SYNTHETIC_VALUE\x1b[2J")
 print(json.dumps(response))

@@ -153,6 +153,9 @@ priv fn snapshot(item: Work) -> (Plan, str) needs { std.sys.Fs, std.sys.Process 
 }
 
 priv fn cleanup(mut db: bsqlite.Database, original: Work, opts: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    if scalar(db.query("PRAGMA user_version")?) >= 5 && !db.query_params("SELECT work_id FROM workflow WHERE work_id=? AND (stopped=0 OR EXISTS(SELECT 1 FROM attempts WHERE work_id=? AND kind LIKE 'session.%' AND outcome='unknown'))", [value(original.id),value(original.id)])?.is_empty() {
+        fail refused("Session unsettled. Reconcile before cleanup.")
+    }
     let item = original.clone()
     if opts.plan {
         item.planned = std.sys.Clock.wall().ns

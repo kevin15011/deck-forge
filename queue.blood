@@ -34,8 +34,8 @@ priv fn dependencies_ready(mut db: bsqlite.Database, data: str) -> bool needs { 
 
 // Rotate by last admission, then age each priority by one point per minute.
 // The enqueue sequence breaks ties even if several entries share a timestamp.
-priv fn reserve(mut db: bsqlite.Database, now: i64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
-    let rows = db.query_params("SELECT q.work_id,w.project_id,q.dependencies,p.capacity FROM queue q JOIN work_items w ON q.work_id=w.id JOIN projects p ON w.project_id=p.id WHERE q.eligible<=? AND w.state='queued' AND w.reserved=0 AND q.action='prepare' ORDER BY p.last_start, q.priority - q.eligible / 60000000000 DESC, q.seq", [.Int(now)])?
+priv fn reserve(mut db: bsqlite.Database, now: i64, scope: str = "") -> str needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
+    let rows = db.query_params("SELECT q.work_id,w.project_id,q.dependencies,p.capacity FROM queue q JOIN work_items w ON q.work_id=w.id JOIN projects p ON w.project_id=p.id LEFT JOIN issues i ON i.work_id=w.id LEFT JOIN workflow f ON f.work_id=w.id LEFT JOIN automation a ON a.project=w.project_id WHERE ((?='' AND i.work_id IS NULL) OR (w.project_id=? AND f.plan!='' AND f.due<=? AND a.enabled=1 AND i.revision=a.revision AND i.config=a.config)) AND q.eligible<=? AND w.state='queued' AND w.reserved=0 AND q.action='prepare' ORDER BY p.last_start, q.priority - q.eligible / 60000000000 DESC, q.seq", [value(scope),value(scope),.Int(now),.Int(now)])?
     for row in rows.rows {
         let id = field(row.vals[0])?
         let project = field(row.vals[1])?
@@ -88,4 +88,82 @@ priv fn scan(state: str, batch: Vec<Request>, measured: Option<Sample> = .None, 
         let _ = db.exec("COMMIT")?
         ids
     })?
+}
+
+// A reservation consumes the queue row. Recreate it from the validated plan
+// so an outage cannot bypass dependencies or change priority.
+priv fn requeue(mut db: bsqlite.Database, id: str, plan: str, reason: str) needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
+    let priority: i64 = 0
+    let dependencies = "[]"
+    if !plan.is_empty() {
+        let p: Proposal = std.json.decode(plan) catch { _ => fail wire_error("STORAGE") }
+        priority = p.priority
+        dependencies = std.json.encode(p.dependencies)
+    }
+    advance(mut db, id, .Queued, reason)?
+    let _ = db.exec_params("INSERT INTO queue(work_id,action,priority,dependencies,eligible,reason) VALUES(?,'prepare',?,?,?,?)",
+        [value(id),.Int(priority),value(dependencies),.Int(std.sys.Clock.wall().ns),value(reason)])?
+}
+
+// Caller owns the writer transaction. An outstanding admission or checkout
+// must first be reconciled against its original authorization.
+priv fn bind_issues(mut db: bsqlite.Database, project: str, revision: i64, c: Config, enabled: bool, only: str = "") needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
+    let config = std.json.encode(c)
+    let rows = db.query_params("SELECT w.id,w.state,i.repository,i.config,f.plan,coalesce(t.record,'') FROM issues i JOIN work_items w ON w.id=i.work_id JOIN workflow f ON f.work_id=w.id LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (?='' OR w.id=?) AND f.stopped=1 AND w.state IN ('queued','preparing','workspace_ready','session_ready','attention') AND (i.revision!=? OR ?=0) AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.work_id=w.id AND a.outcome IN ('intent','unknown'))",
+        [value(project),value(only),value(only),.Int(revision),.Int(if enabled { 1 } else { 0 })])?
+    for row in rows.rows {
+        let v = row.vals
+        let id = field(v[0])?
+        let state = field(v[1])?
+        let record = field(v[5])?
+        if !record.is_empty() {
+            let item: Work = std.json.decode(record) catch { _ => fail wire_error("STORAGE") }
+            if item.phase == "removing" { continue }
+        }
+        let reserved = one_of(state, "preparing workspace_ready session_ready")
+        if !enabled {
+            if reserved { requeue(mut db, id, field(v[4])?, "Automation paused")? }
+            continue
+        }
+        if field(v[2])? != c.repositoryId {
+            advance(mut db, id, .Detached, "Repository changed")?
+            continue
+        }
+        if field(v[3])? != config {
+            if !record.is_empty() {
+                if state != "attention" { advance(mut db, id, .Attention, "Configuration changed")? }
+            } else {
+                if reserved { requeue(mut db, id, "", "Configuration changed")? }
+                let _ = db.exec_params("UPDATE workflow SET plan='',analysis_key='',failures=0,preparations=0,deferrals=0,due=0 WHERE work_id=?", [value(id)])?
+                let _ = db.exec_params("UPDATE queue SET priority=0,dependencies='[]',reason='' WHERE work_id=?", [value(id)])?
+                if state == "attention" {
+                    let _ = db.exec_params("UPDATE work_items SET previous='queued' WHERE id=?", [value(id)])?
+                    let _ = db.exec_params("INSERT OR IGNORE INTO queue(work_id,action,priority,dependencies,eligible) VALUES(?,'prepare',0,'[]',?)", [value(id),.Int(std.sys.Clock.wall().ns)])?
+                }
+            }
+        }
+        let _ = db.exec_params("UPDATE issues SET revision=?,config=? WHERE work_id=?", [.Int(revision),value(config),value(id)])?
+    }
+}
+
+priv fn defer_work(mut db: bsqlite.Database, job: Job, reason: str) needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
+    // A successful GitHub read breaks a GitHub outage, but not a series of
+    // refusals by Deck at the same admission step.
+    let n = if one_of(job.reason, "incomplete_evidence legacy_id") && one_of(reason, "BUSY RATE_LIMITED") { 1 } else { job.deferrals + 1 }
+    let delay = if n > 10 { 10 } else { n }
+    let due = std.sys.Clock.wall().ns + delay * 30_000_000_000
+    if n >= 3 && one_of(job.state, "preparing workspace_ready session_ready") && job.stopped &&
+        db.query_params("SELECT work_id FROM attempts WHERE work_id=? AND outcome IN ('intent','unknown')", [value(job.id)])?.is_empty() {
+        requeue(mut db, job.id, job.plan, reason)?
+    }
+    let _ = db.exec_params("UPDATE workflow SET deferrals=?,due=? WHERE work_id=?", [.Int(n),.Int(due),value(job.id)])?
+    let _ = db.exec_params("UPDATE work_items SET reason=? WHERE id=? AND state!='attention'", [value(reason),value(job.id)])?
+    let _ = db.exec_params("UPDATE queue SET reason=? WHERE work_id=?", [value(reason),value(job.id)])?
+}
+
+priv fn clear_deferral(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.exec_params("UPDATE workflow SET deferrals=0,due=0 WHERE work_id=? AND deferrals>0", [value(id)])? == 1 {
+        let _ = db.exec_params("UPDATE work_items SET reason='' WHERE id=? AND state!='attention' ", [value(id)])?
+        let _ = db.exec_params("UPDATE queue SET reason='' WHERE work_id=?", [value(id)])?
+    }
 }

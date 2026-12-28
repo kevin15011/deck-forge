@@ -54,7 +54,7 @@ priv fn options(ch: Channel, msg: Incoming) -> Options fails { std.json.Bad, Pro
         opts.key = a.key.clone()
         opts.payload = digest(std.json.encode(a))
         project = a.projectId.clone()
-    } else if one_of(msg.op, "config.get config.set enabled.set run") {
+    } else if one_of(msg.op, "config.get config.set enabled.set run issue.approve work.resume") {
         opts.automation = .Some(automation_args(ch, msg, mut opts)?)
         return opts
     } else { fail wire_error("UNSUPPORTED") }
@@ -85,8 +85,9 @@ priv fn rejection(id: str, code: str, detail: str = "") -> str {
     "{\"v\":1,\"id\":${std.json.encode(id)},\"ok\":false,\"error\":{\"code\":\"$code\",\"message\":\"$message\",\"retryable\":$retry,\"outcome\":\"$outcome\"}}"
 }
 
-priv fn serve(ch: Channel, msg: Incoming, end: u64) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+priv fn serve(mut ch: Channel, msg: Incoming, end: u64) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
     if msg.op == "hello" { fail invalid() }
+    ch.outer = 0
     let opts = options(ch, msg) catch {
         Problem { wire, message, .. } => return transmit(rejection(msg.id, wire, message), end)?,
         _ => return transmit(rejection(msg.id, "INVALID"), end)?,
@@ -99,7 +100,15 @@ priv fn serve(ch: Channel, msg: Incoming, end: u64) needs { std.os.Libc, std.sys
     }
     let reading: Option<Sample> = if opts.command == "list" { .Some(measure(opts.state, opts.until)) } else { .None }
     if !opts.key.is_empty() && !connected() { fail invalid() }
-    let result = run(opts, reading) catch {
+    let result = try {
+        if opts.automation is .Some(a) && a.reconcile {
+            ch.outer = end
+            let answer = workflow(mut ch, opts, a)?
+            ch.outer = 0
+            answer
+        } else { run(opts, reading)? }
+    } catch {
+        Problem { code: 6, .. } => fail invalid(),
         Problem { wire, message, .. } => return transmit(rejection(msg.id, wire, message), end)?,
         std.sys.IoError { kind, .. } => {
             let code = if kind is .WouldBlock { "BUSY" } else { "STORAGE" }
@@ -199,7 +208,27 @@ priv fn serve_local(mut db: bsqlite.Database, opts: Options, common: str, observ
         let reason = if partial || !report.unavailable.is_empty() {
             ",\"reason\":\"Overlaps incomplete. Some worktrees could not be checked.\""
         } else { "" }
-        return "{\"worktree\":${std.json.encode(requested)},\"overlaps\":${std.json.encode(matches)}$reason}"
+        let session = ""
+        if scalar(db.query("PRAGMA user_version")?) >= 5 {
+            if reason.is_empty() {
+                let deferred = db.query_params("SELECT w.reason FROM workflow f JOIN work_items w ON w.id=f.work_id WHERE w.id=? AND (f.deferrals>0 OR f.git_reads>0)", [value(item.id)])?
+                if !deferred.is_empty() {
+                    reason = ",\"reason\":"
+                    reason.push(std.json.encode(field(deferred.rows[0].vals[0])?))
+                }
+            }
+            let rows = db.query_params("SELECT a.receipt,f.command,w.state,f.stopped FROM workflow f JOIN work_items w ON w.id=f.work_id JOIN attempts a ON a.work_id=f.work_id AND a.kind='session.create' AND a.outcome='confirmed' WHERE w.id=?", [value(item.id)])?
+            if !rows.is_empty() {
+                let row = rows.rows[0].vals
+                let receipt: SessionReceipt = std.json.decode(field(row[0])?) catch { _ => fail wire_error("STORAGE") }
+                requested.session = .Some(receipt.sessionId.clone())
+                let command = field(row[1])?
+                let last = if command.is_empty() { "null" } else { std.json.encode(command) }
+                let stopped = integer(row[3])? == 1 && db.query_params("SELECT work_id FROM attempts WHERE work_id=? AND kind='session.send' AND outcome='unknown'", [value(item.id)])?.is_empty()
+                session = ",\"session\":{\"sessionId\":${std.json.encode(receipt.sessionId)},\"contractRevision\":${receipt.contractRevision},\"commandId\":$last,\"state\":${std.json.encode(field(row[2])?)},\"stopped\":$stopped}"
+            }
+        }
+        return "{\"worktree\":${std.json.encode(requested)},\"overlaps\":${std.json.encode(matches)}$session$reason}"
     }
     if !opts.plan && opts.observed != item.observed { fail refused("UNSAFE") }
     let result = cleanup(mut db, item, opts)?

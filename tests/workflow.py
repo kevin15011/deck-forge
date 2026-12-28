@@ -1,0 +1,473 @@
+"""Exercise the production RPC loop against durable fake peers."""
+import concurrent.futures
+import fcntl
+import json
+import sqlite3
+from pathlib import Path
+from contextlib import closing
+
+import cli
+import contract
+import github
+from fake_deck import Deck
+from ledger import rows
+from rpc import Peer
+
+
+class Workflow:
+    def __init__(self, f, mode="ok", binary=cli.BIN, copy=False):
+        self.f = f
+        self.binary = binary
+        self.mode = f.repo.parent / "mode"
+        self.mode.write_text(mode)
+        github.install(f, f.repo.parent)
+        self.deck = Deck(f, binary)
+        self.n = 0
+        self.peer = self.connect()
+        self.db = f.state / "forge.db"
+        config = dict(github.config, profileId="agent", copyPaths=["secret"] if copy else [], thresholds=dict(
+            cpuPercent=100, memoryKiB=1, memoryPercent=1, diskKiB=1, diskPercent=1))
+        github.ok(self.peer.call("config.set", key="set", expectedRevision=0, config=config))
+        github.ok(self.peer.call("enabled.set", key="enable", expectedRevision=1, enabled=True))
+        self.scan = github.ok(github.scan(self.peer, "scan"))
+
+    def connect(self):
+        p = Peer(self.f, self.binary, host=self.deck.data["host"])
+        p.start()
+        return p
+
+    def state(self):
+        return rows(self.f, "select state,reserved from work_items order by rowid")
+
+    def change(self, statement):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute(statement)
+
+    def step(self, lose="", hook=None, op="run", **args):
+        p = self.peer
+        self.n += 1
+        p.seq += 1
+        if op == "run":
+            args.update(trigger="reconcile", dryRun=False)
+        request = dict(v=1, id=f"d{p.seq}", op=op, cap=p.cap,
+                       args=dict(projectId="p1", key=f"step-{self.n}", **args))
+        contract.frame(request)
+        p.send(request)
+        while True:
+            msg = p.receive()
+            if msg["id"] == request["id"]:
+                contract.frame(msg, op)
+                return github.ok(msg)
+            contract.frame(msg)
+            name = msg["op"]
+            self.deck.calls.append(name)
+            with (self.f.state / "writer.lock").open("r") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            proc = Path(f"/proc/{p.p.pid}/fd")
+            if proc.exists():
+                assert not any(fd.resolve() == self.db for fd in proc.iterdir())
+            error = self.deck.data.get("reject", {}).get(name)
+            if error:
+                p.send(dict(v=1, id=msg["id"], ok=False, error=dict(code=error, message=error,
+                       retryable=False, outcome="not_applied")))
+                continue
+            result = self.deck.handle(name, msg["args"])
+            if hook:
+                hook(name, msg["args"])
+            if lose == name:
+                p.p.kill()
+                p.p.communicate()
+                self.peer = self.connect()
+                return
+            reply = dict(v=1, id=msg["id"], ok=True, result=result)
+            if not self.deck.data.get("proposal"):
+                contract.frame(reply, name)
+            p.send(reply)
+
+
+def publish(f):
+    (f.repo / "secret").write_text("opt-in")
+    w = Workflow(f, copy=True)
+    # Retain a populated v4 queue through schema 5 backfill.
+    with closing(sqlite3.connect(w.db)) as db, db:
+        db.execute("drop table workflow")
+        db.execute("pragma user_version=4")
+    w.step(lose="model.analyze")
+    w.step()
+    assert w.state() == [("queued", 0)]
+    assert len(w.deck.data["receipts"]) == 1
+    assert w.step()["started"] == 1
+    w.step(lose="session.create")
+    w.step(lose="session.send")
+    assert w.state() == [("session_ready", 1)]
+    work, = w.deck.data["sessions"]
+    github.error(w.peer.call("cleanup.plan", workId=work), "UNSAFE")
+    w.step()
+    assert w.state() == [("working", 1)]
+    github.error(w.peer.call("cleanup.plan", workId=work), "UNSAFE")
+    w.deck.data.update(phase="waiting_approval")
+    w.step()
+    assert w.state() == [("waiting_user", 1)]
+    w.deck.data.update(phase="running")
+    w.step()
+    assert w.state() == [("working", 1)]
+    tree, = f.cli("list")
+    assert (Path(tree["path"]) / "secret").read_text() == "opt-in"
+    (Path(tree["path"]) / "a").write_text("changed")
+    w.deck.data.update(phase="completed", stopped=True)
+    w.step()
+    assert w.state() == [("publishing", 0)]
+    assert len(w.deck.data["turns"]) == 1 and w.deck.calls.count("session.send") == 1
+    assert w.deck.calls.count("session.create") == 1
+    assert b"SYNTHETIC_VALUE" not in w.db.read_bytes()
+    info = github.ok(w.peer.call("work.inspect", workId=work))
+    assert info["session"]["commandId"] == "c1" and info["session"]["stopped"]
+    plan = github.ok(w.peer.call("cleanup.plan", workId=work))
+    github.ok(w.peer.call("cleanup.apply", key="clean", planId=plan["planId"], observedDigest=plan["observedDigest"],
+                          confirmation=plan["risks"][0]["discard"]))
+    assert w.state() == [("detached", 0)]
+    assert github.ok(github.scan(w.peer, "scan-again"))["queued"] == 0
+    w.peer.close()
+
+
+def planning(f):
+    w = Workflow(f)
+    work, = rows(f, "select id from work_items")[0]
+    for proposal in (dict(decision="wait"), dict(decision="fix"), dict(extra=True),
+                     dict(evidenceIds=["I_fake"]), dict(likelyPaths=["../outside"]),
+                     dict(dependencies=[work]), dict(priority=4), dict(decision="ask_user"),
+                     dict(needsUser=True)):
+        w.deck.data["proposal"] = proposal
+        for i in range(1 if "needsUser" in proposal or proposal.get("decision") == "ask_user" else 3):
+            w.change("update workflow set due=0")
+            w.step()
+            assert rows(f, "select plan from workflow") == [("",)]
+            assert not w.deck.data["sessions"] and not f.cli("list")
+            if i < 2 and proposal.get("decision") not in ("ask_user",) and not proposal.get("needsUser"):
+                assert w.state() == [("queued", 0)]
+                assert rows(f, "select due from workflow")[0][0] > 0
+        assert w.state() == [("attention", 0)]
+        assert w.step(op="work.resume", workId=work, expectedState="attention")["state"] == "queued"
+    w.deck.data["reject"] = {"model.analyze": "MODEL_UNAVAILABLE"}
+    for _ in range(3):
+        w.change("update workflow set due=0")
+        w.step()
+    assert w.state() == [("attention", 0)]
+    w.peer.close()
+
+
+def mention(f):
+    w = Workflow(f, "mention")
+    assert w.scan["actions"][0]["reason"] == "review_mention"
+    args = dict(key="approve", expectedRevision=2, issueId="I_1", number=1)
+    receipt = github.ok(w.peer.call("issue.approve", **args))
+    assert github.ok(w.peer.call("issue.approve", **args)) == receipt
+    w.step()
+    assert rows(f, "select mentions from workflow") == [('["U_other"]',)]
+    w.mode.write_text("another")
+    w.step()
+    w.step()
+    assert w.state() == [("attention", 0)] and not f.cli("list")
+    github.error(w.peer.call("work.resume", key="bypass", workId=receipt["workId"],
+                             expectedState="attention"), "APPROVAL_REQUIRED")
+    revise(w)
+    again = github.ok(w.peer.call("issue.approve", **dict(args, key="approve-again", expectedRevision=4)))
+    assert again["workId"] == receipt["workId"] and w.state() == [("preparing", 1)]
+    w.peer.close()
+
+
+def interrupted(f):
+    w = Workflow(f)
+    w.step()
+    w.step()
+    w.step()
+    work, = w.deck.data["sessions"]
+    w.deck.interrupt(False)
+    w.step()
+    assert w.state() == [("attention", 1)]
+    github.error(w.peer.call("cleanup.plan", workId=work), "UNSAFE")
+    w.deck.interrupt()
+    w.step()
+    assert w.state() == [("attention", 0)]
+    w.deck.data.update(interrupted=False, phase="running", stopped=False)
+    assert w.step(op="work.resume", workId=work, expectedState="attention")["state"] == "working"
+    assert rows(f, "select command from workflow") == [("user",)]
+    w.deck.data.update(last="another")
+    w.step()
+    assert w.state() == [("attention", 1)]
+    github.ok(w.peer.call("enabled.set", key="off", enabled=False, expectedRevision=2))
+    w.deck.data.update(phase="completed", stopped=True)
+    w.step()
+    assert w.state() == [("attention", 0)] and len(w.deck.data["turns"]) == 1
+    w.peer.close()
+
+
+def edited(f):
+    w = Workflow(f)
+    w.step()
+    w.step()
+
+    def edit(name, args):
+        if name == "session.create":
+            w.mode.write_text("edited")
+
+    w.step(hook=edit)
+    assert w.state() == [("queued", 0)] and not w.deck.data["turns"]
+    w.step()
+    assert w.deck.calls.count("model.analyze") == 2
+    w.step()
+
+    def turn(name, args):
+        if name == "session.send":
+            assert "edited" in args["instructions"] and "SYNTHETIC_VALUE" not in args["instructions"]
+
+    w.step(hook=turn)
+    assert w.state() == [("working", 1)] and len(w.deck.data["sessions"]) == 1
+    w.peer.close()
+
+
+def disabled(f):
+    w = Workflow(f)
+    w.step()
+    w.step()
+
+    def disable(name, args):
+        if name == "session.create":
+            github.error(w.peer.call("enabled.set", key="nested", enabled=False, expectedRevision=2), "BUSY")
+            other = w.connect()
+            github.ok(other.call("enabled.set", key="off", enabled=False, expectedRevision=2))
+            other.close()
+
+    w.step(hook=disable)
+    w.step()
+    assert not w.deck.data["turns"]
+    w.peer.close()
+
+
+def approval_required(f):
+    w = Workflow(f)
+    w.deck.data["reject"] = {"session.send": "APPROVAL_REQUIRED"}
+    w.step()
+    w.step()
+    w.step()
+    assert w.state() == [("attention", 0)] and not w.deck.data["turns"]
+    assert w.deck.calls.count("session.send") == 1
+    w.peer.close()
+
+
+def denied(f):
+    w = Workflow(f)
+    (f.repo / "secret").write_text("manual only")
+    cli.approve(f, ["secret"], unattended=True)
+    w.step()
+    w.step()
+
+    def deny(name, args):
+        if name == "session.create":
+            w.mode.write_text("denied")
+
+    w.step(hook=deny)
+    assert w.state() == [("detached", 0)] and not w.deck.data["turns"]
+    assert not (Path(f.cli("list")[0]["path"]) / "secret").exists()
+    w.peer.close()
+
+
+def preparations(f):
+    w = Workflow(f, "multiple")
+    w.step()
+    w.step()
+    f.git("branch", "deck/issue-1-forge")
+    for n in range(3):
+        w.change("update workflow set due=0")
+        w.step()
+        if n < 2:
+            assert w.state() == [("preparing", 1), ("queued", 0)]
+    assert w.state() == [("attention", 0), ("preparing", 1)]
+    assert not f.cli("list")
+    w.peer.close()
+
+
+def crash_tree(f, probe):
+    w = Workflow(f)
+    w.step()
+    w.step()
+    w.peer.close()
+    w.binary = probe
+    w.peer = w.connect()
+    try:
+        w.step()
+    except AssertionError:
+        assert w.peer.p.wait(timeout=3) == -9
+    else:
+        raise AssertionError("expected worktree crash")
+    assert w.state() == [("preparing", 1)]
+    w.peer = w.connect()
+    w.step()
+    assert w.state() == [("working", 1)]
+    assert len(f.cli("list")) == len(w.deck.data["sessions"]) == 1
+    w.peer.close()
+
+
+
+def revise(w, change=False):
+    if change:
+        config = github.ok(w.peer.call("config.get"))["config"]
+        github.ok(w.peer.call("config.set", key="new", expectedRevision=2, config=dict(config, intervalMinutes=45)))
+    else:
+        github.ok(w.peer.call("enabled.set", key="pause", expectedRevision=2, enabled=False))
+    w.step()
+    github.ok(w.peer.call("enabled.set", key="reenable", expectedRevision=3, enabled=True))
+
+
+def one_turn(w):
+    assert w.state() == [("working", 1)]
+    assert len(w.f.cli("list")) == len(w.deck.data["sessions"]) == len(w.deck.data["turns"]) == 1
+    assert w.deck.calls.count("session.create") == 1
+    w.peer.close()
+
+
+def toggle_queued(f):
+    w = Workflow(f)
+    revise(w)
+    assert w.step().get("nextWakeAt") and w.deck.calls == ["model.analyze"]
+    w.step()
+    w.step()
+    one_turn(w)
+
+
+def toggle_reserved(f):
+    w = Workflow(f)
+    w.step()
+    w.step()
+    revise(w)
+    assert w.state() == [("queued", 0)], w.state()
+    assert w.step()["started"] == 1
+    w.step()
+    assert w.deck.calls.count("model.analyze") == 1
+    one_turn(w)
+
+
+def changed_before(f):
+    w = Workflow(f)
+    w.step()
+    revise(w, True)
+    w.step()
+    assert w.deck.calls == ["model.analyze"] * 2 and not f.cli("list"), w.deck.calls
+    w.peer.close()
+
+
+def changed_after(f):
+    w = Workflow(f)
+    w.step()
+    w.step()
+    w.step(lose="session.create")
+    revise(w, True)
+    result = w.step()
+    assert w.state() == [("attention", 0)], w.state()
+    assert result["actions"][0]["detail"] == "Configuration changed" and not w.deck.data["turns"]
+    w.step(op="work.resume", workId=w.deck.data["sessions"][0], expectedState="attention")
+    for _ in range(2):
+        if w.state() != [("working", 1)]:
+            w.step()
+    one_turn(w)
+
+
+def unreadable(f):
+    w = Workflow(f, "multiple")
+    w.mode.write_text("first_unreadable")
+    result = w.step()
+    plans = rows(f, "select plan!='' from workflow order by rowid")
+    assert plans == [(0,), (1,)], plans
+    assert result["actions"][0]["issueId"] == "I_1" and result["actions"][0]["detail"]
+    assert f.cli("status", result["actions"][0]["workId"])["reason"]
+    assert w.step()["started"] == 1
+    assert w.state() == [("queued", 0), ("preparing", 1)]
+    w.peer.close()
+
+
+def known_work(f):
+    w = Workflow(f, "multiple")
+    second = rows(f, "select work_id from issues where number=2")[0][0]
+    inputs = []
+    w.step(hook=lambda name, args: inputs.append(json.loads(args["input"])))
+    assert inputs[0].get("knownWork") == [dict(workId=second, number=2)]
+    w.peer.close()
+
+
+def deferred_session(f):
+    w = Workflow(f)
+    w.step()
+    w.step()
+    w.step(hook=lambda name, args: w.mode.write_text("truncated"))
+    work, = w.deck.data["sessions"]
+    assert github.ok(w.peer.call("work.inspect", workId=work))["reason"]
+    for _ in range(2):
+        w.change("update workflow set due=0")
+        w.step()
+    assert w.state() == [("queued", 0)], w.state()
+    assert f.cli("status", work)["state"] == "clean"
+    w.mode.write_text("ok")
+    w.change("update workflow set due=0")
+    w.step()
+    w.step()
+    one_turn(w)
+
+
+def busy_plan(f):
+    w = Workflow(f)
+    w.deck.data["reject"] = {"model.analyze": "BUSY"}
+    for _ in range(3):
+        w.change("update workflow set due=0")
+        w.step()
+    assert w.state() == [("queued", 0)], w.state()
+    assert rows(f, "select failures from workflow") == [(0,)]
+    w.peer.close()
+
+
+def limited_turn(f):
+    w = Workflow(f)
+    w.deck.data["reject"] = {"session.send": "RATE_LIMITED"}
+    w.step()
+    w.step()
+    for _ in range(3):
+        w.change("update workflow set due=0")
+        w.step()
+    assert w.state() == [("queued", 0)], w.state()
+    assert rows(f, "select preparations from workflow") == [(0,)]
+    w.deck.data["reject"].clear()
+    w.change("update workflow set due=0")
+    w.step()
+    w.step()
+    one_turn(w)
+
+
+def git_outage(f):
+    w = Workflow(f)
+    for _ in range(3):
+        w.step()
+    tree, = f.cli("list")
+    (Path(tree["path"]) / "a").write_text("changed")
+    w.deck.data.update(phase="completed", stopped=True)
+    target = f.repo / ".git/refs/heads/main"
+    saved = target.rename(target.with_name("away"))
+    for attempt in range(3):
+        w.change("update workflow set due=0")
+        result = w.step()
+        expected = "working" if attempt < 2 else "attention"
+        assert w.state() == [(expected, 0)], w.state()
+        assert result["actions"][0]["detail"]
+    saved.rename(target)
+    w.step(op="work.resume", workId=tree["id"], expectedState="attention")
+    if w.state() == [("working", 0)]:
+        w.step()
+    assert w.state() == [("publishing", 0)] and len(w.deck.data["turns"]) == 1
+    w.peer.close()
+
+
+corrections = [limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
+               toggle_queued, unreadable, busy_plan, changed_before, known_work]
+
+
+if __name__ == "__main__":
+    with concurrent.futures.ThreadPoolExecutor(12) as pool:
+        list(pool.map(cli.run, [*corrections, publish, approval_required, mention, interrupted, edited, disabled, denied, preparations, planning]))

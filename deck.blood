@@ -20,6 +20,7 @@ priv fn ask(mut ch: Channel, op: str, args: str) -> str needs { std.os.Libc, std
     ch.serial += 1
     let id = "f${ch.serial}"
     let end = deadline(if op == "model.analyze" { 45 } else { 10 })
+    if ch.outer != 0 && end > ch.outer { end = ch.outer }
     transmit("{\"v\":1,\"id\":\"$id\",\"cap\":${std.json.encode(ch.cap)},\"op\":\"$op\",\"args\":$args}", end)?
     loop {
         let src = receive(mut ch, end)?
@@ -27,7 +28,10 @@ priv fn ask(mut ch: Channel, op: str, args: str) -> str needs { std.os.Libc, std
             _ => {
                 let request = incoming(mut ch, src)?
                 let inbound = deadline(10)
-                serve(ch, request, if inbound < end { inbound } else { end })?
+                let limit = if inbound < end { inbound } else { end }
+                if ch.outer != 0 || one_of(request.op, "run work.resume issue.approve") {
+                    transmit(rejection(request.id, "BUSY"), limit)?
+                } else { serve(mut ch, request, limit)? }
                 continue
             }
         }
@@ -41,7 +45,7 @@ priv fn ask(mut ch: Channel, op: str, args: str) -> str needs { std.os.Libc, std
             !one_of(err.code, "INVALID UNAUTHORIZED INCOMPATIBLE DISABLED STALE CONFLICT BUSY NOT_FOUND PROFILE_UNAVAILABLE MODEL_UNAVAILABLE APPROVAL_REQUIRED RATE_LIMITED STORAGE UNSAFE UNKNOWN_OUTCOME UNSUPPORTED") ||
             !one_of(err.outcome, "not_applied applied unknown") { fail invalid() }
         if err.outcome != "not_applied" { fail refused("UNKNOWN_OUTCOME") }
-        fail refused(err.code)
+        fail Problem { code: 7, message: err.code.clone(), wire: err.code.clone() }
     }
 }
 
@@ -70,16 +74,20 @@ priv fn profiles_list(mut ch: Channel, cursor: str = "") -> Profiles needs { std
 priv struct AnalysisOutput { summary: str }
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-priv struct Analysis { analysisId: str, output: AnalysisOutput }
+priv struct Analysis { analysisId: str, @std.Json(raw: true) output: str }
 @derive(std.Json)
 priv struct Analyze { key: str, projectId: str, profileId: str, profileRevision: i64, purpose: str, input: str, schemaVersion: i64 = 1 }
 
 priv fn model_analyze(mut ch: Channel, request: Analyze) -> Analysis needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
-    if request.projectId != ch.project || request.schemaVersion != 1 || request.purpose != "summary" ||
+    if request.projectId != ch.project || request.schemaVersion != 1 || !one_of(request.purpose, "summary planning") ||
         !opaque(request.key) || !opaque(request.profileId) || request.profileRevision < 1 || request.input.len() > 65536 { fail invalid() }
     let raw = ask(mut ch, "model.analyze", std.json.encode(request))?
-    let a: Analysis = std.json.decode(raw) catch { _ => fail invalid() }
-    if !opaque(a.analysisId) || a.output.summary.len() > 4096 || a.output.summary.trim().is_empty() { fail invalid() }
+    let a: Analysis = std.json.decode(raw) catch { _ => fail refused("invalid_analysis") }
+    if !opaque(a.analysisId) { fail refused("invalid_analysis") }
+    if request.purpose == "summary" {
+        let output: AnalysisOutput = std.json.decode(a.output) catch { _ => fail invalid() }
+        if output.summary.len() > 4096 || output.summary.trim().is_empty() { fail invalid() }
+    }
     a
 }
 
@@ -147,15 +155,16 @@ priv fn session_get(mut ch: Channel, work: str, session: SessionReceipt, command
         let _ = fields.field(name) catch { _ => fail invalid() }
     }
     let s: SessionInfo = std.json.decode(raw) catch { _ => fail invalid() }
-    if s.sessionId != session.sessionId || s.workId != work || s.contractRevision != session.contractRevision ||
+    if s.sessionId != session.sessionId || s.workId != work || s.contractRevision < 1 ||
         !phase(s.phase) || (s.canSubmit && (s.pendingInput || s.needsAttention)) { fail invalid() }
     if s.lastCommandId is .Some(last) && !opaque(last) { fail invalid() }
     if s.command is .Some(c) {
-        if !opaque(c.id) || c.id != command || !phase(c.phase) || !one_of(c.outcome, "applied not_applied unknown") ||
+        if !opaque(c.id) || (!command.is_empty() && c.id != command) || !phase(c.phase) || !one_of(c.outcome, "applied not_applied unknown") ||
             c.attemptId.len() > 128 || c.finishedAt < 0 || c.summary.len() > 4096 || c.decisionIds.len() > 100 { fail invalid() }
         for decision in c.decisionIds { if !opaque(decision) { fail invalid() } }
     } else if !command.is_empty() { fail invalid() }
-    if s.phase == "interrupted" || (s.command is .Some(info) && info.phase == "interrupted") {
+    if ch.outer == 0 && s.contractRevision != session.contractRevision { fail invalid() }
+    if ch.outer == 0 && (s.phase == "interrupted" || (s.command is .Some(info) && info.phase == "interrupted")) {
         let stopped = if s.activeAttempt is .Some(active) { active.stopped } else { false }
         interrupted(ch, work, stopped)?
     }

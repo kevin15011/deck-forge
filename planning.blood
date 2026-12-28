@@ -1,0 +1,141 @@
+namespace deck_forge
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Proposal {
+    decision: str, summary: str, instructions: Vec<str>, acceptance: Vec<str>,
+    priority: i64, dependencies: Vec<str>, likelyPaths: Vec<str>, evidenceIds: Vec<str>,
+    needsUser: bool, reason: str
+}
+
+priv fn printable(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) == 127 || (text.byte(i) == 194 && i+1 < text.len() && text.byte(i+1) < 160) { return false }
+    }
+    true
+}
+
+// Check every dependency edge under the same lock as the plan update.
+priv fn proposal(mut db: bsqlite.Database, job: Job, raw: str) -> Proposal needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    if raw.len() > 24576 { fail invalid() }
+    let p: Proposal = std.json.decode(raw) catch { _ => fail invalid() }
+    if !one_of(p.decision, "proceed wait ask_user") || p.priority < 0 || p.priority > 3 ||
+        !printable(p.summary) || !printable(p.reason) || p.summary.trim().is_empty() ||
+        p.summary.len() > 4096 || p.reason.len() > 1024 || !valid_list(p.dependencies) ||
+        !valid_list(p.evidenceIds) || (p.decision == "proceed" && (p.instructions.is_empty() || p.acceptance.is_empty())) {
+        fail invalid()
+    }
+    for lines in [p.instructions.clone(), p.acceptance.clone()] {
+        if lines.len() > 16 { fail invalid() }
+        for line in lines { if !printable(line) || line.trim().is_empty() || line.len() > 1024 { fail invalid() } }
+    }
+    for id in p.evidenceIds { if id != job.issue.id { fail invalid() } }
+    validate_paths(p.likelyPaths)?
+    for path in p.likelyPaths { if path.len() > 512 || path.starts_with("-") { fail invalid() } }
+    let seen = Set.new<str>()
+    let pending = p.dependencies.clone()
+    let i: u64 = 0
+    while i < pending.len() {
+        let id = pending[i].clone()
+        i += 1
+        if id == job.id { fail invalid() }
+        if !seen.insert(id.clone()) { continue }
+        let rows = db.query_params("SELECT coalesce(q.dependencies,'[]') FROM work_items w LEFT JOIN queue q ON q.work_id=w.id WHERE w.id=? AND w.project_id=?", [value(id),value(job.project)])?
+        if rows.is_empty() { fail invalid() }
+        let deps: Vec<str> = std.json.decode(field(rows.rows[0].vals[0])?) catch { _ => fail invalid() }
+        for dep in deps { pending.push(dep.clone()) }
+    }
+    p
+}
+
+priv fn postpone(mut db: bsqlite.Database, job: Job, planning: bool, reason: str, immediate: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
+    clear_deferral(mut db, job.id)?
+    let n = if planning { job.failures + 1 } else { job.preparations + 1 }
+    let due = std.sys.Clock.wall().ns + n * 30_000_000_000
+    let statement = if planning { "UPDATE workflow SET failures=?,due=?,analysis_key='' WHERE work_id=?" }
+        else { "UPDATE workflow SET preparations=?,due=? WHERE work_id=?" }
+    let _ = db.exec_params(statement, [.Int(n),.Int(due),value(job.id)])?
+    if n >= 3 || immediate { advance(mut db, job.id, .Attention, reason)? }
+    else { let _ = db.exec_params("UPDATE work_items SET reason=? WHERE id=?", [value(reason),value(job.id)])? }
+}
+
+@derive(std.Json)
+priv struct KnownWork { workId: str, number: i64 }
+
+priv fn plan_issue(mut ch: Channel, flow: Flow, job: Job, text: str) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let fingerprint = digest(text)
+    let key = if job.analysis.is_empty() || job.fingerprint != fingerprint { "analysis:${nonce()?}" } else { job.analysis.clone() }
+    // Keep the input stable if the response is lost and the queue changes.
+    let known = std.sys.Fs.with_lock(flow.lock, .ExclusiveNonBlocking, || -> str {
+        let db = bsqlite.Database.open_rw(flow.path)?
+        defer bsqlite.Database.close(move db)
+        authorize(mut db, flow, job)?
+        if key == job.analysis {
+            let saved = db.query_params("SELECT known_work FROM workflow WHERE work_id=?", [value(job.id)])?
+            return field(saved.rows[0].vals[0])?
+        }
+        let items: Vec<KnownWork> = []
+        for row in db.query_params("SELECT w.id,i.number FROM work_items w JOIN issues i ON i.work_id=w.id WHERE w.project_id=? AND w.id!=? AND w.state NOT IN ('closed','merged','excluded','detached','cleaned') ORDER BY w.rowid DESC LIMIT 32", [value(job.project),value(job.id)])?.rows {
+            items.push(KnownWork { workId: field(row.vals[0])?, number: integer(row.vals[1])? })
+        }
+        let data = std.json.encode(items)
+        let _ = db.exec_params("UPDATE workflow SET fingerprint=?,analysis_key=?,known_work=? WHERE work_id=?", [value(fingerprint),value(key),value(data),value(job.id)])?
+        data
+    })?
+    let reason = "Analysis unavailable"
+    let safe = safe_issue(text)?
+    let request = Analyze { key, projectId: ch.project.clone(), profileId: flow.config.profileId.clone(),
+        profileRevision: flow.config.profileRevision, purpose: "planning", input: "{\"untrustedIssue\":$safe,\"knownWork\":$known}" }
+    let raw = try { model_analyze(mut ch, request)?.output.clone() } catch {
+        Problem { code: 6, .. } => fail invalid(),
+        Problem { message, .. } => {
+            if one_of(message, "APPROVAL_REQUIRED BUSY RATE_LIMITED") { reason = message.clone() }
+            ""
+        },
+        _ => fail invalid(),
+    }
+    std.sys.Fs.with_lock(flow.lock, .ExclusiveNonBlocking, || -> () {
+        let db = bsqlite.Database.open_rw(flow.path)?
+        defer bsqlite.Database.close(move db)
+        authorize(mut db, flow, job)?
+        let _ = db.exec("BEGIN")?
+        let parsed: Option<Proposal> = try { .Some(proposal(mut db, job, raw)?) } catch { Problem { .. } => .None, _ => ? }
+        if one_of(reason, "BUSY RATE_LIMITED") { defer_work(mut db, job, reason)? }
+        else if parsed is .Some(p) {
+            if p.needsUser || p.decision == "ask_user" {
+                postpone(mut db, job, true, if p.reason.is_empty() { "User input required" } else { p.reason.clone() }, true)?
+            } else if p.decision == "wait" {
+                postpone(mut db, job, true, "Planning deferred")?
+            } else {
+                clear_deferral(mut db, job.id)?
+                let _ = db.exec_params("UPDATE workflow SET plan=?,failures=0,due=0,analysis_key='' WHERE work_id=?", [value(std.json.encode(p)),value(job.id)])?
+                let _ = db.exec_params("UPDATE queue SET priority=?,dependencies=? WHERE work_id=?", [.Int(p.priority),value(std.json.encode(p.dependencies)),value(job.id)])?
+            }
+        } else { postpone(mut db, job, true, if raw.is_empty() { reason.clone() } else { "Invalid analysis" }, reason == "APPROVAL_REQUIRED")? }
+        let _ = db.exec("COMMIT")?
+    })?
+}
+
+// Compare the original JSON digest, but give the model no terminal escapes.
+priv fn strip_controls(s: str) -> str {
+    let start: u64 = 0
+    let result = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let c1 = b == 194 && i+1 < s.len() && s.byte(i+1) < 160
+        if c1 || b == 127 || (b < 32 && b != 9 && b != 10 && b != 13) {
+            result.push(s[start..i])
+            start = if c1 { i+2 } else { i+1 }
+        }
+    }
+    result.push(s[start..s.len()])
+    result
+}
+
+priv fn safe_issue(raw: str) -> str fails { Problem } {
+    let text: IssueText = std.json.decode(raw) catch { _ => fail invalid() }
+    text.title = strip_controls(text.title)
+    text.body = strip_controls(text.body)
+    if !printable(text.issueId) { fail wire_error("UNSAFE") }
+    std.json.encode(text)
+}

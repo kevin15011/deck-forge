@@ -34,10 +34,10 @@ priv fn transition(old: Stage, next: Stage, previous: str, resolved: bool) -> bo
     if next == .Detached { return true }
     match old {
         .Discovered => next == .Queued || next == .Excluded || next == .Attention,
-        .Queued => next == .Preparing,
-        .Preparing => next == .WorkspaceReady || next == .Attention,
-        .WorkspaceReady => next == .SessionReady,
-        .SessionReady => next == .Working,
+        .Queued => next == .Preparing || next == .Attention,
+        .Preparing => next == .WorkspaceReady || next == .Attention || next == .Queued,
+        .WorkspaceReady => next == .SessionReady || next == .Attention || next == .Queued,
+        .SessionReady => next == .Working || next == .Attention || next == .Queued,
         .Working | .Fixing => next == .Publishing || next == .WaitingUser || next == .Attention,
         .WaitingUser => resolved && previous == stage_name(next) && (next == .Working || next == .Fixing),
         .Publishing => next == .Monitoring || next == .Attention,
@@ -79,15 +79,18 @@ priv fn advance(mut db: bsqlite.Database, id: str, next: Stage, reason: str, res
         let previous = field(rows.rows[0].vals[1])?
         for old in stages() {
             if current == stage_name(old) && transition(old, next, previous, resolved) {
-                let resume = (old == .Attention || old == .WaitingUser) &&
-                    (next == .Preparing || next == .Working || next == .Publishing || next == .Fixing)
+                // Retrying a Git observation of settled work needs no agent slot.
+                let verify = old == .Attention && next == .Working && !db.query_params("SELECT work_id FROM workflow WHERE work_id=? AND stopped=1 AND git_reads>=3", [value(id)])?.is_empty()
+                let resume = !verify && (old == .Attention || old == .WaitingUser) &&
+                    (next == .Preparing || next == .WorkspaceReady || next == .SessionReady || next == .Working || next == .Publishing || next == .Fixing)
                 if resume && !can_resume(mut db, id)? { fail refused("No capacity for continuation.") }
                 if db.exec_params("UPDATE work_items SET previous=?,state=?,reason=?,updated=? WHERE id=? AND state=?",
                     [value(current), value(stage_name(next)), value(reason), .Int(std.sys.Clock.wall().ns), value(id), value(current)])? != 1 {
                     fail refused("Work state changed.")
                 }
                 let before_execution = old == .Preparing || old == .WorkspaceReady || old == .SessionReady
-                if next == .Monitoring || (before_execution && (next == .Attention || next == .Detached)) {
+                if next == .Monitoring || (before_execution && (next == .Attention || next == .Detached || next == .Queued) &&
+                    db.query_params("SELECT work_id FROM workflow WHERE work_id=? AND stopped=0", [value(id)])?.is_empty()) {
                     settle(mut db, id)?
                 } else if resume {
                     let _ = db.exec_params("UPDATE work_items SET reserved=1 WHERE id=? AND source_key LIKE 'automatic:%'", [value(id)])?
@@ -158,6 +161,10 @@ priv fn finish_cleanup(mut db: bsqlite.Database, item: Work, opts: Options = Opt
         advance(mut db, item.id, .Detached, "Manual cleanup confirmed")?
         let _ = db.exec_params("UPDATE attempts SET outcome='cancelled',finished=? WHERE operation_key=? AND outcome IN ('intent','held')",
             [.Int(std.sys.Clock.wall().ns), value("worktree:${item.id}")])?
+    }
+    if !db.query_params("SELECT w.id FROM work_items w JOIN workflow f ON f.work_id=w.id WHERE w.id=? AND w.state!='detached'", [value(item.id)])?.is_empty() {
+        advance(mut db, item.id, .Detached, "Cleanup confirmed")?
+        settle(mut db, item.id)?
     }
     let _ = db.exec("COMMIT")?
 }

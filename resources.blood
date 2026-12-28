@@ -21,14 +21,14 @@ priv fn enough(space: Space, minimum: i64, percent: i64) -> bool {
         space.available >= minimum && space.available * 100 >= space.total * percent
 }
 
-priv fn gate(sample: Sample, now: i64) -> str {
+priv fn gate(sample: Sample, now: i64, t: Thresholds = Thresholds {}) -> str {
     if sample.taken <= 0 || now < sample.taken || now - sample.taken > MAX_AGE_NS { return "stale resource sample" }
     if sample.busy < 0 || sample.busy > 100 { return "CPU unknown" }
     if !known(sample.memory) { return "memory unknown" }
     if !known(sample.disk) { return "disk unknown" }
-    if sample.busy > CPU_MAX { return "CPU busy" }
-    if !enough(sample.memory, MEMORY_KIB, MEMORY_PERCENT) { return "memory low" }
-    if !enough(sample.disk, DISK_KIB, DISK_PERCENT) { return "disk low" }
+    if sample.busy > t.cpuPercent { return "CPU busy" }
+    if !enough(sample.memory, t.memoryKiB, t.memoryPercent) { return "memory low" }
+    if !enough(sample.disk, t.diskKiB, t.diskPercent) { return "disk low" }
     ""
 }
 
@@ -116,7 +116,7 @@ priv fn mac_busy(data: str) -> i64 {
     if count == 2 { 100 - idle } else { -1 }
 }
 
-priv fn measure(state: str, until: u64 = 0) -> Sample needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn measure(state: str, until: u64 = 0, t: Thresholds = Thresholds {}) -> Sample needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let sample = Sample { busy: -1, taken: std.sys.Clock.wall().ns, memory: Space {}, disk: Space {} }
     if std.os.macos() {
         sample.busy = mac_busy(execute("/usr/sbin/iostat", "/", ["-n", "0", "-c", "2", "-w", "5"], false, false, until) ?? "")
@@ -137,7 +137,7 @@ priv fn measure(state: str, until: u64 = 0) -> Sample needs { std.sys.Fs, std.sy
     let tree = "$state/worktrees"
     if std.sys.Fs.exists(tree) ?? true {
         let checkout = disk_space(execute("/bin/df", tree, ["-Pk", "."], false, false, until) ?? "")
-        if known(sample.disk) && !enough(checkout, DISK_KIB, DISK_PERCENT) { sample.disk = checkout }
+        if known(sample.disk) && !enough(checkout, t.diskKiB, t.diskPercent) && enough(sample.disk, t.diskKiB, t.diskPercent) { sample.disk = checkout }
     }
     sample
 }

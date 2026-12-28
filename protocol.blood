@@ -1,7 +1,7 @@
 namespace deck_forge
 
 priv struct Channel {
-    gh_env: Vec<str> = [], state: str, root: str, project: str, cap: str = "", host: str = "",
+    outer: u64 = 0, guard: Option<Guard> = .None, gh_env: Vec<str> = [], state: str, root: str, project: str, cap: str = "", host: str = "",
     revision: i64 = 0, mode: str = "", dry: bool = true,
     input: std.bytes.Bytes, offset: u64 = 0, ids: Set<str>, serial: u64 = 0
 }
@@ -18,7 +18,7 @@ priv struct Hello { min: i64, max: i64, nonce: str, cap: str, hostId: str, scope
 @std.Json(deny_unknown_fields: true)
 priv struct Incoming { v: i64, id: str, op: str, cap: str = "", @std.Json(raw: true) args: str }
 
-priv fn invalid() -> Problem { refused("INVALID") }
+priv fn invalid() -> Problem { Problem { code: 6, message: "INVALID" } }
 priv fn opaque(s: str) -> bool { !s.trim().is_empty() && s.len() <= 128 && !s.contains("\0") }
 
 // Raw argument and result fields bypass derive-time duplicate detection.
@@ -132,7 +132,7 @@ priv fn handshake(mut ch: Channel) needs { std.os.Libc, std.sys.Stdio, std.sys.C
     ch.dry = h.dryRun
     let features = if ch.mode == "read" { "[\"config.get\",\"status\",\"work.inspect\"]" } else if ch.dry {
         "[\"config.get\",\"status\",\"work.inspect\",\"run\",\"work.create\",\"cleanup.plan\"]"
-    } else { "[\"config.get\",\"status\",\"work.inspect\",\"run\",\"work.create\",\"cleanup.plan\",\"config.set\",\"enabled.set\",\"cleanup.apply\"]" }
+    } else { "[\"config.get\",\"status\",\"work.inspect\",\"run\",\"work.create\",\"cleanup.plan\",\"config.set\",\"enabled.set\",\"cleanup.apply\",\"issue.approve\",\"work.resume\"]" }
     transmit(reply(msg.id, "{\"protocol\":1,\"version\":\"0.1.0\",\"nonce\":${std.json.encode(h.nonce)},\"features\":$features}"), end)?
 }
 
@@ -153,7 +153,13 @@ priv fn protocol(args: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.Stdio
         let src = receive(mut ch, end)?
         if src.is_empty() { return }
         let msg = incoming(mut ch, src)?
-        if msg.op == "run" { end += 50_000_000_000 }
-        serve(ch, msg, end)?
+        if msg.op == "run" {
+            let trigger: RunArgs = std.json.decode(msg.args) catch { _ => {
+                transmit(rejection(msg.id, "INVALID"), end)?
+                continue
+            } }
+            end += if trigger.trigger == "reconcile" { 290_000_000_000 } else { 50_000_000_000 }
+        }
+        serve(mut ch, msg, end)?
     }
 }

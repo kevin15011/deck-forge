@@ -19,9 +19,22 @@ Every configuration replacement turns automation off again. Organization
 repositories require explicit human users.
 
 Manual and scheduled runs report a decision per issue and share one durable
-queue. A run starts zero jobs. It creates no checkout, session, comment or PR.
-Deck supplies the schedule. See [the RPC contract](protocol-v1.md) for limits,
-reason codes and retry rules. The test suite uses a local fake `gh`.
+queue. Deck schedules separate `reconcile` runs with fresh keys. Each call
+observes existing sessions, advances reserved work, selects planned work and
+can plan one queued issue. A checkout and an analysis require separate calls.
+Follow `nextWakeAt` until work settles. Only automation `copyPaths` authorizes
+unattended copying.
+
+Forge opens one visible Deck session and admits one initial turn per issue.
+A completed turn with verified changes stops at `publishing`. Forge does not
+push, open PRs, respond to approvals or send follow-ups. Use `issue.approve`
+to review incidental mentions and `work.resume` to continue from attention.
+For an interrupted turn, write a new message in Deck before resuming.
+Disabling automation still permits observation. Cleanup needs proof that
+execution has stopped and retains the issue association.
+
+See [the RPC contract](protocol-v1.md) for limits, reason codes and retry rules.
+Tests use a local fake `gh` and stateful fake Deck.
 
 ## Build and test
 
@@ -97,10 +110,10 @@ hidden index flags, special files or nesting above
 Use `--state-dir /absolute/private/path` or the default
 `${XDG_STATE_HOME:-~/.local/state}/deck2/deck-forge`. Use a physical path
 outside the repository, owned by you with mode 0700. Forge creates it if
-absent. It holds `forge.db` (SQLite schema 4, WAL, FULL), a writer lock and
+absent. It holds `forge.db` (SQLite schema 5, WAL, FULL), a writer lock and
 `worktrees/PROJECT_ID/WORK_ID`. After an interruption, the next normal run
 checks the Git registration and recorded identities. The first create, cleanup or
-automation write upgrades schemas 1 through 3 in transactional steps. Read commands and dry
+automation write upgrades schemas 1 through 4 in transactional steps. Read commands and dry
 runs leave the schema unchanged. Worktree commands never retry a previous
 creation. A temporary Git or filesystem error leaves the intent open for
 another observation. An interrupted copy requires inspection. A persistent

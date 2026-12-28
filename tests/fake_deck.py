@@ -50,14 +50,14 @@ class Deck:
             return dict(profiles=[dict(id="agent", name="test", revision=1, available=True,
                                        coordinatorAvailable=True)])
         if op == "session.get":
-            if a["sessionId"] != "s1" or a["commandId"] != "c1":
+            if a["sessionId"] != "s1" or a.get("commandId") not in (None, "c1", "user"):
                 raise ValueError("NOT_FOUND")
-            phase = "interrupted" if d.get("interrupted") else "running"
+            phase = d.get("phase", "interrupted" if d.get("interrupted") else "running")
             return dict(sessionId="s1", workId=d["sessions"][0], phase=phase,
                         lastCommandId=d["last"], contractRevision=d["revision"],
                         pendingInput=bool(d["queued"]), activeAttempt=dict(stopped=d["stopped"]),
                         needsAttention=bool(d.get("interrupted")), canSubmit=False,
-                        command=dict(id="c1", phase=phase, outcome="unknown"))
+                        command=dict(id=a.get("commandId", d["last"]), phase=phase, outcome="unknown"))
         key = a["key"]
         saved = d["receipts"].get(key)
         if op == "operation.get":
@@ -78,7 +78,14 @@ class Deck:
                 raise ValueError("CONFLICT")
             return saved["result"]
         if op == "model.analyze":
-            result = dict(analysisId="a1", output=dict(summary="fixture"))
+            output = dict(summary="fixture")
+            if a["purpose"] == "planning":
+                issue = json.loads(a["input"])["untrustedIssue"]
+                assert "\x1b" not in issue["body"]
+                output.update(decision="proceed", instructions=["implement"], acceptance=["test"], priority=2,
+                              dependencies=[], likelyPaths=[], evidenceIds=[issue["issueId"]], needsUser=False, reason="")
+                output.update(d.get("proposal", {}))
+            result = dict(analysisId="a1", output=output)
         elif op == "session.create":
             path = Path(a["worktreePath"])
             admin = self.f.repo / ".git/worktrees" / a["workId"]

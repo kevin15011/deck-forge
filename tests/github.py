@@ -49,13 +49,14 @@ def configure(f):
     error(peer.call("config.set", **dict(args, config=dict(config, target="next"))), "CONFLICT")
     for trigger in ("manual", "scheduled"):
         error(scan(peer, "off", trigger), "DISABLED")
-    for trigger in ("feedback", "reconcile"):
-        error(scan(peer, "off", trigger), "UNSUPPORTED")
+    error(scan(peer, "off", "feedback"), "UNSUPPORTED")
+    assert ok(scan(peer, "observe", "reconcile"))["started"] == 0
     peer.close()
 
 
 def evidence(f, mode):
     before = (f.state / "forge.db").read_bytes()
+    receipts = rows(f, "select * from rpc_receipts order by key")
     peer = start(f, True)
     cases = dict(old_tie="eligible", old_reverse="eligible", reverse="ambiguous_history",
                  allowed="eligible", denied="unauthorized_actor", deleted="missing_actor",
@@ -79,7 +80,7 @@ def evidence(f, mode):
     assert ok(scan(peer, "multiple", "scheduled", True))["queued"] == 2
     peer.close()
     assert (f.state / "forge.db").read_bytes() == before
-    assert rows(f, "select count(*) from rpc_receipts") == [(1,)]
+    assert rows(f, "select * from rpc_receipts order by key") == receipts
 
 
 def organization(f, mode):

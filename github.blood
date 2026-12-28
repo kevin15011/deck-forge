@@ -23,7 +23,7 @@ priv struct Event {
 priv struct History { totalCount: u64, pageInfo: Page, nodes: Vec<Event> }
 @derive(std.Json)
 priv struct Issue {
-    id: str, number: i64, state: str, labels: Links, closedByPullRequestsReferences: Links, timelineItems: History
+    id: str, number: i64, state: str, title: Option<str> = .None, body: Option<str> = .None, labels: Links, closedByPullRequestsReferences: Links, timelineItems: History
 }
 @derive(std.Json)
 priv struct Repository {
@@ -142,7 +142,7 @@ priv fn complete(links: Links) -> bool fails { Problem } {
     true
 }
 
-priv fn eligibility(c: Config, events: Vec<Event>) -> str {
+priv fn eligibility(c: Config, events: Vec<Event>, mut mentions: Vec<str>) -> str {
     let result = "missing_history"
     let last = ""
     for event in events {
@@ -155,7 +155,10 @@ priv fn eligibility(c: Config, events: Vec<Event>) -> str {
             let .Some(node) = event.source else { return "incomplete_evidence" }
             if node.kind == "Issue" { continue }
             if node.kind != "PullRequest" { return "incomplete_evidence" }
-            return if event.kind == "ConnectedEvent" { "associated_pr" } else { "review_mention" }
+            if event.kind == "ConnectedEvent" { return "associated_pr" }
+            if mentions.len() >= 100 { return "incomplete_evidence" }
+            mentions.push(event.id.clone())
+            continue
         }
         if !one_of(event.kind, "LabeledEvent UnlabeledEvent") { return "incomplete_evidence" }
         let .Some(label) = event.label else { return "incomplete_evidence" }
@@ -186,9 +189,13 @@ priv fn eligibility(c: Config, events: Vec<Event>) -> str {
     result
 }
 
+priv struct Evidence { text: str = "", mentions: Vec<str> = [], read_text: bool = false }
+@derive(std.Json)
+priv struct IssueText { issueId: str, title: str, body: str }
+
 // Reusable before execution and publication. Every page repeats the mutable
 // issue and association checks, and must still identify the same issue.
-priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef) -> str needs { std.sys.Process } fails { Problem } {
+priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut evidence: Evidence) -> str needs { std.sys.Process } fails { Problem } {
     let pages = Pages { seen: Set.new<str>() }
     let events: Vec<Event> = []
     let ids = Set.new<str>()
@@ -199,7 +206,8 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef) -> s
             args.push("-f")
             args.push("after=${pages.cursor}")
         }
-        let repo = graphql(c, env, until, ISSUE_QUERY, args)?
+        let query = if evidence.read_text { ISSUE_QUERY.replace("state labels", "state title body labels") } else { ISSUE_QUERY.clone() }
+        let repo = graphql(c, env, until, query, args)?
         let .Some(issue) = repo.issue else { fail incomplete() }
         let .Some(prs) = repo.pullRequests else { fail incomplete() }
         require_node(issue.id)?
@@ -214,6 +222,13 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef) -> s
             if pr.headRefName == branch { return "associated_pr" }
             if pr.headRefName.is_empty() { fail incomplete() }
         }
+        if evidence.read_text {
+            let .Some(title) = issue.title else { fail incomplete() }
+            let .Some(body) = issue.body else { fail incomplete() }
+            let text = std.json.encode(IssueText { issueId: item.id.clone(), title: title.clone(), body: body.clone() })
+            if !evidence.text.is_empty() && evidence.text != text { fail incomplete() }
+            evidence.text = text
+        }
         let page = issue.timelineItems
         if page.totalCount > 20000 { fail incomplete() }
         for event in page.nodes {
@@ -223,5 +238,6 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef) -> s
         }
         if !next_page(mut pages, page.pageInfo, page.totalCount, events.len(), page.nodes.len())? { break }
     }
-    eligibility(c, events)
+    let reason = eligibility(c, events, mut evidence.mentions)
+    if reason == "eligible" && !evidence.mentions.is_empty() { "review_mention" } else { reason }
 }

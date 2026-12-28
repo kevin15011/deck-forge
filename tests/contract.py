@@ -23,6 +23,10 @@ def validate(value, rule):
     elif rule.startswith("?"):
         if value is not None:
             validate(value, rule[1:])
+    elif rule == "Summary|Analysis":
+        validate(value, "Summary" if set(value) == {"summary"} else "Analysis")
+    elif rule == "priority":
+        assert type(value) is int and 0 <= value <= 3
     elif rule in schema["types"]:
         validate(value, schema["types"][rule])
     elif rule.startswith("="):

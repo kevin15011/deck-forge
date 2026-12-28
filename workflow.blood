@@ -1,0 +1,350 @@
+namespace deck_forge
+
+priv struct Flow {
+    path: str, lock: str, project: str, common: str, binding: str, binding_full: str, revision: i64,
+    opts: Options, config: Config
+}
+
+@derive(std.Json)
+priv struct HeldWork { issueId: str, number: i64, workId: str, reason: str, detail: str }
+
+priv struct Job {
+    id: str, project: str, issue: IssueRef, state: str, previous: str, mentions: Vec<str>,
+    plan: str, fingerprint: str, analysis: str, failures: i64, preparations: i64,
+    due: i64, command: str, stopped: bool, session: str, uncertain: str, tree: Option<Work>,
+    reason: str, current: bool, deferrals: i64, git_reads: i64
+}
+
+priv fn integer(v: bsqlite.OwnedVal) -> i64 fails { Problem } {
+    if v is .Int(n) { return n }
+    fail wire_error("STORAGE")
+}
+
+priv fn jobs(flow: Flow) -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let db = bsqlite.Database.open(flow.path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.analysis_key,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads FROM workflow f JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (w.state NOT IN ('detached','publishing') OR f.stopped=0 OR u.kind IS NOT NULL) ORDER BY w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project)])?
+    let list: Vec<Job> = []
+    for row in rows.rows {
+        let v = row.vals
+        let tree: Option<Work> = std.json.decode(field(v[16])?) catch { _ => fail wire_error("STORAGE") }
+        let mentions: Vec<str> = std.json.decode(field(v[5])?) catch { _ => fail wire_error("STORAGE") }
+        list.push(Job { id: field(v[0])?, project: flow.project.clone(), issue: IssueRef { id: field(v[1])?, number: integer(v[2])? },
+            state: field(v[3])?, previous: field(v[4])?, mentions, plan: field(v[6])?, fingerprint: field(v[7])?, analysis: field(v[8])?,
+            failures: integer(v[9])?, preparations: integer(v[10])?, due: integer(v[11])?, command: field(v[12])?,
+            stopped: integer(v[13])? == 1, session: field(v[14])?, uncertain: field(v[15])?, tree, deferrals: integer(v[19])?, git_reads: integer(v[20])?, reason: field(v[18])?, current: integer(v[17])? == 1 })
+    }
+    list
+}
+
+priv fn authorize(mut db: bsqlite.Database, flow: Flow, job: Job) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    if !connected() || std.sync.wait_clock_ns() >= flow.opts.until || common_dir(flow.opts.project, flow.opts.until)? != flow.common ||
+        digest("${flow.binding}:${identity(flow.common)?}") != flow.binding_full { fail wire_error("STALE") }
+    let current = automation_snapshot(mut db, flow.opts, flow.project, flow.binding_full)?
+    if !current.enabled || current.revision != flow.revision || !job.current || !current.replay.is_empty() ||
+        db.query_params("SELECT id FROM work_items WHERE id=? AND state=? AND project_id=? AND (reserved=1 OR state IN ('queued','attention'))", [value(job.id),value(job.state),value(flow.project)])?.is_empty() { fail wire_error("STALE") }
+}
+
+priv fn workflow(mut ch: Channel, opts: Options, a: Automation) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let common = project_root(opts)?
+    let project = digest(common)
+    let binding = digest("${a.binding}:${identity(common)?}")
+    let scoped = opts.clone()
+    scoped.payload = digest("$project:$binding:${opts.payload}")
+    let path = "${opts.state}/forge.db"
+    if !std.sys.Fs.exists(path)? { fail wire_error("DISABLED") }
+    private_dir(opts.state, opts.until)?
+    // Only one driver per project. This mutex never gates ledger reads, writes
+    // or disablement. Process death releases it before receipt reconciliation.
+    std.sys.Fs.with_lock("${opts.state}/reconcile-$project.lock", .ExclusiveNonBlocking, || -> str {
+        let before = std.sys.Fs.with_lock("${opts.state}/writer.lock", .ExclusiveNonBlocking, || -> Snapshot {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            prepare(mut db, false)?
+            automation_snapshot(mut db, scoped, project, binding)?
+        })?
+        if !before.replay.is_empty() { return before.replay.clone() }
+        if before.config == "null" { fail wire_error("DISABLED") }
+        let config: Config = std.json.decode(before.config) catch { _ => fail wire_error("STORAGE") }
+        let flow = Flow { path: path.clone(), lock: "${opts.state}/writer.lock", project: project.clone(), common: common.clone(),
+            binding: a.binding.clone(), binding_full: binding.clone(), opts: scoped.clone(), config, revision: before.revision }
+        drive(mut ch, flow, before.enabled)?
+    })?
+}
+
+priv fn resume_answer(mut db: bsqlite.Database, flow: Flow, job: Job, state: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let answer = "{\"workId\":${std.json.encode(job.id)},\"state\":\"$state\"}"
+    save_answer(mut db, flow.opts, job.id, answer)?
+    answer
+}
+
+priv fn resume_work(mut ch: Channel, flow: Flow, job: Job) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    if job.state != "attention" || !job.uncertain.is_empty() { fail wire_error("STALE") }
+    let verify = job.stopped && job.previous == "working" && job.git_reads >= 3 && job.reason == "Cannot verify checkout"
+    if (job.previous == "working" && !verify) || (job.previous == "session_ready" && one_of(job.reason, "STALE CONFLICT")) {
+        return observe_session(mut ch, flow, job, true)?
+    }
+    std.sys.Fs.with_lock(flow.lock, .ExclusiveNonBlocking, || -> str {
+        let db = bsqlite.Database.open_rw(flow.path)?
+        defer bsqlite.Database.close(move db)
+        authorize(mut db, flow, job)?
+        if !db.query_params("SELECT id FROM work_items WHERE id=? AND reason='review_mention'", [value(job.id)])?.is_empty() { fail wire_error("APPROVAL_REQUIRED") }
+        if (!verify && !one_of(job.previous, "queued preparing workspace_ready session_ready")) || !job.stopped { fail wire_error("STALE") }
+        if !verify && job.previous != "queued" && !can_resume(mut db, job.id)? { fail wire_error("BUSY") }
+        let _ = db.exec("BEGIN")?
+        for stage in stages() {
+            if stage_name(stage) == job.previous { advance(mut db, job.id, stage, "", true)? }
+        }
+        let _ = db.exec_params("UPDATE workflow SET failures=0,preparations=0,git_reads=0,deferrals=0,due=0,analysis_key='' WHERE work_id=?", [value(job.id)])?
+        let answer = resume_answer(mut db, flow, job, job.previous)?
+        let _ = db.exec("COMMIT")?
+        answer
+    })?
+}
+
+// Fetch only the admitted issue. A transient read leaves the prior step intact.
+priv fn evidence_for(flow: Flow, job: Job) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    let evidence = Evidence { read_text: true }
+    let end = std.sync.wait_clock_ns() + 10_000_000_000
+    if end > flow.opts.until { end = flow.opts.until }
+    let reason = try {
+        bindings(flow.config, a.env, end)?
+        recheck_issue(flow.config, a.env, end, job.issue, mut evidence)?
+    } catch { Problem { message, .. } => message.clone() }
+    if reason == "review_mention" {
+        reason = "eligible"
+        for id in evidence.mentions { if !job.mentions.contains(id) { reason = "review_mention" } }
+    }
+    let usable = reason == "eligible" && evidence.text.len() <= 32768 && (job.plan.is_empty() || digest(evidence.text) == job.fingerprint)
+    if usable && !one_of(job.reason, "incomplete_evidence legacy_id") { return evidence.text.clone() }
+    std.sys.Fs.with_lock(flow.lock, .ExclusiveNonBlocking, || -> () {
+        let db = bsqlite.Database.open_rw(flow.path)?
+        defer bsqlite.Database.close(move db)
+        authorize(mut db, flow, job)?
+        let _ = db.exec("BEGIN")?
+        if one_of(reason, "incomplete_evidence legacy_id") {
+            defer_work(mut db, job, reason)?
+            let _ = db.exec("COMMIT")?
+            return
+        }
+        clear_deferral(mut db, job.id)?
+        if usable {
+            let _ = db.exec("COMMIT")?
+            return
+        }
+        if reason == "review_mention" { advance(mut db, job.id, .Attention, reason)? }
+        else if reason != "eligible" { advance(mut db, job.id, .Detached, reason)? }
+        else if evidence.text.len() > 32768 { advance(mut db, job.id, .Attention, "Issue too large")? }
+        else {
+            requeue(mut db, job.id, "", "Issue changed")?
+            let _ = db.exec_params("UPDATE workflow SET plan='',analysis_key='',due=0 WHERE work_id=?", [value(job.id)])?
+        }
+        let _ = db.exec("COMMIT")?
+    })?
+    if usable { evidence.text.clone() } else { "" }
+}
+
+priv fn prepare_tree(flow: Flow, job: Job, sample: Sample) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.with_lock(flow.lock, .ExclusiveNonBlocking, || -> () {
+        let db = bsqlite.Database.open_rw(flow.path)?
+        defer bsqlite.Database.close(move db)
+        prepare(mut db, false)?
+        authorize(mut db, flow, job)?
+        if job.tree is .Some(existing) {
+            let item = existing.clone()
+            recover(mut db, mut item)?
+            if item.phase == "active" {
+                if item.phase == existing.phase {
+                    let _ = db.exec("BEGIN")?
+                    advance(mut db, job.id, .WorkspaceReady, "")?
+                    if !job.session.is_empty() { advance(mut db, job.id, .SessionReady, "")? }
+                    let _ = db.exec("COMMIT")?
+                }
+                return
+            }
+            if item.phase != "creating" {
+                if !db.query_params("SELECT id FROM work_items WHERE id=? AND state='preparing'", [value(job.id)])?.is_empty() {
+                    let _ = db.exec("BEGIN")?
+                    advance(mut db, job.id, .Attention, "Incomplete worktree. Inspect before continuing.")?
+                    let _ = db.exec("COMMIT")?
+                }
+                return
+            }
+        }
+        if !gate(sample, std.sys.Clock.wall().ns, flow.config.thresholds).is_empty() { return }
+        let opts = Options { id: job.id.clone(), command: "create", state: flow.opts.state.clone(),
+            branch: issue_branch(job.issue.number), target: "refs/heads/${flow.config.target}", task: "Issue #${job.issue.number}" }
+        try {
+            let rules = project_rules(opts, flow.common, .Some(flow.config.clone()))?
+            let primary = branch_of(registrations(flow.common)?[0])
+            if !connected() || !gate(sample, std.sys.Clock.wall().ns, flow.config.thresholds).is_empty() { return }
+            if job.tree is .Some(item) {
+                let _ = retry_creation(mut db, item, opts.state, flow.common, rules, primary)?
+            } else { let _ = create(mut db, opts, flow.common, rules, primary)? }
+        } catch {
+            Problem { .. } => {
+                if db.is_in_transaction() { fail wire_error("UNKNOWN_OUTCOME") }
+                let _ = db.exec("BEGIN")?
+                postpone(mut db, job, false, "Preparation failed")?
+                let _ = db.exec("COMMIT")?
+            },
+            _ => ?,
+        }
+    })?
+}
+
+priv fn reserve_planned(flow: Flow, job: Job, sample: Sample) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.with_lock(flow.lock, .ExclusiveNonBlocking, || -> bool {
+        let db = bsqlite.Database.open_rw(flow.path)?
+        defer bsqlite.Database.close(move db)
+        authorize(mut db, flow, job)?
+        let now = std.sys.Clock.wall().ns
+        if !gate(sample, now, flow.config.thresholds).is_empty() || !can_resume(mut db, job.id)? { return false }
+        let _ = db.exec("BEGIN")?
+        let id = reserve(mut db, now, flow.project)?
+        let _ = db.exec("COMMIT")?
+        !id.is_empty()
+    })?
+}
+
+priv fn still_enabled(flow: Flow) -> bool needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let db = bsqlite.Database.open(flow.path)?
+    defer bsqlite.Database.close(move db)
+    let current = automation_snapshot(mut db, flow.opts, flow.project, flow.binding_full)?
+    current.enabled && current.revision == flow.revision
+}
+
+priv fn refresh_bindings(flow: Flow) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.with_lock(flow.lock, .ExclusiveNonBlocking, || -> () {
+        let db = bsqlite.Database.open_rw(flow.path)?
+        defer bsqlite.Database.close(move db)
+        let current = automation_snapshot(mut db, flow.opts, flow.project, flow.binding_full)?
+        if current.revision != flow.revision && current.enabled { return }
+        // Recover interrupted local effects before applying the revision table.
+        let absent: Vec<Work> = []
+        for job in jobs(flow)? {
+            if !flow.opts.id.is_empty() && flow.opts.id != job.id { continue }
+            if job.tree is .Some(existing) && one_of(existing.phase, "creating removing incomplete") {
+                let item = existing.clone()
+                recover(mut db, mut item)?
+                if item.phase == "creating" && job.state == "preparing" && (!job.current || !current.enabled || job.deferrals >= 2) &&
+                    !(std.sys.Fs.exists(item.path) ?? true) {
+                    let (plan, _) = absent_plan(item) catch { Problem { .. } => continue, std.sys.IoError { .. } => continue }
+                    if !plan.branch_retained { absent.push(move item) }
+                }
+            }
+        }
+        let _ = db.exec("BEGIN")?
+        // Only a matching, proven-absent intent can be planned against a new base.
+        for item in absent {
+            if db.exec_params("DELETE FROM attempts WHERE work_id=? AND kind='worktree' AND outcome='intent' AND expected=?",
+                [value(item.id),value(digest(std.json.encode(item)))])? == 1 {
+                let _ = db.exec_params("DELETE FROM worktrees WHERE id=?", [value(item.id)])?
+            }
+        }
+        bind_issues(mut db, flow.project, flow.revision, flow.config, current.enabled, flow.opts.id)?
+        let _ = db.exec("COMMIT")?
+    })?
+}
+
+priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    if flow.opts.rpc == "work.resume" {
+        if !enabled { fail wire_error("DISABLED") }
+        refresh_bindings(flow)?
+        for job in jobs(flow)? { if job.id == flow.opts.id { return resume_work(mut ch, flow, job)? } }
+        fail wire_error("NOT_FOUND")
+    }
+    for job in jobs(flow)? {
+        if !job.uncertain.is_empty() && job.due <= std.sys.Clock.wall().ns { recover_session(mut ch, flow, job)? }
+    }
+    for job in jobs(flow)? {
+        if !job.session.is_empty() && (!job.stopped || job.state == "working") && job.due <= std.sys.Clock.wall().ns {
+            let _ = observe_session(mut ch, flow, job)?
+        }
+    }
+    refresh_bindings(flow)?
+    let started: i64 = 0
+    let long_step = false
+    let sample: Option<Sample> = .None
+    let missed: i64 = 0
+    if enabled {
+        for stage in ["preparing", "workspace_ready", "session_ready", "queued"] {
+            if !still_enabled(flow)? { break }
+            for job in jobs(flow)? {
+                if !job.current || !job.uncertain.is_empty() || job.state != stage || job.plan.is_empty() ||
+                    job.due > std.sys.Clock.wall().ns || (long_step && stage == "preparing") { continue }
+                if stage != "workspace_ready" {
+                    if !(sample is .Some(r) && std.sys.Clock.wall().ns - r.taken <= MAX_AGE_NS) {
+                        sample = .Some(measure(flow.opts.state, flow.opts.until, flow.config.thresholds))
+                    }
+                    let .Some(reading) = sample else { fail invalid() }
+                    if !gate(reading, std.sys.Clock.wall().ns, flow.config.thresholds).is_empty() { continue }
+                    if stage == "queued" {
+                        if reserve_planned(flow, job, reading)? { started += 1 }
+                        break
+                    }
+                }
+                if missed >= 5 { break }
+                let text = evidence_for(flow, job)?
+                if text.is_empty() {
+                    missed += 1
+                    continue
+                }
+                if stage == "preparing" {
+                    let .Some(reading) = sample else { fail invalid() }
+                    long_step = true
+                    prepare_tree(flow, job, reading)?
+                } else {
+                    if stage == "session_ready" && !(sample is .Some(fresh) && gate(fresh, std.sys.Clock.wall().ns, flow.config.thresholds).is_empty()) { continue }
+                    start_session(mut ch, flow, job, text)?
+                }
+            }
+        }
+        if !long_step && still_enabled(flow)? {
+            for job in jobs(flow)? {
+                if job.current && job.state == "queued" && job.plan.is_empty() && job.due <= std.sys.Clock.wall().ns {
+                    if missed >= 5 { break }
+                    let text = evidence_for(flow, job)?
+                    if text.is_empty() {
+                        missed += 1
+                        continue
+                    }
+                    plan_issue(mut ch, flow, job, text)?
+                    break
+                }
+            }
+        }
+    }
+    let active = enabled && still_enabled(flow)?
+    if enabled && !active { refresh_bindings(flow)? }
+    let next: i64 = 0
+    let earliest = std.sys.Clock.wall().ns/1000000 + 1000
+    let holds: Vec<HeldWork> = []
+    let partial = missed >= 5
+    for job in jobs(flow)? {
+        if job.state == "attention" || job.deferrals > 0 || job.git_reads > 0 {
+            if holds.len() < 64 {
+                holds.push(HeldWork { issueId: job.issue.id.clone(), number: job.issue.number, workId: job.id.clone(), reason: if job.state == "attention" { "attention" } else { "deferred" }, detail: job.reason.clone() })
+            } else { partial = true }
+        }
+        if !job.stopped || job.state == "working" || !job.uncertain.is_empty() || (active && job.current && job.state != "attention") {
+            let due = if job.due/1000000 > earliest { job.due/1000000 } else { earliest }
+            if next == 0 || due < next { next = due }
+        }
+    }
+    let wake = if next == 0 { "" } else { ",\"nextWakeAt\":$next" }
+    let id = nonce()?
+    let blocked = holds.len()
+    let actions = std.json.encode(holds)
+    let result = "{\"runId\":\"$id\",\"coalesced\":false,\"partial\":$partial,\"examined\":0,\"queued\":0,\"started\":$started,\"blocked\":$blocked,\"actions\":$actions$wake}"
+    // Result and run receipt commit together.
+    std.sys.Fs.with_lock(flow.lock, .ExclusiveNonBlocking, || -> () {
+        let db = bsqlite.Database.open_rw(flow.path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN")?
+        save_answer(mut db, flow.opts, id, result)?
+        let _ = db.exec("COMMIT")?
+    })?
+    result
+}

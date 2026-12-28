@@ -126,7 +126,7 @@ The following shapes use abbreviated JSON field lists. IDs are opaque strings, t
 
 `kind` is `initial` or `followup`. Both use the same session and normal durable next-turn admission. `expectedLastCommandId` is null for the first turn. Forge must yield if the user has added an intervening message or changed the session contract.
 
-`session.get.command` contains `{id,phase,attemptId?,outcome,finishedAt?,summary?,decisionIds?}`. Phases are `queued`, `running`, `waiting_approval`, `completed`, `failed`, `cancelled`, `interrupted` or `unknown`. `activeAttempt` includes whether execution has been proven stopped.
+`session.get.command` contains `{id,phase,attemptId?,outcome,finishedAt?,summary?,decisionIds?}`. Phases are `queued`, `running`, `waiting_approval`, `completed`, `failed`, `cancelled`, `interrupted` or `unknown`. `activeAttempt` describes the most recent execution attempt of the session and includes whether it has been proven stopped. Deck keeps returning it with `stopped: true` after a command finishes. A null value means that Deck has no proof, so it never releases a slot.
 
 `operation.get.state` is `absent`, `accepted`, `completed`, `interrupted` or `unknown`. Only an authoritative `absent` permits a previously uncertain admission to be attempted with its original key. Loss or restoration of Deck storage must invalidate the host identity and prohibit treating missing records as confirmed absence.
 
@@ -151,6 +151,8 @@ No protocol operation accepts a raw runner executable, arbitrary model identifie
 | `enabled.set` | `{key,projectId,expectedRevision,enabled}` | `{revision,enabled,nextWakeAt?}` |
 | `run` | `{key,projectId,trigger,dryRun}` | `{runId,coalesced,examined,queued,started,blocked,actions[],nextWakeAt?}` |
 | `work.create` | `{key,projectId,title,task,openPr,dryRun}` | `{workId,state,branch,path,sessionId?}` |
+| `issue.approve` | `{key,projectId,expectedRevision,issueId,number}` | `{workId,state}` |
+| `work.resume` | `{key,projectId,workId,expectedState}` | `{workId,state}` |
 | `work.inspect` | `{projectId,workId}` | `{worktree,session?,pr?,overlaps[],reason?}` |
 | `cleanup.plan` | `{projectId,workId}` | `{planId,expiresAt,observedDigest,actions[],risks[]}` |
 | `cleanup.apply` | `{key,projectId,planId,observedDigest,confirmation?}` | `{removed[],retained[],warnings[]}` |
@@ -209,7 +211,7 @@ Store bounded summaries and digests. Leave native transcripts, credentials, secr
 | Current state | Allowed transition and condition |
 |---|---|
 | `discovered` | `queued` on complete eligibility evidence, `excluded` on existing work or terminal association, `attention` on unresolved authorization. |
-| `queued` | `preparing` when eligible, dependencies satisfied and capacity reserved. Remain queued while constrained. |
+| `queued` | `preparing` when eligible, dependencies satisfied and capacity reserved. `attention` when planning fails repeatedly or needs a decision. Remain queued while constrained. |
 | `preparing` | `workspace_ready` after worktree reconciliation and approved preparation. |
 | `workspace_ready` | `session_ready` after confirmed visible session creation. Mode 1 CLI may remain here independently. |
 | `session_ready` | `working` after durable first-turn admission. |
@@ -247,6 +249,65 @@ Every external effect follows this sequence:
 | Cleanup | Reconcile registration, path and branch independently before continuing any remaining action. |
 
 Manual and scheduled requests use the same source uniqueness constraint and queue transaction. Completion tombstones survive cleanup and label removal. External PR creation has no general exactly-once transaction with local storage. An ambiguous response therefore requires reconciliation or human resolution before another creation attempt.
+
+### Advancing admitted work
+
+`run` with trigger `manual` or `scheduled` only scans and enqueues. Trigger `reconcile` advances work already in the ledger and never scans for new issues. It has a budget of 300 seconds because a checkout can be slow. Each call performs at most one long step (one model analysis or one worktree creation), and returns `nextWakeAt` when more work is waiting. It never holds the writer lock or an open transaction during a call to Deck or GitHub.
+
+Order within one call:
+
+1. Observe every session that may be running, and record settlement.
+2. Continue reserved work: worktree, then session, then first turn.
+3. Reserve a slot for planned work.
+4. Analyze one queued issue that has no plan.
+
+**Planning happens while the item is queued**, before it takes a slot, because the plan supplies priority and dependencies. An item without a valid stored plan cannot be reserved. The plan is stored with a digest of the issue title and body. If the issue text changes before the first turn is admitted, the plan is discarded and made again.
+
+| Analysis result | Effect |
+|---|---|
+| `proceed` | Store the plan. The item can be reserved. |
+| `wait`, or a transient failure | Stay queued and retry with increasing delay, at most three times, then `attention`. |
+| `ask_user`, or `needsUser: true` | `attention` with the reason. |
+| `fix`, or invalid output | Rejected with no external effect. Counts as a failed attempt. |
+
+Repeat `recheck_issue` immediately before worktree creation, session creation and first-turn admission. Lost authorization moves the item to `detached`. Unavailable GitHub evidence leaves the step unchanged for a later call.
+
+**One item that cannot be read never blocks the others.** Unavailable evidence, and a `BUSY` or `RATE_LIMITED` reply from Deck, are deferrals: they set an increasing delay and a visible reason, and do not consume the planning or preparation attempts. The same call moves on to the next item, with a bounded number of failed reads. After three consecutive deferrals a reserved item that has not started executing returns to `queued` and releases its slot, keeping its worktree, session and plan. It needs no human action, because an outage ends on its own.
+
+Preparation is attempted at most three times per item, with increasing delay. After the third failure the item goes to `attention` and its slot is released.
+
+The first turn contains fixed Forge instructions, the validated plan, and the issue text marked as untrusted data. Forge composes it. The model never supplies it whole.
+
+While `working`, Forge reads the session and never sends a second turn in this slice:
+
+- Completed with a new commit or uncommitted changes on the expected branch: `publishing`, where it stays until publication exists.
+- Completed without changes, failed, cancelled, interrupted or unknown: `attention`.
+- Waiting for approval or user input: `waiting_user`. It returns to `working` when Deck reports that the wait is over.
+- A newer command that Forge did not send: Forge yields to the user and moves to `attention`.
+
+The slot is released only when Deck reports the execution stopped, whatever the state.
+
+`work.resume` is the explicit user continuation out of `attention`. From planning or preparation it resets the attempt counter and continues. From `working` it sends nothing: it starts following the session's latest command, which the user wrote in Deck. It is refused when there is no newer command.
+
+`issue.approve` admits an issue held only as `review_mention`. It repeats every other eligibility check and stores the IDs of the mentions the user accepted. A later mention holds the issue again.
+
+Cleanup of automatic work is refused while an execution may be running, including an uncertain first turn. Otherwise a confirmed cleanup moves the item to `detached` and releases its slot. The issue stays recorded, so it is not admitted again.
+
+#### Disabling, enabling and changing the configuration
+
+Disabling pauses admission. It does not abandon work. Items that have not started executing return to `queued` and release their slot, and keep their plan, worktree and session. Executing items stay observed until they settle.
+
+Enabling again, or setting a new configuration, is the user's explicit authorization for the current revision. The next enabled `reconcile` binds existing work to that revision in one transaction, before any new effect. `recheck_issue` still runs with the current configuration before each effect.
+
+| Existing work | Effect of the new revision |
+|---|---|
+| Same configuration | Continue where it was. |
+| Different configuration, no worktree yet | Discard the plan and plan again. |
+| Different configuration, worktree or session already created, not executing | `attention`, "Configuration changed". `work.resume` accepts the existing worktree and session. |
+| Different GitHub repository | `detached`, unless execution may be running. |
+| Executing, or an uncertain effect | Observe or resolve it first. |
+
+Items in `attention` stay there. `work.resume` and `issue.approve` use the current revision.
 
 ## 6. Worktrees and project conventions
 

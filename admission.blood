@@ -1,10 +1,11 @@
 namespace deck_forge
 
+priv struct Guard { flow: Flow, job: Job }
 priv struct Admission { key: str, kind: str, work: str, args: str }
 
 // A committed unknown record covers a crash even before the first byte leaves.
 // The payload, policy revision and host epoch must all agree on every retry.
-priv fn journal(ch: Channel, a: Admission, receipt: str = "") -> (bool, str) needs { std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
+priv fn journal(ch: Channel, a: Admission, receipt: str = "", recovering: bool = false) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } fails { Problem, std.sys.IoError, bsqlite.Error } {
     std.sys.Fs.with_lock("${ch.state}/writer.lock", .ExclusiveNonBlocking, || -> (bool, str) {
         let db = bsqlite.Database.open_rw("${ch.state}/forge.db")?
         defer bsqlite.Database.close(move db)
@@ -14,18 +15,29 @@ priv fn journal(ch: Channel, a: Admission, receipt: str = "") -> (bool, str) nee
         let now = std.sys.Clock.wall().ns
         if rows.is_empty() {
             if !receipt.is_empty() { fail invalid() }
+            if ch.guard is .Some(g) {
+                authorize(mut db, g.flow, g.job)?
+                let .Some(tree) = g.job.tree else { fail wire_error("UNSAFE") }
+                let .Some(seen) = inspect(tree, g.flow.opts.until)? else { fail wire_error("UNSAFE") }
+                if seen.head != tree.base || seen.locked { fail wire_error("UNSAFE") }
+            }
             let stage = if a.kind == "session.create" { "workspace_ready" } else { "session_ready" }
             if db.exec_params("INSERT INTO attempts(operation_key,work_id,kind,expected,outcome,started) SELECT ?,id,?,?,'unknown',? FROM work_items WHERE id=? AND state=?",
                 [value(a.key), value(a.kind), value(expected), .Int(now), value(a.work), value(stage)])? != 1 { fail invalid() }
             return (true, "")
         }
         let row = rows.rows[0].vals
-        if field(row[0])? != expected || field(row[2])? != a.kind || field(row[3])? != a.work { fail refused("CONFLICT") }
+        if (!recovering && field(row[0])? != expected) || field(row[2])? != a.kind || field(row[3])? != a.work { fail refused("CONFLICT") }
         let prior = field(row[1])?
         if receipt.is_empty() || !prior.is_empty() { return (false, prior) }
         let _ = db.exec("BEGIN")?
         let _ = db.exec_params("UPDATE attempts SET outcome='confirmed',receipt=?,finished=? WHERE operation_key=?",
             [value(receipt), .Int(now), value(a.key)])?
+        clear_deferral(mut db, a.work)?
+        if a.kind == "session.send" {
+            let turn: TurnReceipt = std.json.decode(receipt) catch { _ => fail invalid() }
+            let _ = db.exec_params("UPDATE workflow SET command=?,stopped=0 WHERE work_id=?", [value(turn.commandId),value(a.work)])?
+        }
         advance(mut db, a.work, if a.kind == "session.create" { .SessionReady } else { .Working }, "")?
         let _ = db.exec("COMMIT")?
         (false, receipt.clone())
@@ -37,6 +49,7 @@ priv fn admit(mut ch: Channel, a: Admission) -> Operation needs { std.os.Libc, s
     let (first, prior) = journal(ch, a)?
     if !prior.is_empty() { return Operation { state: "local", operation: a.kind.clone(), result: prior.clone() } }
     if !first {
+        if ch.outer != 0 { fail wire_error("UNKNOWN_OUTCOME") }
         let record = operation_get(mut ch, a.key, a.kind)?
         if record.state != "absent" { return record }
     }
@@ -49,10 +62,14 @@ priv fn session_create(mut ch: Channel, req: CreateSession) -> SessionReceipt ne
     if req.projectId != ch.project || !opaque(req.workId) || !opaque(req.profileId) || req.profileRevision < 1 { fail invalid() }
     let a = Admission { key: req.key.clone(), work: req.workId.clone(), kind: "session.create", args: std.json.encode(req) }
     let record = admit(mut ch, a)?
+    accept_session(ch, a, record)?
+}
+
+priv fn accept_session(ch: Channel, a: Admission, record: Operation, recovering: bool = false) -> SessionReceipt needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let r: SessionReceipt = std.json.decode(record.result) catch { _ => fail invalid() }
     if !opaque(r.sessionId) || !opaque(r.executionProjectId) || r.contractRevision < 1 ||
         (!record.sessionId.is_empty() && record.sessionId != r.sessionId) || std.json.encode(r).contains(ch.cap) { fail invalid() }
-    let (_, saved) = journal(ch, a, std.json.encode(r))?
+    let (_, saved) = journal(ch, a, std.json.encode(r), recovering)?
     if saved != std.json.encode(r) { fail invalid() }
     r
 }
@@ -81,12 +98,16 @@ priv fn session_send(mut ch: Channel, req: SendTurn) -> TurnReceipt needs { std.
     }
     let a = Admission { key: req.key.clone(), work: req.workId.clone(), kind: "session.send", args: std.json.encode(req) }
     let record = admit(mut ch, a)?
+    accept_turn(ch, a, record, req.sessionId)?
+}
+
+priv fn accept_turn(ch: Channel, a: Admission, record: Operation, session: str, recovering: bool = false) -> TurnReceipt needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let r: TurnReceipt = std.json.decode(record.result) catch { _ => fail invalid() }
-    if r.sessionId != req.sessionId || !opaque(r.commandId) || !phase(r.phase) || r.acceptedAt < 1 ||
+    if r.sessionId != session || !opaque(r.commandId) || !phase(r.phase) || r.acceptedAt < 1 ||
         (!record.sessionId.is_empty() && record.sessionId != r.sessionId) ||
         (!record.commandId.is_empty() && record.commandId != r.commandId) || std.json.encode(r).contains(ch.cap) { fail invalid() }
-    let (_, saved) = journal(ch, a, std.json.encode(r))?
+    let (_, saved) = journal(ch, a, std.json.encode(r), recovering)?
     if saved != std.json.encode(r) { fail invalid() }
-    if record.state == "interrupted" || r.phase == "interrupted" { interrupted(ch, req.workId, false)? }
+    if record.state == "interrupted" || r.phase == "interrupted" { interrupted(ch, a.work, false)? }
     r
 }

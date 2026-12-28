@@ -13,6 +13,7 @@ import ledger
 import fake_deck
 import github
 import rpc
+import workflow
 
 
 def instrument(folder):
@@ -61,9 +62,9 @@ sys.exit(code)
         probe_client(mut ch) catch { _ => fail invalid() }
     }"""))
     # Simulate a request with only the response reserve left after the sample.
-    source.write_text(source.read_text().replace("serve(ch, msg, end)?", """
+    source.write_text(source.read_text().replace("serve(mut ch, msg, end)?", """
         let remaining = if std.sys.Fs.exists("${ch.state}/budget") ?? false { deadline(1) } else { end }
-        serve(ch, msg, remaining)?"""))
+        serve(mut ch, msg, remaining)?"""))
     source = folder / "rpc.blood"
     source.write_text(source.read_text().replace("measure(opts.state, opts.until)", """
         if std.sys.Fs.exists("${opts.state}/budget") ?? false {
@@ -110,6 +111,10 @@ sys.exit(code)
         assert point in after
         source.write_text(before + "priv fn " + fn + "(" +
                           after.replace("needs {", "needs { std.sys.Process,", 1).replace(point, check + point))
+    source = folder / "state.blood"
+    commit = 'let _ = db.exec("PRAGMA user_version=5; COMMIT")?'
+    source.write_text(source.read_text().replace(commit,
+        'if std.sys.Fs.exists("kill-five") ?? false { let _ = git(".", ["boundary"]) ?? "" }\n        ' + commit))
     subprocess.run(["blood", "build", "--dev", "-o", "probe"], cwd=folder, check=True)
     return folder / "probe"
 
@@ -192,19 +197,28 @@ def occupied(f):
     f.cli("cleanup", item["id"], "--confirm", plan["id"], "--discard", plan["discard"])
 
 
-with tempfile.TemporaryDirectory() as directory:
-    probe = instrument(Path(directory))
-    with concurrent.futures.ThreadPoolExecutor(1) as clients:
+def run(binary):
+    global probe
+    probe = binary
+
+    def rpc_case(test):
+        def exercise(f):
+            test(f, probe)
+        exercise.__name__ = test.__name__
+        return exercise
+    with concurrent.futures.ThreadPoolExecutor(2) as clients:
+        tree = clients.submit(cli.run, rpc_case(workflow.crash_tree))
         result = clients.submit(fake_deck.verify, probe)
         ledger.run(probe, crash)
-        result.result()
-    with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        def rpc_case(test):
-            def exercise(f):
-                test(f, probe)
-            exercise.__name__ = test.__name__
-            return exercise
 
-        rpc_cases = [github.progress, github.crash_scan, rpc.crash_replay, rpc.incomplete, rpc.budget, rpc.unproven, rpc.expired]
-        list(pool.map(cli.run, [ledger.live, partial_copy, occupied, interrupted_copy,
-                                recovery, mismatch, *map(rpc_case, rpc_cases)]))
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            rpc_cases = [github.progress, github.crash_scan, rpc.crash_replay, rpc.incomplete, rpc.budget, rpc.unproven, rpc.expired]
+            list(pool.map(cli.run, [ledger.live, partial_copy, occupied, interrupted_copy,
+                                    recovery, mismatch, *map(rpc_case, rpc_cases)]))
+        tree.result()
+        result.result()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        run(instrument(Path(directory)))

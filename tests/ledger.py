@@ -23,7 +23,7 @@ def migration(f):
     path = f.state / "forge.db"
     # Recreate the exact v1 schema with real Git registrations on every CI run.
     with closing(sqlite3.connect(path)) as db, db:
-        for table in ("issues", "automation", "rpc_receipts", "queue", "attempts", "runs", "work_items", "projects"):
+        for table in ("workflow", "issues", "automation", "rpc_receipts", "queue", "attempts", "runs", "work_items", "projects"):
             db.execute("drop table if exists " + table)
         db.execute("pragma user_version=1")
     cli.edit_record(f, pending["id"], lambda w: w.update(phase="incomplete", copy_ignored=["secret"]))
@@ -47,9 +47,26 @@ def migration(f):
         db.execute("drop table attempts")
     for item in [ready, pending, removing]:
         plan = f.cli("cleanup", item["id"], "--plan")
-        assert rows(f, "pragma user_version") == [(4,)]
+        assert rows(f, "pragma user_version") == [(5,)]
         f.cli("cleanup", item["id"], "--confirm", plan["id"])
     assert not f.cli("list")
+    for version in (2, 3, 4):
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("drop table workflow")
+            if version < 4:
+                db.execute("drop table issues")
+                db.execute("drop table automation")
+            if version < 3:
+                db.execute("drop table rpc_receipts")
+            db.execute(f"pragma user_version={version}")
+        if version == 4:
+            (f.state / "kill-five").touch()
+            crash(f, "create", "--project", f.repo, "--task", "upgrade")
+            assert rows(f, "pragma user_version") == [(4,)]
+            assert not rows(f, "select name from sqlite_master where name='workflow'")
+            (f.state / "kill-five").unlink()
+        f.create("--branch", f"migrate-{version}")
+        assert rows(f, "pragma user_version") == [(5,)]
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("pragma user_version=123")
     before = path.read_bytes()
@@ -155,9 +172,9 @@ def run(binary, kill):
 
 def pairs():
     # Independent oracle, including guarded resume to the previous safe state.
-    edges = dict(discovered="queued excluded attention", queued="preparing",
-                 preparing="workspace_ready attention", workspace_ready="session_ready",
-                 session_ready="working", working="publishing waiting_user attention",
+    edges = dict(discovered="queued excluded attention", queued="preparing attention",
+                 preparing="workspace_ready attention queued", workspace_ready="session_ready attention queued",
+                 session_ready="working attention queued", working="publishing waiting_user attention",
                  waiting_user="working", publishing="monitoring attention",
                  monitoring="fix_queued ready closed merged attention", fix_queued="fixing",
                  fixing="publishing waiting_user attention", ready="monitoring closed merged",

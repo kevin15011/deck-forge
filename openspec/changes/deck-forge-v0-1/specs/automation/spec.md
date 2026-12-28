@@ -24,6 +24,11 @@ Scheduled and manual scans SHALL share one ledger and admit each issue at most o
 - **THEN** each scan continues after the last examined issue
 - **AND** every issue is eventually examined
 
+#### Scenario: User accepts a mention
+- **GIVEN** an issue held only because a PR mentions it
+- **WHEN** the user approves it and a different PR mentions it later, before work starts
+- **THEN** the approval admits it once and the new mention holds it again
+
 ### Requirement: Capacity limits (Q-01)
 Forge SHALL respect global and per-project limits and CPU, memory and disk thresholds, and keep the remaining work queued. Unknown measurements SHALL postpone admission.
 
@@ -36,6 +41,27 @@ Forge SHALL respect global and per-project limits and CPU, memory and disk thres
 - **GIVEN** an admitted item whose preparation fails or is abandoned
 - **WHEN** Forge records that result
 - **THEN** its slot is released
+
+#### Scenario: Preparation keeps failing
+- **GIVEN** an admitted item whose preparation fails three times
+- **WHEN** the third failure is recorded
+- **THEN** it needs attention, its slot is released and another item can start
+
+#### Scenario: One issue cannot be read
+- **GIVEN** two queued issues, where GitHub evidence for the first is always incomplete
+- **WHEN** Forge reconciles
+- **THEN** the second issue is planned and started
+- **AND** the first shows why it is waiting and holds no slot
+
+#### Scenario: Automation disabled and enabled again
+- **GIVEN** queued and prepared work that has not started executing
+- **WHEN** the user disables automation and enables it again with the same configuration
+- **THEN** the work releases its slot while disabled and continues afterwards without duplicates
+
+#### Scenario: Configuration changed after preparation
+- **GIVEN** an item with a worktree and no running execution
+- **WHEN** the user changes the configuration
+- **THEN** the item needs attention and continues only after the user resumes it
 
 #### Scenario: Detached while a session may be running
 - **GIVEN** an admitted item that is detached
@@ -67,6 +93,16 @@ Model output SHALL be validated against a strict schema and SHALL NOT supply com
 - **GIVEN** a model returns invalid JSON, invented evidence IDs or a policy change
 - **WHEN** the analysis is received
 - **THEN** it is rejected before any external effect
+
+#### Scenario: Model unavailable
+- **GIVEN** the coordinator model cannot be reached
+- **WHEN** Forge tries to plan a queued issue
+- **THEN** the issue stays queued without taking a slot, and needs attention after three failures
+
+#### Scenario: Issue edited after planning
+- **GIVEN** a planned issue whose text changes before its first turn
+- **WHEN** Forge is about to submit the turn
+- **THEN** the old plan is not used
 
 ### Requirement: Automatic correction (PR-01)
 Forge SHALL send at most one follow-up per distinct head and evidence, within the correction budget, to the original session.

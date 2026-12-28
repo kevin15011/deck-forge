@@ -1,5 +1,5 @@
 {"v":1,"id":"d1","op":"hello","args":{"min":1,"max":1,"nonce":"n1","cap":"00000000000000000000000000000000","scope":{"project":"p1","mode":"work","revision":1},"hostId":"h1","dryRun":false}}
-{"v":1,"id":"d1","ok":true,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["config.get","config.set","enabled.set","run","status","work.inspect","work.create","cleanup.plan","cleanup.apply"]}}
+{"v":1,"id":"d1","ok":true,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["config.get","config.set","enabled.set","run","status","work.inspect","work.create","cleanup.plan","cleanup.apply","issue.approve","work.resume"]}}
 {"v":1,"id":"f1","cap":"00000000000000000000000000000000","op":"operation.get","args":{"key":"turn:w:initial"}}
 {"v":1,"id":"d2","cap":"00000000000000000000000000000000","op":"work.inspect","args":{"projectId":"p1","workId":"w"}}
 {"v":1,"id":"d2","ok":false,"error":{"code":"NOT_FOUND","message":"NOT_FOUND","outcome":"not_applied","retryable":false}}
@@ -14,3 +14,11 @@
 {"v":1,"id":"d6","ok":true,"result":{"worktree":{"id":"w1","state":"incomplete","path":"/sandbox/w1","branch":"deck/task","target":"main","head":"","target_oid":"","ahead":0,"behind":0,"locked":false,"changes":[],"session":null,"pr":null},"overlaps":[],"reason":"Overlaps incomplete. Some worktrees could not be checked."}}
 {"v":1,"id":"d7","cap":"0000000000000000000000000000000000000000000000000000000000000000","op":"config.get","args":{"projectId":"p1"}}
 {"v":1,"id":"d7","ok":true,"result":{"revision":0,"enabled":false,"config":null}}
+{"v":1,"id":"d8","cap":"00000000000000000000000000000000","op":"issue.approve","args":{"projectId":"p1","key":"approve","expectedRevision":2,"issueId":"I_1","number":1}}
+{"v":1,"id":"d8","ok":true,"result":{"workId":"w2","state":"queued"}}
+{"v":1,"id":"d9","cap":"00000000000000000000000000000000","op":"run","args":{"projectId":"p1","key":"reconcile1","trigger":"reconcile","dryRun":false}}
+{"v":1,"id":"f2","cap":"00000000000000000000000000000000","op":"model.analyze","args":{"projectId":"p1","key":"analysis:k","profileId":"agent","profileRevision":1,"purpose":"planning","schemaVersion":1,"input":"{\"untrustedIssue\":{\"issueId\":\"I_1\",\"title\":\"Repair title\",\"body\":\"\"},\"knownWork\":[]}"}}
+{"v":1,"id":"f2","ok":true,"result":{"analysisId":"a1","output":{"decision":"ask_user","summary":"Ambiguous title","instructions":[],"acceptance":[],"priority":1,"dependencies":[],"likelyPaths":[],"evidenceIds":["I_1"],"needsUser":true,"reason":"Which title?"}}}
+{"v":1,"id":"d9","ok":true,"result":{"runId":"r1","coalesced":false,"partial":false,"examined":0,"queued":0,"started":0,"blocked":1,"actions":[{"issueId":"I_1","number":1,"workId":"w2","reason":"attention","detail":"Which title?"}]}}
+{"v":1,"id":"d10","cap":"00000000000000000000000000000000","op":"work.resume","args":{"projectId":"p1","workId":"w2","key":"resume1","expectedState":"attention"}}
+{"v":1,"id":"d10","ok":true,"result":{"workId":"w2","state":"queued"}}

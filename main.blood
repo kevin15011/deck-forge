@@ -74,9 +74,10 @@ test "version identifies the program" {
     assert response("--version").starts_with("deck-forge ")
 }
 
-priv fn project_rules(opts: Options, common: str) -> Rules needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn project_rules(opts: Options, common: str, automatic: Option<Config> = .None) -> Rules needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     let file = "${opts.state}/${digest(common)[0..24]}.json"
     let project = project_settings(file)?
+    if automatic is .Some(c) { project.copy_ignored = c.copyPaths.clone() }
     let records = registrations(common)?
     let primary = branch_of(records[0])
     let requested = if opts.target.is_empty() { project.target.clone() } else { opts.target.clone() }
@@ -142,7 +143,7 @@ priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved:
     create(mut db, opts, common, rules, primary)?
 }
 
-priv fn run(opts: Options, measured: Option<Sample> = .None) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+priv fn project_root(opts: Options) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     let state = opts.state.clone()
     if !state.starts_with("/") || state.contains("/../") || state.contains("/./") || state.ends_with("/..") ||
         state.ends_with("/.") || state.contains("//") || state.ends_with("/") {
@@ -155,6 +156,12 @@ priv fn run(opts: Options, measured: Option<Sample> = .None) -> str needs { std.
         check_helpers(common, opts.until)?
         guard_location(state, common, registrations(common, opts.until)?)?
     }
+    common
+}
+
+priv fn run(opts: Options, measured: Option<Sample> = .None) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let common = project_root(opts)?
+    let state = opts.state.clone()
     let path = "$state/forge.db"
     if opts.rpc.is_empty() && !opts.id.is_empty() && !std.sys.Fs.exists(path)? { fail refused("State unavailable. Check --state-dir and work ID.") }
     let exists = std.sys.Fs.exists(state)?
@@ -182,8 +189,8 @@ priv fn run(opts: Options, measured: Option<Sample> = .None) -> str needs { std.
             let probe = bsqlite.Database.open(path)?
             defer bsqlite.Database.close(move probe)
             let version = scalar(probe.query("PRAGMA user_version")?)
-            if version > 4 || version < 0 { fail refused("Unknown schema. Check the Forge version.") }
-            if reading && version < 4 { return dispatch(mut probe, opts, common, resolved, true)? }
+            if version > 5 || version < 0 { fail refused("Unknown schema. Check the Forge version.") }
+            if reading && version < 5 { return dispatch(mut probe, opts, common, resolved, true)? }
         }
         let db = bsqlite.Database.open_rw(path)?
         defer bsqlite.Database.close(move db)

@@ -1,22 +1,27 @@
-#!/bin/sh
-set -eu
-cd "$(dirname "$0")/.."
-export PYTHONDONTWRITEBYTECODE=1
-export FORGE_TEST_BIN="$PWD/deck-forge"
-blood build --dev -o "$FORGE_TEST_BIN"
-# Two compiler processes at most. Independent suites overlap the CPU and protocol waits.
-python3 tests/recovery.py &
-recovery=$!
-python3 tests/cli.py &
-integration=$!
-python3 tests/rpc.py &
-rpc=$!
-python3 tests/github.py &
-github=$!
-result=0
-blood test || result=1
-wait "$github" || result=1
-wait "$rpc" || result=1
-wait "$integration" || result=1
-wait "$recovery" || result=1
-exit "$result"
+#!/usr/bin/env python3
+"""Overlap the two independent builds, then run suites as binaries become ready."""
+import concurrent.futures
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+os.chdir(Path(__file__).resolve().parents[1])
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+os.environ["FORGE_TEST_BIN"] = str(Path.cwd() / "deck-forge")
+
+import recovery
+
+
+with tempfile.TemporaryDirectory() as directory, concurrent.futures.ThreadPoolExecutor(6) as pool:
+    probe = pool.submit(recovery.instrument, Path(directory))
+    subprocess.run(["blood", "build", "--dev", "-o", os.environ["FORGE_TEST_BIN"]], check=True)
+    # Only the probe build can still be compiling alongside blood test.
+    checks = [pool.submit(subprocess.run, [sys.executable, f"tests/{suite}.py"], check=True)
+              for suite in ("workflow", "cli", "rpc", "github")]
+    checks.append(pool.submit(subprocess.run, ["blood", "test"], check=True))
+    recovery.run(probe.result())
+    for check in checks:
+        check.result()
