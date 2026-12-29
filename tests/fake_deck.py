@@ -30,6 +30,14 @@ class Deck:
         temp.write_text(json.dumps(self.data))
         temp.replace(self.file)
 
+    def create_issue(self, config, draft):
+        peer = Peer(self.f, self.binary, self.data["host"])
+        assert "issue.create" in peer.start()
+        assert peer.call("config.set", key="config", expectedRevision=0, config=config)["ok"]
+        reply = peer.call("issue.create", **draft)
+        peer.close()
+        return reply
+
     def interrupt(self, stopped=True):
         d = self.data
         d["stopped"] = stopped

@@ -31,9 +31,16 @@ and stops starting new effects for these tasks.
 
 ## GitHub issue queue
 
-The private RPC child can preview and queue issues on GitHub.com. Give the
+The private RPC child can create, preview and queue issues on GitHub.com. Give the
 launcher a trusted PATH containing the user's authenticated `gh` and its
 normal home or credential configuration. Manual worktrees need neither. Cleanup of a published worktree rechecks GitHub.
+
+An ordinary Deck session can [create an issue](protocol-v1.md#creating-an-issue)
+with `issue.create` once the project's GitHub settings are saved, even with
+automation off. Inspect possible duplicates first. If the reply is lost,
+retry with the same request ID, title and body. Forge adds a hidden recovery
+marker and leaves the issue unlabelled. To approve it for automation, an
+allowed account must apply the management label.
 
 Start with `config.get`, save the approved repository, label, user IDs and
 project settings with `config.set`, then preview `run` on a dry-run channel.
@@ -221,10 +228,10 @@ hidden index flags, special files or nesting above
 Use `--state-dir /absolute/private/path` or the default
 `${XDG_STATE_HOME:-~/.local/state}/deck2/deck-forge`. Use a physical path
 outside the repository, owned by you with mode 0700. Forge creates it if
-absent. It holds `forge.db` (SQLite schema 7, WAL, FULL), a writer lock and
+absent. It holds `forge.db` (SQLite schema 8, WAL, FULL), a writer lock and
 `worktrees/PROJECT_ID/WORK_ID`. After an interruption, the next normal run
 checks the Git registration and recorded identities. The first create, cleanup or
-automation write upgrades schemas 1 through 6 in transactional steps. Read commands and dry
+automation write upgrades schemas 1 through 7 in transactional steps. Read commands and dry
 runs leave the schema unchanged. Worktree commands never retry a previous
 creation. A temporary Git or filesystem error leaves the intent open for
 another observation. An interrupted copy requires inspection. A persistent

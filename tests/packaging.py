@@ -9,6 +9,8 @@ import unittest
 from unittest.mock import patch
 
 import cli
+import fake_deck
+import github
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import candidate
 
@@ -27,6 +29,15 @@ class Packaging(unittest.TestCase):
             self.assertEqual(candidate.pack(cli.BIN, platform, out).read_bytes(), original)
             with tarfile.open(path) as archive:
                 self.assertEqual(archive.extractfile("LICENSE").read(), (candidate.ROOT / "LICENSE").read_bytes())
+                binary = out / "deck-forge"
+                binary.write_bytes(archive.extractfile("deck-forge").read())
+                binary.chmod(0o755)
+            fixture = cli.Fixture(out)
+            github.install(fixture, out)
+            (out / "mode").write_text("normal")
+            deck = fake_deck.Deck(fixture, binary)
+            receipt = deck.create_issue(github.config, dict(requestId="packed", title="Test", body="Details"))
+            self.assertEqual(github.ok(receipt)["state"], "awaiting_approval")
             with self.assertRaisesRegex(ValueError, "architecture"):
                 candidate.pack(cli.BIN, other, out)
             with patch.object(candidate, "VERSION", "0.0.0"), self.assertRaisesRegex(ValueError, "version"):

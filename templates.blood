@@ -36,7 +36,7 @@ priv fn issue_reference(job: Job, closing: bool) -> str {
 
 priv fn valid_publication(s: str, job: Job, closing: bool) -> bool {
     let lower = std.text.ascii_lower_str(s)
-    if lower.contains("deck-forge:") || lower.contains("deck-forge&#") || !printable(s.replace("\n","")) { return false }
+    if lower.contains("deck-forge:v1:") || lower.contains("deck-forge&#") || !printable(s.replace("\n","")) { return false }
     let keyword = false
     let normalized = lower.replace("\n"," ").replace(":"," ").replace("("," ").replace("*"," ").replace("["," ").replace(">"," ")
     for word in normalized.split(" ") {

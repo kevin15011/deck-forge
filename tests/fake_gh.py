@@ -13,6 +13,35 @@ assert sys.argv[1:5] == ["api", "graphql", "--hostname", "github.com"]
 assert sys.argv[5:7] == ["-H", "X-Github-Next-Global-ID: 1"]
 if "--input" in sys.argv:
     request = json.load(sys.stdin)
+    if "createIssue(input:" in request["query"]:
+        mode = (home / "mode").read_text()
+        payload = request["variables"]["input"]
+        assert payload.keys() == {"repositoryId", "title", "body"} and payload["repositoryId"] == "R_repo"
+        assert request["query"].count("createIssue(") == 1
+        with (home / "posts").open("a") as log:
+            log.write("1")
+        if mode == "reject":
+            print("HTTP/2.0 422 Unprocessable Entity\r\n\r\n{}")
+            sys.exit(1)
+        if mode == "throttled":
+            print("HTTP/2.0 429 Too Many Requests\r\n\r\n{}")
+            sys.exit(1)
+        assert "--include" in sys.argv
+        print("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n")
+        if mode in ("denied", "limited"):
+            kind = "FORBIDDEN" if mode == "denied" else "RATE_LIMITED"
+            print(json.dumps(dict(data=dict(createIssue=None), errors=[dict(type=kind)])))
+            sys.exit(1)
+        node = dict(number=1, title=payload["title"], body=payload["body"], state="OPEN",
+                    repository=dict(id="R_repo"), author=dict(id="U_writer"),
+                    url="https://github.com/owner/repo/issues/1")
+        (home / "authored").write_text(json.dumps(node))
+        if mode == "kill":
+            os.kill(os.getppid(), signal.SIGKILL)
+        if mode in ("kill", "lost"):
+            sys.exit(1)
+        print(json.dumps(dict(data=dict(createIssue=dict(issue=node)))))
+        sys.exit()
     assert request["query"].count("createPullRequest(input:") == 1 and request["query"].count("mutation ") == 1
     payload = request["variables"]["input"]
     assert payload["repositoryId"] == payload["headRepositoryId"] == "R_repo"
@@ -66,7 +95,36 @@ if published and (home / "checks").exists():
     published[0]["headRefOid"] = (home / "origin/refs/heads" / published[0]["headRefName"]).read_text().strip()
 if mode == "merged":
     published[0]["state"] = "MERGED"
-if "ForgeTarget(" in query:
+if "ForgeDraft(" in query:
+    data["viewer"] = dict(id="U_writer")
+    other = dict(number=2, title="REPAIR parser", state="CLOSED", url="https://github.com/owner/repo/issues/2")
+    repo.update(activeIssues=page([]), closedIssues=page([other] if mode == "duplicate" else []),
+                recent=page([dict(other, createdAt="2026-01-01T00:00:00Z")]), hasIssuesEnabled=mode != "disabled")
+elif "ForgeFindDraft(" in query:
+    assert fields["since"] == "2026-01-01T00:00:00Z" and "states:[OPEN,CLOSED]" in query
+    if mode == "failed":
+        sys.exit(1)
+    node = json.loads((home / "authored").read_text())
+    if mode == "wrong-repo":
+        node["repository"]["id"] = "R_other"
+    if mode == "unmarked":
+        node["body"] = "edited"
+    if mode == "foreign":
+        node["author"]["id"] = "U_foreign"
+    if mode == "closed":
+        node["state"] = "CLOSED"
+    nodes = [] if mode == "missing" else [node]
+    if mode in ("ambiguous", "partial-body"):
+        other = dict(node, number=2, url="https://github.com/owner/repo/issues/2")
+        if mode == "partial-body":
+            del other["body"]
+        nodes.append(other)
+    if mode == "closed":
+        earlier = dict(node, number=2, body="Other work", url="https://github.com/owner/repo/issues/2")
+        repo["recent"] = page(nodes if after else [earlier], 2, None if after else "more")
+    else:
+        repo["recent"] = page(nodes, 2 if mode == "incomplete" else None)
+elif "ForgeTarget(" in query:
     repo.update(defaultBranchRef=dict(name="main"), ref=dict(target=dict(oid=(home / "base").read_text())))
     data["viewer"] = dict(id="U_owner")
 elif "ForgePulls(" in query:
@@ -164,6 +222,8 @@ elif "ForgeIssues(" in query:
     n = 2 if after else 1
     many = mode in ("multiple", "list_failed")
     repo["issues"] = page([dict(id=f"I_{n}", number=n)], 2 if many else 1, "more" if many and not after else None)
+    if (home / "authored").exists() and mode != "allowed":
+        repo["issues"] = page([])
     if mode == "progress":
         repo["issues"] = page([dict(id=f"I_{i}", number=i) for i in range(1, 8)])
     if mode == "legacy":

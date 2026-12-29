@@ -166,6 +166,7 @@ class Workflow:
 def schema_five(f):
     w = Workflow(f)
     with closing(sqlite3.connect(w.db)) as db, db:
+        db.execute("drop table authored")
         db.execute("drop table pending")
         db.execute("drop table decisions")
         db.execute("drop table delivery")
@@ -178,7 +179,7 @@ def schema_five(f):
         db.execute("pragma user_version=5")
     w.raw = True
     w.step()
-    assert rows(f,"pragma user_version") == [(7,)]
+    assert rows(f,"pragma user_version") == [(8,)]
     config = github.ok(w.peer.call("config.get"))
     assert not config["enabled"]
     check, = config["config"]["expectedChecks"]
@@ -192,6 +193,7 @@ def publish(f):
     w = Workflow(f, copy=True)
     # Preserve queued work through both migrations, with explicit re-enablement.
     with closing(sqlite3.connect(w.db)) as db, db:
+        db.execute("drop table authored")
         db.execute("drop table pending")
         db.execute("drop table decisions")
         db.execute("drop table delivery")
@@ -253,6 +255,7 @@ def schema_six(f):
     w.step()
     assert len(w.deck.data["turns"]) == 1
     with closing(sqlite3.connect(w.db)) as db, db:
+        db.execute("drop table authored")
         db.execute("drop table pending")
         db.execute("drop table decisions")
         db.execute("update workflow set failures=2,due=9223372036854775807 where command=''")
@@ -260,7 +263,7 @@ def schema_six(f):
     w.step()
     pending, = w.pending()["items"]
     assert pending["number"] == 2 and pending["decisionKind"] == "initial"
-    assert rows(f, "pragma user_version") == [(7,)]
+    assert rows(f, "pragma user_version") == [(8,)]
     assert len(w.deck.data["turns"]) == len(w.deck.data["sessions"]) == 1
     w.peer.close()
 

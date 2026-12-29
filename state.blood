@@ -39,7 +39,7 @@ priv fn upgrade_checks(raw: str) -> str fails { Problem } {
 
 priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
-    if version < 0 || version > 7 { fail refused("Unknown schema. Check the Forge version.") }
+    if version < 0 || version > 8 { fail refused("Unknown schema. Check the Forge version.") }
     if observe { return }
     let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?
     let mode = db.query("PRAGMA journal_mode")?
@@ -99,6 +99,9 @@ priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fa
         let _ = db.exec("BEGIN; CREATE TABLE pending(work_id TEXT PRIMARY KEY REFERENCES workflow(work_id), id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, revision INTEGER NOT NULL, fingerprint TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL)")?
         let _ = db.exec("CREATE TABLE decisions(id TEXT PRIMARY KEY,work_id TEXT NOT NULL,payload TEXT NOT NULL,receipt TEXT NOT NULL)")?
         let _ = db.exec("UPDATE workflow SET failures=0,due=0 WHERE plan='' AND command='' AND work_id IN (SELECT id FROM work_items WHERE state='queued'); UPDATE workflow SET due=0 WHERE work_id IN (SELECT work_id FROM delivery WHERE findings!='' AND fix_proposal=''); PRAGMA user_version=7; COMMIT")?
+    }
+    if version < 8 {
+        let _ = db.exec("BEGIN; CREATE TABLE authored(project TEXT NOT NULL, request TEXT NOT NULL, repository TEXT NOT NULL, payload TEXT NOT NULL, actor TEXT NOT NULL, marker TEXT UNIQUE NOT NULL, since TEXT NOT NULL, subject TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', PRIMARY KEY(project,request)); CREATE INDEX authored_subject ON authored(repository,subject); PRAGMA user_version=8; COMMIT")?
     }
 }
 

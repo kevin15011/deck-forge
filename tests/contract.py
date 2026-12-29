@@ -27,6 +27,9 @@ def validate(value, rule):
         if set(value) == {"state"}:
             return validate(value, "QueuePreview")
         validate(value, "QueuedReceipt" if value["state"] == "queued" else "WorktreeReceipt")
+    elif rule == "Authored|Duplicates|UnknownIssue":
+        validate(value, dict(awaiting_approval="Authored", possible_duplicate="Duplicates",
+                             unknown="UnknownIssue")[value["state"]])
     elif rule == "Instructions|Reason":
         validate(value, "Instructions" if value["action"] in ("start", "fix") else "Reason")
     elif rule == "inode":

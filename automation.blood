@@ -89,7 +89,7 @@ priv struct ReleaseWork {
 }
 
 priv struct Automation {
-    decision: str = "", view: str = "",
+    draft: Option<IssueDraft> = .None, decision: str = "", view: str = "",
     release: Option<ReleaseWork> = .None,
     title: str = "", reconcile: bool = false, issue: str = "", number: i64 = 0, mentions: Vec<str> = [],
     last: i64 = 0, resume: i64 = 0, reason: str = "", binding: str, env: Vec<str>, expected: i64 = 0, enabled: bool = false, config: str = ""
@@ -99,6 +99,13 @@ priv fn automation_args(ch: Channel, msg: Incoming, mut opts: Options) -> Automa
     let a = Automation { binding: digest("${digest(ch.host)}:${digest(ch.project)}"), env: ch.gh_env.clone() }
     let project = ""
     let payload = ""
+    if msg.op == "issue.create" {
+        let draft: IssueDraft = std.json.decode(msg.args)?
+        if ch.mode != "work" || ch.dry || draft.projectId != ch.project { fail wire_error("UNAUTHORIZED") }
+        validate_draft(draft, ch.cap)?
+        a.draft = .Some(draft)
+        return a
+    }
     if one_of(msg.op,"work.list work.context work.decide") {
         a.reconcile = true
         if msg.op == "work.list" {
@@ -192,7 +199,7 @@ priv struct Snapshot { policy: i64 = 0, manual: bool = false, last: i64 = 0, rev
 
 priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: str, binding: str) -> Snapshot needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
-    if version < 0 || version > 7 { fail wire_error("STORAGE") }
+    if version < 0 || version > 8 { fail wire_error("STORAGE") }
     if version >= 3 && !opts.key.is_empty() && (!opts.dry || opts.rpc == "work.create") {
         let replay = replay_receipt(mut db, opts)?
         if !replay.is_empty() { return Snapshot { replay } }
@@ -292,6 +299,11 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
             }
         }
         before = automation_snapshot(mut db, scoped, project, a.binding)?
+    }
+    if a.draft is .Some(draft) {
+        if before.config == "null" { fail wire_error("NOT_FOUND") }
+        let c: Config = std.json.decode(before.config) catch { _ => fail wire_error("STORAGE") }
+        return author_issue(opts, common, original, a, c, draft)?
     }
     if !before.replay.is_empty() { return before.replay.clone() }
     if opts.rpc == "config.get" {

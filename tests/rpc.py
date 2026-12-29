@@ -295,6 +295,7 @@ def budget(f, probe):
 
 def upgrade(f):
     f.create()
+    ledger.rows(f, "drop table authored")
     ledger.rows(f, "drop table pending")
     ledger.rows(f, "drop table decisions")
     ledger.rows(f, "drop table workflow")
@@ -307,7 +308,7 @@ def upgrade(f):
     replay_peer.start()
     assert replay_peer.call("work.create", **create)["ok"]
     replay_peer.close()
-    assert ledger.rows(f, "pragma user_version") == [(7,)]
+    assert ledger.rows(f, "pragma user_version") == [(8,)]
     assert len(f.cli("list")) == 2
 
 

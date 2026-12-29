@@ -27,6 +27,7 @@ priv struct Issue {
 }
 @derive(std.Json)
 priv struct Repository {
+    activeIssues: Option<DraftPage> = .None, closedIssues: Option<DraftPage> = .None, recent: Option<DraftPage> = .None, hasIssuesEnabled: bool = true,
     id: str, owner: Entity, label: Option<Entity> = .None, issues: Option<IssueList> = .None,
     ref: Option<TargetRef> = .None, defaultBranchRef: Option<BranchName> = .None,
     matches: Option<PullPage> = .None, actor: str = "", known: Option<Pull> = .None,
