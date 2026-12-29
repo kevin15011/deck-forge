@@ -16,15 +16,17 @@ Requirement IDs refer to `specs/`. A slice is done when its acceptance passes on
 - [x] 5. GitHub eligibility and duplicate prevention (GH-01, GH-02). Depends on 3, 4
 - [x] 6. Visible-session workflow against the fake (AI-01). Depends on 2, 3, 4, 5
 - [x] 7a. Publication up to an observable PR: fresh base, commit ownership, pre-push verification, push, PR creation, lifecycle and cleanup (PR-03, RC-01). Depends on 6
-- [ ] 7b. Evidence, correction and readiness (PR-01, PR-02). Depends on 7a
-- [ ] 8. Two-platform release candidate and dry-run (DEV-01). Depends on 7b and a macOS runner
+- [x] 7b. Evidence, correction and readiness (PR-01, PR-02). Depends on 7a
+- [ ] 7c. Contract corrections required by Deck: `design.md` section 14. Depends on 7b
+- [ ] 7d. Tasks entered by hand in Deck follow the same path to an open PR. Depends on 7c
+- [ ] 8. Two-platform release candidate and dry-run (DEV-01). Depends on 7c and a macOS runner
 
-## Deck repository (blocked until the version containing PR #48 is released)
+## Deck repository
 
-Use a new worktree from updated `main`, and revalidate the cited Deck source first.
+Deck v2.6.0 contains PR #48 and was revalidated at `e4fb93b2`. The detailed plan is `openspec/changes/deck-forge-integration/` on Deck's `feat/forge-integration` branch, which splits these items into separate PRs.
 
 - [ ] 9. Host-side profiles and private bridge. Depends on 4
-- [ ] 10. Derived worktree sessions with restricted policy (SEC-01, RC-02, RC-03)
+- [ ] 10. Derived worktree sessions with restricted policy (SEC-01, RC-02, RC-03). Depends on 7c
 - [ ] 11. Tool-free coordinator model access (AI-01)
 - [ ] 12. Experimental settings entry and scheduling (UI-01)
 - [ ] 13. End-to-end acceptance in a sandbox repository

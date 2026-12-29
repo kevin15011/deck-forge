@@ -641,7 +641,7 @@ Use named, read-only GraphQL queries with variables and the existing authenticat
 
 Read both the exact PR head and applicable test merge commit. GitHub documents that required checks may be evaluated against a test merge commit, and that a status and a check sharing a required name may both need to succeed in [Troubleshooting required status checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
 
-Use 100-node pages. Require cursor progress, consistent totals, unique IDs and complete nested pagination. Reject partial GraphQL errors and missing fields required to determine policy. Keep existing five-second, 4 MiB per-call limits. Limit a PR observation to 30 calls, 60 seconds and 16 MiB aggregate decoded evidence. Limit each connection to 1,000 nodes. Exceeding a bound produces incomplete evidence and a visible reason. Never infer success from a truncated response.
+Use 100-node pages. Require cursor progress, consistent totals, unique IDs and complete nested pagination. Check annotations have no node ID and can repeat, so only their count is verified. Reject partial GraphQL errors and missing fields required to determine policy. Keep existing five-second, 4 MiB per-call limits. Limit a PR observation to 30 calls, 60 seconds and 16 MiB aggregate decoded evidence. Limit each connection to 1,000 nodes. Exceeding a bound produces incomplete evidence and a visible reason. Never infer success from a truncated response.
 
 Read the PR identity and head again after pagination. Discard the observation on change.
 
@@ -1033,3 +1033,18 @@ Use pure transition/property tests for uniqueness, authorization and permitted s
 For security-sensitive boundaries, repeat the targeted recovery and authorization checks independently on the final candidate. Include actual process termination and restart alongside mocked failures.
 
 The later Deck integration should follow `AGENTS.md` and `.github/workflows/ci.yml`, including focused host tests during development, frontend typechecking and tests, the required build and `cargo test --locked -p deck2` before handoff, and the applicable browser and platform checks. Preserve the shared Cargo layout and release candidate.
+
+## 14. Contract corrections from Deck v2.6.0
+
+Adopted 2026-12-29, after revalidating Deck at `e4fb93b2`. The runtime code cited in section 1 did not change. Where sections 4 or 9 differ, this section wins. Protocol v1 is unreleased, so slice 7c edits it in place.
+
+| Change | Reason |
+|---|---|
+| `operation.get` takes `{key, operation}`, with `operation` as `session.create` or `session.send`. The answer must repeat it. | A key alone does not say which operation is absent. |
+| `hostId` identifies one continuous Deck operation store. Deck changes it after a restore, a rollback or a loss. The existing rule applies: Forge does not look up or repeat an uncertain attempt under another host. The work needs attention. | The previous host UUID survives a database restore, so a missing record could look like proof of absence. |
+| `session.create` adds `rootIdentity` and `commonIdentity`: the inode identities Forge recorded for the worktree and the common Git directory. Device numbers are excluded because they can change between mounts. Deck compares them with its own observation. | The path, branch and base do not prove that the folder is the one Forge created. |
+| `contractRevision` is an effective revision. It advances with assignments, approval mode, generation, grants or policy, and never returns to an earlier value. | Deck's assignment revision does not change with the approval mode. |
+| A replayed `model.analyze` returns its recorded result. Without one, Deck may call the model again only after the earlier process is proven stopped. The first recorded result wins. | An analysis has no external effect, so repeating it costs only usage. |
+| `operation.get` answers `unknown`, never `absent`, when Deck removed the session or cannot prove absence. | Removing a session deletes Deck's ordinary receipts. |
+
+Slice 7d makes `work.create` accept `openPr: true`. The task then uses the same planning, session, publication, evidence and correction path as an issue, with the user's text as its source and no issue reference in the PR. Creating it is an explicit request, so it does not depend on issue scanning being enabled. It still needs a saved configuration and the user's publication consent for that project. `openPr: false` keeps creating only a worktree.
