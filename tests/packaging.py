@@ -25,6 +25,8 @@ class Packaging(unittest.TestCase):
             record = candidate.inspect_archive(path, platform)
             self.assertEqual(record["executable"], candidate.fingerprint(cli.BIN.read_bytes()))
             self.assertEqual(candidate.pack(cli.BIN, platform, out).read_bytes(), original)
+            with tarfile.open(path) as archive:
+                self.assertEqual(archive.extractfile("LICENSE").read(), (candidate.ROOT / "LICENSE").read_bytes())
             with self.assertRaisesRegex(ValueError, "architecture"):
                 candidate.pack(cli.BIN, other, out)
             with patch.object(candidate, "VERSION", "0.0.0"), self.assertRaisesRegex(ValueError, "version"):

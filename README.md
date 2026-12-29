@@ -149,8 +149,9 @@ damage. Anyone replacing the archive could also replace its checksum.
 Deck must pin each approved size and digest independently in its signed
 release. A matching `v<version>` tag prepares a draft for human publication.
 
-The archive carries Blood 0.0.25's MIT license, third-party notices and
-Unicode license under `notices/blood/`. These apply to upstream code.
+deck-forge is under the [MIT license](LICENSE), which the archive includes. It
+also carries Blood 0.0.25's MIT license, third-party notices and Unicode
+license under `notices/blood/`. These apply to upstream code.
 `package.lock` pins [bsqlite](https://github.com/anomalyco/blood/tree/427981f4d5a53da52eaa1f70b75170bd23c2de46/pkg/bsqlite),
 a pure Blood implementation of the SQLite format. On Linux, `nm` on a
 `--release --symbols` build shows Blood runtime, bsqlite and

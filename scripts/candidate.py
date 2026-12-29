@@ -16,7 +16,7 @@ VERSION = re.search(r'version: "([0-9]+\.[0-9]+\.[0-9]+)"', PACKAGE)[1]
 BLOOD = re.search(r'toolchain: "([0-9.]+)"', PACKAGE)[1]
 PLATFORMS = ("linux-x64", "darwin-arm64")
 NOTICES = ("LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt")
-MEMBERS = ["deck-forge", *("notices/blood/" + name for name in NOTICES)]
+MEMBERS = ["deck-forge", "LICENSE", *("notices/blood/" + name for name in NOTICES)]
 
 
 def output(*args):
@@ -65,7 +65,7 @@ def pack(binary, platform, out):
     if output("blood", "--version").split()[1] != BLOOD:
         raise ValueError("wrong Blood version")
     toolchain = Path(shutil.which("blood")).resolve().parent
-    inputs = [data, *((toolchain / name).read_bytes() for name in NOTICES)]
+    inputs = [data, (ROOT / "LICENSE").read_bytes(), *((toolchain / name).read_bytes() for name in NOTICES)]
     requirements = runtime(binary, platform)
     out.mkdir(parents=True, exist_ok=True)
     path = out / filename(platform)
