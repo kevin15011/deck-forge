@@ -122,7 +122,7 @@ sys.exit(code)
                     if !std.sys.Fs.exists("${opts.state}/short-scan")? { let _ = git(common, ["boundary"])? }
                     enqueue(mut db, Request"""))
     source.write_text(source.read_text().replace("        result\n    })?", """
-        if one_of(opts.rpc, "work.create work.release") && std.sys.Fs.exists("${opts.state}/kill-after-commit")? { let _ = git(common, ["boundary"])? }
+        if one_of(opts.rpc, "work.create work.release host.rebind") && std.sys.Fs.exists("${opts.state}/kill-after-commit")? { let _ = git(common, ["boundary"])? }
         result
     })?"""))
     # Advance the observation clock to its deadline after two issue reads. Start past the normal ten seconds.

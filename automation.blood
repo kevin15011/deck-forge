@@ -67,6 +67,9 @@ priv fn validate_config(c: Config) fails { Problem } {
 priv struct GetConfig { projectId: str }
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
+priv struct Rebind { projectId: str, key: str, previousHostId: str = "" }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
 priv struct SetConfig { projectId: str, key: str, expectedRevision: i64, config: Config }
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
@@ -92,11 +95,11 @@ priv struct Automation {
     draft: Option<IssueDraft> = .None, decision: str = "", view: str = "",
     release: Option<ReleaseWork> = .None,
     title: str = "", reconcile: bool = false, issue: str = "", number: i64 = 0, mentions: Vec<str> = [],
-    last: i64 = 0, resume: i64 = 0, reason: str = "", binding: str, env: Vec<str>, expected: i64 = 0, enabled: bool = false, config: str = ""
+    last: i64 = 0, resume: i64 = 0, reason: str = "", binding: str, scope: str = "", host: str = "", previous: str = "", env: Vec<str>, expected: i64 = 0, enabled: bool = false, config: str = ""
 }
 
 priv fn automation_args(ch: Channel, msg: Incoming, mut opts: Options) -> Automation fails { Problem, std.json.Bad } {
-    let a = Automation { binding: digest("${digest(ch.host)}:${digest(ch.project)}"), env: ch.gh_env.clone() }
+    let a = Automation { scope: ch.project.clone(), host: digest(ch.host), binding: digest("${digest(ch.host)}:${digest(ch.project)}"), env: ch.gh_env.clone() }
     let project = ""
     let payload = ""
     if msg.op == "issue.create" {
@@ -135,6 +138,15 @@ priv fn automation_args(ch: Channel, msg: Incoming, mut opts: Options) -> Automa
     if msg.op == "config.get" {
         let args: GetConfig = std.json.decode(msg.args)?
         project = args.projectId.clone()
+    } else if msg.op == "host.rebind" {
+        let args: Rebind = std.json.decode(msg.args)?
+        if !args.previousHostId.is_empty() {
+            if !opaque(args.previousHostId) { fail wire_error("INVALID") }
+            a.previous = digest(args.previousHostId)
+        }
+        project = args.projectId.clone()
+        opts.key = args.key.clone()
+        payload = std.json.encode(args)
     } else if msg.op == "config.set" {
         let args: SetConfig = std.json.decode(msg.args)?
         validate_config(args.config)?
@@ -195,9 +207,14 @@ priv fn automation_args(ch: Channel, msg: Incoming, mut opts: Options) -> Automa
     a
 }
 
-priv struct Snapshot { policy: i64 = 0, manual: bool = false, last: i64 = 0, revision: i64 = 0, enabled: bool = false, config: str = "null", replay: str = "" }
+priv struct Snapshot { changed: bool = false, prior: str = "", policy: i64 = 0, manual: bool = false, last: i64 = 0, revision: i64 = 0, enabled: bool = false, config: str = "null", replay: str = "" }
 
-priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: str, binding: str) -> Snapshot needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+priv fn host_binding(host_digest: str, project_id: str, inode: str) -> str {
+    let prior = digest("$host_digest:${digest(project_id)}")
+    digest("$prior:$inode")
+}
+
+priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: str, binding: str, inode: str = "") -> Snapshot needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
     if version < 0 || version > 8 { fail wire_error("STORAGE") }
     if version >= 3 && !opts.key.is_empty() && (!opts.dry || opts.rpc == "work.create") {
@@ -208,7 +225,28 @@ priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: st
     let rows = db.query_params("SELECT binding,revision,enabled,config,policy,last_issue FROM automation WHERE project=?", [value(project)])?
     if rows.is_empty() { return Snapshot {} }
     let vals = rows.rows[0].vals
-    if field(vals[0])? != binding { fail wire_error("UNAUTHORIZED") }
+    // New rows keep a host-independent project/inode proof alongside the
+    // original digest. A legacy digest still authenticates its original host.
+    let parts = field(vals[0])?.split(":")
+    let prior = parts[parts.len()-1].clone()
+    let changed = prior != binding
+    if changed {
+        if inode.is_empty() || !one_of(opts.rpc,"config.get host.rebind work.release") { fail wire_error("UNAUTHORIZED") }
+        let .Some(a) = opts.automation else { fail wire_error("UNAUTHORIZED") }
+        let scope = digest("${digest(a.scope)}:$inode")
+        if parts.len() == 1 {
+            // Pre-upgrade rows need independent evidence of the previous host.
+            let verified = !a.previous.is_empty() && prior == host_binding(a.previous,a.scope,inode)
+            if !verified && version >= 6 {
+                let hosts = db.query_params("SELECT DISTINCT d.session_host FROM delivery d JOIN work_items w ON w.id=d.work_id WHERE w.project_id=? AND d.session_host!=''",[value(project)])?
+                for row in hosts.rows {
+                    if prior == host_binding(field(row.vals[0])?,a.scope,inode) { verified = true }
+                }
+            }
+            if !verified { fail wire_error("UNAUTHORIZED") }
+        } else if parts.len() != 2 || parts[0] != scope { fail wire_error("UNAUTHORIZED") }
+        if opts.rpc == "config.get" { fail Problem { code: 3, wire: "UNAUTHORIZED", message: "deck_host_changed" } }
+    }
     let .Int(revision) = vals[1] else { fail wire_error("STORAGE") }
     let .Int(enabled) = vals[2] else { fail wire_error("STORAGE") }
     let .Int(policy) = vals[4] else { fail wire_error("STORAGE") }
@@ -216,7 +254,7 @@ priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: st
     let manual = false
     if version >= 6 {
         let saved: Config = std.json.decode(config) catch { _ => fail wire_error("STORAGE") }
-        manual = saved.manualPublication
+        manual = policy > 0 && saved.manualPublication
     }
     let preview_scan = opts.dry && opts.rpc == "run" && opts.automation is .Some(request) && !request.reconcile
     if one_of(opts.rpc, "run issue.approve work.resume work.create") && !preview_scan && (enabled == 1 || manual) && policy != opts.revision {
@@ -224,7 +262,7 @@ priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: st
         fail wire_error("STALE")
     }
     let .Int(last) = vals[5] else { fail wire_error("STORAGE") }
-    Snapshot { policy, manual, last, revision, enabled: version >= 6 && enabled == 1, config: if version < 6 { upgrade_checks(config)? } else { config.clone() } }
+    Snapshot { changed, prior, policy, manual, last, revision, enabled: version >= 6 && enabled == 1, config: if version < 6 { upgrade_checks(config)? } else { config.clone() } }
 }
 
 @derive(std.Json)
@@ -278,6 +316,7 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
     let a = request.clone()
     let scoped = opts.clone()
     let original = identity(common)?
+    a.scope = digest("${digest(a.scope)}:$original")
     a.binding = digest("${a.binding}:$original")
     scoped.payload = digest("$project:${a.binding}:${opts.payload}")
     let path = "${opts.state}/forge.db"
@@ -286,19 +325,11 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
         let db = bsqlite.Database.open(path)?
         defer bsqlite.Database.close(move db)
         prepare(mut db, true)?
-        if a.release is .Some(r) {
-            // A local release survives a Deck store change. Verify the original
-            // host/project binding without granting the replacement access.
+        if opts.rpc == "work.release" {
+            // Releases are local and replayable on either host.
             scoped.payload = digest("$project:$original:${opts.payload}")
-            if scalar(db.query("PRAGMA user_version")?) >= 6 {
-                let hosts = db.query_params("SELECT session_host FROM delivery WHERE work_id=? AND session_host!=''", [value(r.workId)])?
-                if !hosts.is_empty() {
-                    let prior = digest("${field(hosts.rows[0].vals[0])?}:${digest(r.projectId)}")
-                    a.binding = digest("$prior:$original")
-                }
-            }
         }
-        before = automation_snapshot(mut db, scoped, project, a.binding)?
+        before = automation_snapshot(mut db, scoped, project, a.binding, original)?
     }
     if a.draft is .Some(draft) {
         if before.config == "null" { fail wire_error("NOT_FOUND") }
@@ -309,7 +340,9 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
     if opts.rpc == "config.get" {
         return "{\"revision\":${before.revision},\"enabled\":${before.enabled},\"config\":${before.config}}"
     }
-    if opts.rpc == "work.create" {
+    if opts.rpc == "host.rebind" {
+        a.expected = before.revision
+    } else if opts.rpc == "work.create" {
         if before.config == "null" { fail wire_error("NOT_FOUND") }
         if !before.manual { fail wire_error("APPROVAL_REQUIRED") }
         a.expected = before.revision
@@ -322,7 +355,7 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
     let c: Config = std.json.decode(a.config) catch { _ => fail wire_error("STORAGE") }
     if opts.rpc == "enabled.set" {
         // A scan toggle cannot grant manual publication under a new policy.
-        if c.manualPublication && before.policy != opts.revision && a.enabled { fail wire_error("STALE") }
+        if c.manualPublication && before.policy > 0 && before.policy != opts.revision && a.enabled { fail wire_error("STALE") }
         a.config = std.json.encode(c)
     }
     let actions: Vec<Action> = []
@@ -388,7 +421,7 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
     if opts.dry {
         let db = bsqlite.Database.open(path)?
         defer bsqlite.Database.close(move db)
-        return apply_scan(mut db, scoped, a, common, c, actions)?
+        return apply_scan(mut db, scoped, a, common, original, c, actions)?
     }
     if !connected() || std.sync.wait_clock_ns() >= opts.until { fail wire_error("UNSAFE") }
     if !std.sys.Fs.exists(opts.state)? { private_dir(opts.state, opts.until)? }
@@ -399,21 +432,42 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
         db.set_clock_wall_ns(std.sys.Clock.wall().ns)
         prepare(mut db, false)?
         let _ = db.exec("BEGIN")?
-        let result = apply_scan(mut db, scoped, a, common, c, actions)?
+        let result = apply_scan(mut db, scoped, a, common, original, c, actions)?
         if !connected() || std.sync.wait_clock_ns() >= opts.until { fail wire_error("UNSAFE") }
         let _ = db.exec("COMMIT") catch { _ => fail wire_error("UNKNOWN_OUTCOME") }
         result
     })?
 }
 
-priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, common: str, c: Config, actions: Vec<Action>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, common: str, original: str, c: Config, actions: Vec<Action>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let project = digest(common)
-    let current = automation_snapshot(mut db, opts, project, a.binding)?
+    let current = automation_snapshot(mut db, opts, project, a.binding, original)?
     if !current.replay.is_empty() { return current.replay.clone() }
     if current.revision != a.expected { fail wire_error("STALE") }
     let id = nonce()?
     let result = ""
-    if a.release is .Some(r) {
+    if opts.rpc == "host.rebind" {
+        let revision = current.revision
+        let enabled = current.enabled
+        if current.changed {
+            revision += 1
+            enabled = false
+            // Policy revisions start at one. Zero preserves the saved manual
+            // preference without granting publication on the replacement host.
+            let _ = db.exec_params("UPDATE automation SET binding=?,revision=?,enabled=0,policy=0 WHERE project=?",
+                [value("${a.scope}:${a.binding}"),.Int(revision),value(project)])?
+            let _ = db.exec_params("UPDATE authored SET payload=?||':'||payload WHERE project=? AND length(payload)=64",
+                [value(current.prior),value(project)])?
+            // Sessions predating delivery have no host stamp. Keep them
+            // distinguishable from same-host sessions across future rotations.
+            let _ = db.exec_params("UPDATE delivery SET session_host='legacy' WHERE session_host='' AND work_id IN (SELECT w.id FROM work_items w JOIN attempts t ON t.work_id=w.id WHERE w.project_id=? AND t.kind LIKE 'session.%')",[value(project)])?
+            // A cleared, proven-absent creation can leave a delivery row.
+            // Only outstanding or confirmed session attempts belong to the old host.
+            let pending = db.query_params("SELECT w.id FROM work_items w JOIN delivery d ON d.work_id=w.id WHERE w.project_id=? AND d.session_host!=? AND EXISTS(SELECT 1 FROM attempts t WHERE t.work_id=w.id AND t.kind LIKE 'session.%' AND t.outcome IN ('unknown','confirmed')) AND w.state IN ('queued','preparing','workspace_ready','session_ready','working','fixing','publishing','monitoring','ready','fix_queued')",[value(project),value(a.host)])?
+            for row in pending.rows { advance(mut db,field(row.vals[0])?,.Attention,"deck_host_changed")? }
+        }
+        result = "{\"revision\":$revision,\"enabled\":$enabled,\"config\":${current.config}}"
+    } else if a.release is .Some(r) {
         if !r.noSessionRunning { fail wire_error("INVALID") }
         if r.expectedState != "attention" { fail wire_error("STALE") }
         id = r.workId.clone()
@@ -501,7 +555,7 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
         ensure_project(mut db, project)?
         let _ = db.exec_params("UPDATE projects SET capacity=? WHERE id=?", [.Int(c.capacity), value(project)])?
         let policy = if opts.rpc == "enabled.set" && !a.enabled && c.manualPublication { current.policy } else { opts.revision }
-        let _ = db.exec_params("INSERT OR REPLACE INTO automation(project,binding,revision,enabled,config,policy) VALUES(?,?,?,?,?,?)", [value(project), value(a.binding),
+        let _ = db.exec_params("INSERT OR REPLACE INTO automation(project,binding,revision,enabled,config,policy) VALUES(?,?,?,?,?,?)", [value(project), value("${a.scope}:${a.binding}"),
             .Int(revision), .Int(if a.enabled { 1 } else { 0 }), value(a.config), .Int(policy)])?
         if !a.enabled { bind_issues(mut db, project, revision, c, false, c.manualPublication && policy == opts.revision)? }
         result = if opts.rpc == "config.set" { "{\"revision\":$revision,\"config\":${a.config},\"warnings\":[]}" }

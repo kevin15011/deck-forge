@@ -176,6 +176,15 @@ priv fn run(options_in: Options, measured: Option<Sample> = .None) -> str needs 
     if exists { private_dir(state, opts.until)? }
     if opts.command == "cleanup" && std.sys.Fs.exists(path)? { opts.pull = cleanup_observation(path,opts,common)? }
     if opts.automation is .Some(request) {
+        if opts.rpc == "host.rebind" && exists {
+            // Never move authority under an active driver or issue submission.
+            let project = digest(common)
+            return std.sys.Fs.with_lock("$state/reconcile-$project.lock",.ExclusiveNonBlocking,|| -> str {
+                std.sys.Fs.with_lock("$state/author-$project.lock",.ExclusiveNonBlocking,|| -> str {
+                    automate(opts, common, request)?
+                })?
+            })?
+        }
         return automate(opts, common, request)?
     }
     let resolved: Option<Rules> = if opts.rpc.is_empty() && (opts.command == "create" || opts.command == "conventions") {

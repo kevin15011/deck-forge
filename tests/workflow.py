@@ -62,10 +62,13 @@ class Workflow:
         marker.unlink()
         self.peer = self.connect()
 
-    def changed_host(self):
+    def replace_host(self):
         self.peer.close()
-        self.deck.data["host"] = "replacement"
+        self.deck = Deck(self.f, self.binary, reset=True)
         self.peer = self.connect()
+
+    def changed_host(self):
+        self.replace_host()
         calls = self.deck.calls.copy()
         github.error(self.peer.call("run", key="replacement", trigger="reconcile", dryRun=False), "UNAUTHORIZED")
         assert self.deck.calls == calls
@@ -115,6 +118,7 @@ class Workflow:
             self.step()
             self.raw = False
         p = self.peer
+        p.refresh()
         self.n += 1
         p.seq += 1
         if op == "run":
@@ -327,6 +331,60 @@ def release_args(w, reason):
     assert held["operationKey"] == operation and held["reason"] == reason
     return dict(workId=work, operationKey=operation, expectedState="attention", expectedRevision=held["revision"],
                 noSessionRunning=True, key="release")
+
+
+def rebind_held(f):
+    w = Workflow(f, manualPublication=True)
+    w.step()
+    w.step()
+    w.step(lose="session.create")
+    github.ok(w.peer.call("work.create", **manual))
+    before = rows(f, "select id,record from worktrees")
+    assert before
+    w.replace_host()
+    w.crash_after_commit("host.rebind", key="move")
+    result = github.ok(w.peer.call("host.rebind", key="move"))
+    assert result["revision"] == 3 and not result["enabled"] and result["config"]["manualPublication"]
+    github.error(w.peer.call("work.create", **dict(manual, key="other")), "APPROVAL_REQUIRED")
+    w.step()
+    assert not w.deck.calls
+    held = release_args(w, "deck_host_changed")
+    github.ok(w.peer.call("enabled.set", key="again", expectedRevision=3, enabled=True))
+    w.step()
+    assert not w.deck.calls
+    assert rows(f, "select id,record from worktrees") == before
+    assert sorted(w.state()) == [("attention", 1), ("queued", 0)]
+    github.error(w.peer.call("work.release", **held), "STALE")
+    github.ok(w.peer.call("work.release", **release_args(w, "deck_host_changed")))
+    w.step()
+    assert sorted(w.state()) == [("detached", 0), ("preparing", 1)]
+    w.peer.close()
+
+
+def rebind_waiting(f):
+    rebind_running(f, waiting=True)
+
+
+def rebind_running(f, waiting=False):
+    w = Workflow(f)
+    for _ in range(3):
+        w.step()
+    assert w.state() == [("working", 1)]
+    if waiting:
+        w.deck.data.update(phase="waiting_approval")
+        w.step()
+        assert w.state() == [("waiting_user", 1)]
+    # Legacy settings can still be verified from the recorded session host.
+    w.change("update automation set binding=substr(binding,instr(binding,':')+1)")
+    w.replace_host()
+    assert w.peer.call("config.get")["error"]["message"] == "deck_host_changed"
+    github.ok(w.peer.call("host.rebind", key="move"))
+    github.ok(w.peer.call("enabled.set", key="again", expectedRevision=3, enabled=True))
+    w.change("update workflow set due=0")
+    result = w.step()
+    assert w.state() == [("waiting_user" if waiting else "attention", 1)] and not w.deck.calls
+    assert "nextWakeAt" not in result and result["actions"][0]["detail"] == "deck_host_changed"
+    w.peer.close()
 
 
 def changed_create(f):
@@ -864,7 +922,7 @@ def mixed_capacity(f):
     w.peer.close()
 
 
-corrections = [manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, race_decision, lost_reply, changed_create, changed_turn, unknown_operation, schema_five, schema_six, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
+corrections = [rebind_waiting, rebind_running, rebind_held, manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, race_decision, lost_reply, changed_create, changed_turn, unknown_operation, schema_five, schema_six, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
                toggle_queued, unreadable, pending_changes, changed_before, known_work]
 
 

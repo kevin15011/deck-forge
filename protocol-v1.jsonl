@@ -1,5 +1,5 @@
 {"v":1,"id":"d1","op":"hello","args":{"min":1,"max":1,"nonce":"n1","cap":"00000000000000000000000000000000","scope":{"project":"p1","mode":"work","revision":1},"hostId":"h1","dryRun":false}}
-{"v":1,"id":"d1","ok":true,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["config.get","config.set","enabled.set","run","status","work.inspect","work.create","cleanup.plan","cleanup.apply","issue.create","issue.approve","work.resume","work.release","work.list","work.context","work.decide"]}}
+{"v":1,"id":"d1","ok":true,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["config.get","host.rebind","config.set","enabled.set","run","status","work.inspect","work.create","cleanup.plan","cleanup.apply","issue.create","issue.approve","work.resume","work.release","work.list","work.context","work.decide"]}}
 {"v":1,"id":"f1","cap":"00000000000000000000000000000000","op":"operation.get","args":{"key":"turn:w:initial","operation":"session.send"}}
 {"v":1,"id":"d2","cap":"00000000000000000000000000000000","op":"work.inspect","args":{"projectId":"p1","workId":"w"}}
 {"v":1,"id":"d2","ok":false,"error":{"code":"NOT_FOUND","message":"NOT_FOUND","outcome":"not_applied","retryable":false}}
@@ -40,3 +40,7 @@
 {"v":1,"id":"d911","ok":true,"result":{"state":"unknown"}}
 {"v":1,"id":"d912","cap":"00000000000000000000000000000000","op":"issue.create","args":{"projectId":"p1","requestId":"parser","title":"Repair parser","body":"Handle empty input","differentIssues":[2]}}
 {"v":1,"id":"d912","ok":true,"result":{"state":"awaiting_approval","number":3,"title":"Repair parser","url":"https://github.com/owner/repo/issues/3"}}
+{"v":1,"id":"d913","cap":"00000000000000000000000000000000","op":"config.get","args":{"projectId":"p1"}}
+{"v":1,"id":"d913","ok":false,"error":{"code":"UNAUTHORIZED","message":"deck_host_changed","retryable":false,"outcome":"not_applied"}}
+{"v":1,"id":"d914","cap":"00000000000000000000000000000000","op":"host.rebind","args":{"projectId":"p1","key":"move1"}}
+{"v":1,"id":"d914","ok":true,"result":{"revision":3,"enabled":false,"config":{"owner":"owner","repository":"repo","repositoryId":"R_repo","ownerId":"U_owner","ownerType":"User","label":"managed","labelId":"LA_label","target":"main","profileId":"dev","profileRevision":1,"reviewers":[]}}}

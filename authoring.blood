@@ -134,7 +134,8 @@ priv fn draft_answer(answer: str) -> str fails { Problem } {
 priv fn author_issue(opts: Options, common: str, original: str, a: Automation, c: Config, d: IssueDraft) -> str needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let path = "${opts.state}/forge.db"
     let project = digest(common)
-    let payload = digest("${a.binding}:${digest(d.title)}:${digest(d.body)}")
+    let content = "${digest(d.title)}:${digest(d.body)}"
+    let payload = digest("${a.binding}:$content")
     let writer = "${opts.state}/writer.lock"
     // Serialize submissions without taking the long reconciliation lock.
     std.sys.Fs.with_lock("${opts.state}/author-$project.lock", .ExclusiveNonBlocking, || -> str {
@@ -147,7 +148,10 @@ priv fn author_issue(opts: Options, common: str, original: str, a: Automation, c
                 let rows = db.query_params("SELECT payload,repository,actor,marker,since,result FROM authored WHERE project=? AND request=?", [value(project),value(d.requestId)])?
                 if !rows.is_empty() {
                     let v = rows.rows[0].vals
-                    if field(v[0])? != payload || field(v[1])? != c.repositoryId { fail wire_error("CONFLICT") }
+                    // Rebinding preserves the salt for requests from the old host.
+                    let parts = field(v[0])?.split(":")
+                    let expected = if parts.len() == 2 { digest("${parts[0]}:$content") } else { payload.clone() }
+                    if parts[parts.len()-1] != expected || field(v[1])? != c.repositoryId { fail wire_error("CONFLICT") }
                     let answer = field(v[5])?
                     if !answer.is_empty() { return draft_answer(answer)? }
                     prior = .Some(DraftIntent { actor: field(v[2])?, marker: field(v[3])?, since: field(v[4])? })

@@ -1,6 +1,7 @@
 """Exercise issue authoring through real RPC children with offline GitHub."""
 import fcntl
 import json
+import shutil
 
 import cli
 from github import config, error, install, ok, scan, start
@@ -23,12 +24,92 @@ def create(peer, **changes):
     return peer.call("issue.create", **dict(args, **changes))
 
 
+def rebind(f):
+    peer = start(f)
+    error(peer.call("host.rebind", key="empty"), "NOT_FOUND")
+    peer.close()
+    peer = setup(f)
+    ok(peer.call("enabled.set", key="on", expectedRevision=1, enabled=True))
+    saved = ok(peer.call("config.get"))
+    assert ok(peer.call("host.rebind", key="same")) == saved
+    receipt = ok(create(peer))
+    peer.close()
+    peer = Peer(f, host="replacement")
+    assert "host.rebind" in peer.start()
+    denied = peer.call("config.get")
+    error(denied, "UNAUTHORIZED")
+    assert denied["error"]["message"] == "deck_host_changed"
+    result = ok(peer.call("host.rebind", key="move"))
+    assert result == dict(saved, revision=3, enabled=False) == ok(peer.call("config.get"))
+    assert ok(create(peer)) == receipt
+    error(create(peer, title="Changed"), "CONFLICT")
+    assert (f.repo.parent / "posts").read_text() == "1"
+    error(peer.call("enabled.set", key="stale", expectedRevision=2, enabled=True), "STALE")
+    ok(peer.call("config.set", key="edit", expectedRevision=3, config=config))
+    ok(peer.call("enabled.set", key="again", expectedRevision=4, enabled=True))
+    assert ok(peer.call("host.rebind", key="move")) == result
+    assert ok(peer.call("config.get"))["enabled"]
+    peer.close()
+
+
+def wrong_scope(f):
+    setup(f).close()
+    for dry, mode in ((True, "work"), (False, "read")):
+        peer = Peer(f, host="new", dry=dry)
+        peer.hello["args"]["scope"]["mode"] = mode
+        assert "host.rebind" not in peer.start()
+        error(peer.call("host.rebind", key="change"), "UNAUTHORIZED")
+        peer.close()
+    peer = Peer(f, host="new")
+    peer.start()
+    error(peer.call("host.rebind", key="change", projectId="other"), "UNAUTHORIZED")
+    other = Peer(f, host="new", project="other")
+    other.start()
+    denied = other.call("config.get", projectId="other")
+    error(denied, "UNAUTHORIZED")
+    assert denied["error"]["message"] != "deck_host_changed"
+    error(other.call("host.rebind", key="change", projectId="other"), "UNAUTHORIZED")
+    other.close()
+    original = f.repo
+    f.repo = original.rename(original.parent / "other")
+    other = Peer(f, host="new")
+    other.start()
+    error(other.call("host.rebind", key="change"), "NOT_FOUND")
+    other.close()
+    f.repo.rename(original)
+    f.repo = original
+    git = original / ".git"
+    shutil.copytree(git.rename(original.parent / "old-git"), git)
+    denied = peer.call("config.get")
+    error(denied, "UNAUTHORIZED")
+    assert denied["error"]["message"] != "deck_host_changed"
+    error(peer.call("host.rebind", key="change"), "UNAUTHORIZED")
+    assert rows(f, "select revision from automation") == [(1,)]
+    peer.close()
+
+
+def legacy(f):
+    peer = setup(f)
+    receipt = ok(create(peer))
+    peer.close()
+    binding = rows(f, "select binding from automation")[0][0].split(":")[-1]
+    rows(f, f"update automation set binding='{binding}'")
+    peer = Peer(f, host="new")
+    peer.start()
+    error(peer.call("host.rebind", key="move", previousHostId="wrong"), "UNAUTHORIZED")
+    ok(peer.call("host.rebind", key="move", previousHostId="h1"))
+    assert ok(create(peer)) == receipt
+    peer.close()
+
+
 def uncertain(f):
     peer = setup(f, "lost")
     assert ok(create(peer)) == dict(state="unknown")
     peer.close()
     root = f.repo.parent
-    peer = start(f)
+    peer = Peer(f, host="new")
+    peer.start()
+    ok(peer.call("host.rebind", key="again"))
     error(create(peer, body="Other"), "CONFLICT")
     for mode in ("missing", "wrong-repo", "unmarked", "partial-body", "ambiguous", "foreign", "replaced", "incomplete", "failed"):
         (root / "mode").write_text(mode)
@@ -140,5 +221,5 @@ def crash(f):
 
 
 if __name__ == "__main__":
-    for case in (uncertain, duplicate, conflict, forged, approval, rejected, crash):
+    for case in (rebind, wrong_scope, legacy, uncertain, duplicate, conflict, forged, approval, rejected, crash):
         cli.run(case)

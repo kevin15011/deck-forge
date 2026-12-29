@@ -59,7 +59,7 @@ priv fn options(ch: Channel, msg: Incoming) -> Options fails { std.json.Bad, Pro
         opts.key = a.key.clone()
         opts.payload = digest(std.json.encode(a))
         project = a.projectId.clone()
-    } else if one_of(msg.op, "config.get config.set enabled.set run issue.create issue.approve work.resume work.release work.list work.context work.decide") {
+    } else if one_of(msg.op, "config.get host.rebind config.set enabled.set run issue.create issue.approve work.resume work.release work.list work.context work.decide") {
         opts.automation = .Some(automation_args(ch, msg, mut opts)?)
         return opts
     } else { fail wire_error("UNSUPPORTED") }
@@ -84,7 +84,7 @@ priv fn local_failure(mut db: bsqlite.Database, opts: Options, code: str) -> Pro
 }
 
 priv fn rejection(id: str, code: str, detail: str = "") -> str {
-    let message = if detail == "legacy_id" { "legacy_id" } else { code.clone() }
+    let message = if one_of(detail,"legacy_id deck_host_changed") { detail.clone() } else { code.clone() }
     let retry = if code == "BUSY" { "true,\"retryAfterMs\":250" } else if code == "GITHUB_UNAVAILABLE" { "true" } else { "false" }
     let outcome = if code == "UNKNOWN_OUTCOME" { "unknown" } else { "not_applied" }
     "{\"v\":1,\"id\":${std.json.encode(id)},\"ok\":false,\"error\":{\"code\":\"$code\",\"message\":\"$message\",\"retryable\":$retry,\"outcome\":\"$outcome\"}}"

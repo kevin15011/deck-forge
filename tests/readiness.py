@@ -217,6 +217,11 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         if case == "evidence-host":
             w.step(lose="session.send")
             w.changed_host()
+            saved = github.ok(w.peer.call("host.rebind", key="rebind"))
+            github.ok(w.peer.call("enabled.set", key="restart", expectedRevision=saved["revision"], enabled=True))
+            w.step()
+            assert not w.deck.calls and path.exists()
+            assert github.ok(w.peer.call("work.inspect", workId=work))["pr"]["id"] == "PR_1"
             assert rows(f, "select corrections from delivery") == [(0,)]
             return
         if case == "evidence-lower":

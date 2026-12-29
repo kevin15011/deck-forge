@@ -62,6 +62,12 @@ same decision ID and arguments to recover the receipt.
 Follow `nextWakeAt` until work settles. Only automation `copyPaths` authorizes
 unattended copying.
 
+After a Deck store replacement, `config.get` can report `UNAUTHORIZED` with
+message `deck_host_changed`. Use [`host.rebind`](protocol-v1.md#rebinding-a-changed-host)
+to recover the saved settings. Scans and manual publication stay off until
+settings are saved or scanning is enabled again. Existing sessions remain
+on the old host.
+
 If Deck changes operation stores or cannot establish what happened to a
 session request, Forge holds the work in attention with `deck_host_changed`
 or `operation_unknown`. Inspect the session in Deck before intervening.

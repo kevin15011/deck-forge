@@ -50,6 +50,24 @@ Send `issue.create` on a non-dry work channel for a project with saved GitHub se
 
 Schema 8 adds a separate issue creation table. Before sending, Forge commits the project and repository binding, request ID, actor, content digest, title digest, lookup time and marker. It stores the receipt after verification. Changing title, body or repository for a committed request returns CONFLICT. Reviewed numbers do not change the content identity. Invalid arguments return INVALID. Missing GitHub configuration returns NOT_FOUND. Scope violations and recognized authentication failures return UNAUTHORIZED. Changed repository or owner identity returns STALE. Incomplete preflight reads return retryable GITHUB_UNAVAILABLE. Disabled issues or a definite GitHub refusal, including a rate limit, return GITHUB_REJECTED. A rejected submission replays that error. Correct the cause and use a new ID after definite rejection. The project authoring lock is independent of reconciliation. BUSY before submission is retryable with the same ID after 250 ms. Standard storage and local safety errors apply.
 
+### Rebinding a changed host
+
+After Deck rotates its operation store, `config.get` returns `UNAUTHORIZED` with `error.message` equal to `deck_host_changed` only when Forge can verify the same project ID, canonical Git common directory path and inode. Other authentication errors do not signal a host change.
+
+Send `host.rebind` with `{projectId, key}` on a non-dry work channel. The target is the hello host. No prior revision or further confirmation is required. Forge returns the same `{revision, enabled, config}` as `config.get`. A different host advances the revision once, preserves settings and disables scans and manual publication. Review the returned settings. Use the returned revision for `config.set` or `enabled.set`. Saving settings grants the configured manual permission. Enabling scans also restores that permission. Disabling scans alone cannot restore it. Stale writers receive `STALE`.
+
+A fresh key on the current host leaves the revision and permissions unchanged. Retry a lost reply with the same key and arguments for the original snapshot, even after later edits. A conflicting key returns `CONFLICT`. An active driver, author or writer can return `BUSY`. An unconfigured path returns `NOT_FOUND`. A different project or replaced directory cannot take over the row.
+
+| Work at rotation | After rebind and re-enablement |
+| --- | --- |
+| Queued or preparing without a session request | Keep the plan and any worktree. Normal configuration and eligibility checks apply before continuing. |
+| Unknown session creation or turn | Hold in attention with `deck_host_changed` or preserve `operation_unknown`. Keep the reservation. Never query or replay the request on the new host. Use `work.inspect` again for the current release revision. |
+| Known session, including working, waiting, publication and PR monitoring | Keep `waiting_user` paused in place and hold other active work in attention. Preserve worktrees, branches, PR records and existing holds. No session observation, automatic continuation or correction on the new host. A possibly running session keeps its slot. |
+| Terminal or detached | Keep the recorded state. |
+| Issued or uncertain `issue.create` | Retry the original request ID and content. Forge replays the receipt or reconciles the original marker even while disabled. |
+
+Schema 8 keeps its table layout. Settings writes store a separate project and inode digest alongside the host binding. On rotation Forge preserves the original digest salt for existing authored requests. For a legacy row with only the combined digest, Forge needs a matching recorded session host or the optional opaque `previousHostId` in `host.rebind` to reconstruct and verify the binding. Without either proof, the error remains generic `UNAUTHORIZED`. A settings write from the still-authorized original host upgrades the binding.
+
 ### Releasing held work
 
 For issue or manual work in attention with `operation_unknown` or `deck_host_changed`, `work.inspect` includes `heldRequest` with `operationKey`, `reason` and the current configuration `revision`. Verify independently that no session is still running. If uncertain, leave the hold in place. Forge never times it out or contacts Deck to stop a session.

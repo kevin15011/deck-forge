@@ -14,15 +14,17 @@ import ledger
 
 
 class Peer:
-    def __init__(self, f, binary=cli.BIN, host="h1", dry=False, env=None):
+    def __init__(self, f, binary=cli.BIN, host="h1", dry=False, env=None, project="p1"):
+        self.launch = dict(f=f, binary=binary, host=host, dry=dry, env=env, project=project)
+        self.used = time.monotonic()
         self.cap = secrets.token_hex(32)
         self.p = subprocess.Popen([binary, "rpc", "--state-dir", f.state,
-                                   "--project-id", "p1", "--project", f.repo],
+                                   "--project-id", project, "--project", f.repo],
                                   stdin=-1, stdout=-1, stderr=-1, start_new_session=True,
                                   env={"PATH": f.env["PATH"], "HOME": f.env["HOME"], **(env or {})})
         self.hello = dict(v=1, id="d1", op="hello", args=dict(
             min=1, max=1, nonce="n1", cap=self.cap, hostId=host,
-            scope=dict(project="p1", mode="work", revision=1), dryRun=dry))
+            scope=dict(project=project, mode="work", revision=1), dryRun=dry))
         self.seq = 1
 
     def send(self, frame):
@@ -42,7 +44,20 @@ class Peer:
             code = self.p.wait(timeout=5)
             raise AssertionError(("connection closed", round(time.monotonic()-start, 2), code, self.p.stderr.read(256)))
         assert data.endswith(b"\n"), data[:20]
+        self.used = time.monotonic()
         return json.loads(data)
+
+    # Forge closes a connection that stays idle for ten seconds. A slow disk
+    # can use that up between two calls, so reconnect as Deck would.
+    def refresh(self):
+        if time.monotonic() - self.used < 5:
+            return
+        self.p.kill()
+        self.p.communicate()
+        hello = self.hello["args"]
+        Peer.__init__(self, **self.launch)
+        self.hello["args"] = dict(hello, cap=self.cap)
+        self.start()
 
     def start(self):
         contract.frame(self.hello)
@@ -56,6 +71,7 @@ class Peer:
         return frame["result"]["features"]
 
     def call(self, op, **args):
+        self.refresh()
         self.seq += 1
         request = dict(v=1, id=f"d{self.seq}", cap=self.cap, op=op,
                        args={"projectId": "p1", **args})
