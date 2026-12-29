@@ -256,3 +256,15 @@ Forge SHALL never approve or merge a PR.
 - **GIVEN** a worktree whose effective hooks directory has a pre-push hook
 - **WHEN** publication is verified and the project has not approved skipping it
 - **THEN** Forge neither runs the hook nor pushes, and asks the user
+
+### Requirement: Release of held work
+Forge SHALL release work held by an unconfirmed session request only when the user names that request and confirms that no session is running. It SHALL record the request as abandoned and SHALL never repeat it.
+
+#### Scenario: Confirmed release
+- **GIVEN** work held with `operation_unknown` or `deck_host_changed`
+- **WHEN** the user releases it with that confirmation
+- **THEN** its slot is freed, the work is detached and its checkout, branch, history and issue association remain
+
+#### Scenario: Outdated or incomplete request
+- **WHEN** the confirmation is missing, the state changed or another attempt is unsettled
+- **THEN** nothing changes and the slot stays reserved

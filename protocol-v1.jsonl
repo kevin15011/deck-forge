@@ -1,5 +1,5 @@
 {"v":1,"id":"d1","op":"hello","args":{"min":1,"max":1,"nonce":"n1","cap":"00000000000000000000000000000000","scope":{"project":"p1","mode":"work","revision":1},"hostId":"h1","dryRun":false}}
-{"v":1,"id":"d1","ok":true,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["config.get","config.set","enabled.set","run","status","work.inspect","work.create","cleanup.plan","cleanup.apply","issue.approve","work.resume"]}}
+{"v":1,"id":"d1","ok":true,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["config.get","config.set","enabled.set","run","status","work.inspect","work.create","cleanup.plan","cleanup.apply","issue.approve","work.resume","work.release"]}}
 {"v":1,"id":"f1","cap":"00000000000000000000000000000000","op":"operation.get","args":{"key":"turn:w:initial","operation":"session.send"}}
 {"v":1,"id":"d2","cap":"00000000000000000000000000000000","op":"work.inspect","args":{"projectId":"p1","workId":"w"}}
 {"v":1,"id":"d2","ok":false,"error":{"code":"NOT_FOUND","message":"NOT_FOUND","outcome":"not_applied","retryable":false}}
@@ -24,3 +24,5 @@
 {"v":1,"id":"d10","ok":true,"result":{"workId":"w2","state":"queued"}}
 {"v":1,"id":"d11","cap":"00000000000000000000000000000000","op":"work.create","args":{"projectId":"p1","title":"Repair title","task":"Correct the heading","key":"typed1","openPr":true,"dryRun":false}}
 {"v":1,"id":"d11","ok":true,"result":{"workId":"w3","state":"queued"}}
+{"v":1,"id":"d12","cap":"00000000000000000000000000000000","op":"work.release","args":{"projectId":"p1","workId":"w4","operationKey":"session:w4","expectedState":"attention","expectedRevision":2,"noSessionRunning":true,"key":"release1"}}
+{"v":1,"id":"d12","ok":true,"result":{"workId":"w4","state":"detached"}}

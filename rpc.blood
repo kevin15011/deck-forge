@@ -58,7 +58,7 @@ priv fn options(ch: Channel, msg: Incoming) -> Options fails { std.json.Bad, Pro
         opts.key = a.key.clone()
         opts.payload = digest(std.json.encode(a))
         project = a.projectId.clone()
-    } else if one_of(msg.op, "config.get config.set enabled.set run issue.approve work.resume") {
+    } else if one_of(msg.op, "config.get config.set enabled.set run issue.approve work.resume work.release") {
         opts.automation = .Some(automation_args(ch, msg, mut opts)?)
         return opts
     } else { fail wire_error("UNSUPPORTED") }
@@ -232,7 +232,13 @@ priv fn serve_local(mut db: bsqlite.Database, opts: Options, common: str, observ
             ",\"reason\":\"Overlaps incomplete. Some worktrees could not be checked.\""
         } else { "" }
         let session = ""
+        let hold = ""
         if scalar(db.query("PRAGMA user_version")?) >= 5 {
+            let held = db.query_params("SELECT a.operation_key,w.reason,c.revision FROM work_items w JOIN attempts a ON a.work_id=w.id JOIN automation c ON c.project=w.project_id WHERE w.id=? AND w.state='attention' AND w.reason IN ('operation_unknown','deck_host_changed') AND a.kind IN ('session.create','session.send') AND a.outcome='unknown'", [value(item.id)])?
+            if !held.is_empty() {
+                let row = held.rows[0].vals
+                hold.push(",\"heldRequest\":{\"operationKey\":${std.json.encode(field(row[0])?)},\"reason\":${std.json.encode(field(row[1])?)},\"revision\":${integer(row[2])?}}")
+            }
             if reason.is_empty() {
                 let deferred = db.query_params("SELECT w.reason FROM workflow f JOIN work_items w ON w.id=f.work_id WHERE w.id=? AND (f.deferrals>0 OR f.git_reads>0 OR w.state='attention')", [value(item.id)])?
                 if !deferred.is_empty() {
@@ -252,7 +258,7 @@ priv fn serve_local(mut db: bsqlite.Database, opts: Options, common: str, observ
             }
         }
         session.push(inspection(mut db,item.id)?)
-        return "{\"worktree\":${std.json.encode(requested)},\"overlaps\":${std.json.encode(matches)}$session$reason}"
+        return "{\"worktree\":${std.json.encode(requested)},\"overlaps\":${std.json.encode(matches)}$session$hold$reason}"
     }
     if !opts.plan && opts.observed != item.observed { fail refused("UNSAFE") }
     let result = cleanup(mut db, item, opts)?

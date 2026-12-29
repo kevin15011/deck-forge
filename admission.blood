@@ -11,7 +11,7 @@ priv fn journal(ch: Channel, a: Admission, receipt: str = "", recovering: bool =
         defer bsqlite.Database.close(move db)
         prepare(mut db, false)?
         let expected = digest("${std.json.encode(ch.host)}:${std.json.encode(ch.project)}:${ch.revision}:${a.args}")
-        let rows = db.query_params("SELECT expected,receipt,kind,work_id FROM attempts WHERE operation_key=?", [value(a.key)])?
+        let rows = db.query_params("SELECT expected,receipt,kind,work_id,outcome FROM attempts WHERE operation_key=?", [value(a.key)])?
         let now = std.sys.Clock.wall().ns
         let fix = a.kind == "session.send" && a.key.starts_with("turn:${a.work}:fix:")
         if rows.is_empty() {
@@ -45,6 +45,7 @@ priv fn journal(ch: Channel, a: Admission, receipt: str = "", recovering: bool =
             return (true, "")
         }
         let row = rows.rows[0].vals
+        if field(row[4])? == "abandoned" { fail wire_error("STALE") }
         if fix && !recovering && receipt.is_empty() { fail refused("no_progress") }
         if (!recovering && field(row[0])? != expected) || field(row[2])? != a.kind || field(row[3])? != a.work { fail refused("CONFLICT") }
         let prior = field(row[1])?

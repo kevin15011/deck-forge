@@ -82,7 +82,14 @@ priv struct ApproveIssue { projectId: str, key: str, expectedRevision: i64, issu
 @std.Json(deny_unknown_fields: true)
 priv struct ResumeWork { projectId: str, key: str, workId: str, expectedState: str, expectedRevision: i64, observedDigest: str = "" }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ReleaseWork {
+    projectId: str, key: str, workId: str, operationKey: str, expectedState: str, expectedRevision: i64, noSessionRunning: bool
+}
+
 priv struct Automation {
+    release: Option<ReleaseWork> = .None,
     title: str = "", reconcile: bool = false, issue: str = "", number: i64 = 0, mentions: Vec<str> = [],
     last: i64 = 0, resume: i64 = 0, reason: str = "", binding: str, env: Vec<str>, expected: i64 = 0, enabled: bool = false, config: str = ""
 }
@@ -119,6 +126,14 @@ priv fn automation_args(ch: Channel, msg: Incoming, mut opts: Options) -> Automa
         opts.key = args.key.clone()
         project = args.projectId.clone()
         payload = std.json.encode(args)
+    } else if msg.op == "work.release" {
+        let args: ReleaseWork = std.json.decode(msg.args)?
+        if !opaque(args.workId) || !opaque(args.operationKey) || args.expectedRevision < 1 { fail wire_error("INVALID") }
+        a.expected = args.expectedRevision
+        opts.key = args.key.clone()
+        project = args.projectId.clone()
+        payload = std.json.encode(args)
+        a.release = .Some(args)
     } else if msg.op == "work.resume" {
         let args: ResumeWork = std.json.decode(msg.args)?
         if !opaque(args.workId) || args.expectedRevision < 1 || (!args.observedDigest.is_empty() && args.observedDigest.len() != 64) { fail wire_error("INVALID") }
@@ -237,6 +252,18 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
         let db = bsqlite.Database.open(path)?
         defer bsqlite.Database.close(move db)
         prepare(mut db, true)?
+        if a.release is .Some(r) {
+            // A local release survives a Deck store change. Verify the original
+            // host/project binding without granting the replacement access.
+            scoped.payload = digest("$project:$original:${opts.payload}")
+            if scalar(db.query("PRAGMA user_version")?) >= 6 {
+                let hosts = db.query_params("SELECT session_host FROM delivery WHERE work_id=? AND session_host!=''", [value(r.workId)])?
+                if !hosts.is_empty() {
+                    let prior = digest("${field(hosts.rows[0].vals[0])?}:${digest(r.projectId)}")
+                    a.binding = digest("$prior:$original")
+                }
+            }
+        }
         before = automation_snapshot(mut db, scoped, project, a.binding)?
     }
     if !before.replay.is_empty() { return before.replay.clone() }
@@ -347,7 +374,20 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
     if current.revision != a.expected { fail wire_error("STALE") }
     let id = nonce()?
     let result = ""
-    if opts.rpc == "work.create" {
+    if a.release is .Some(r) {
+        if !r.noSessionRunning { fail wire_error("INVALID") }
+        if r.expectedState != "attention" { fail wire_error("STALE") }
+        id = r.workId.clone()
+        // Detaching stops observation. Never strand another unresolved effect.
+        if db.exec_params("UPDATE attempts SET outcome='abandoned',finished=? WHERE work_id=? AND operation_key=? AND kind IN ('session.create','session.send') AND outcome='unknown' AND EXISTS(SELECT 1 FROM work_items WHERE id=? AND project_id=? AND state='attention' AND reason IN ('operation_unknown','deck_host_changed')) AND NOT EXISTS(SELECT 1 FROM attempts WHERE work_id=? AND operation_key!=? AND outcome IN ('intent','unknown','held'))",
+            [.Int(std.sys.Clock.wall().ns),value(id),value(r.operationKey),value(id),value(project),value(id),value(r.operationKey)])? != 1 {
+            fail wire_error("STALE")
+        }
+        let _ = db.exec_params("UPDATE workflow SET stopped=1 WHERE work_id=?", [value(id)])?
+        advance(mut db, id, .Detached, "operation_abandoned")?
+        settle(mut db, id)?
+        result = "{\"workId\":${std.json.encode(id)},\"state\":\"detached\"}"
+    } else if opts.rpc == "work.create" {
         if !current.manual || current.config != a.config { fail wire_error("STALE") }
         let text = std.json.encode(ManualText { workId: id.clone(), title: a.title.clone(), body: opts.task.clone() })
         enqueue(mut db, Request { id: id.clone(), project: project.clone(), source: "task:$id" }, std.sys.Clock.wall().ns)?

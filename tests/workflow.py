@@ -47,6 +47,18 @@ class Workflow:
         p.start()
         return p
 
+    def crash_after_commit(self, op, **args):
+        marker = self.f.state / "kill-after-commit"
+        marker.touch()
+        try:
+            self.peer.call(op, **args)
+        except AssertionError:
+            assert self.peer.p.wait(timeout=5) == -9
+        else:
+            raise AssertionError("expected crash after commit")
+        marker.unlink()
+        self.peer = self.connect()
+
     def changed_host(self):
         self.peer.close()
         self.deck.data["host"] = "replacement"
@@ -163,7 +175,11 @@ def publish(f):
     assert len(w.deck.data["receipts"]) == 1
     assert w.step()["started"] == 1
     w.step(lose="session.create")
+    work, key = rows(f, "select work_id,operation_key from attempts where outcome='unknown'")[0]
     w.step(lose="session.send")
+    # A normal lookup settled creation. Its key cannot release the new send.
+    github.error(w.peer.call("work.release", workId=work, operationKey=key, expectedState="attention",
+                             expectedRevision=3, noSessionRunning=True, key="late"), "STALE")
     assert w.state() == [("session_ready", 1)]
     work, = w.deck.data["sessions"]
     github.error(w.peer.call("cleanup.plan", workId=work), "UNSAFE")
@@ -229,26 +245,51 @@ def replaced_tree(f):
     w.peer.close()
 
 
+def release_args(w, reason):
+    work, operation = rows(w.f, "select work_id,operation_key from attempts where outcome='unknown'")[0]
+    held = github.ok(w.peer.call("work.inspect", workId=work))["heldRequest"]
+    assert held["operationKey"] == operation and held["reason"] == reason
+    return dict(workId=work, operationKey=operation, expectedState="attention", expectedRevision=held["revision"],
+                noSessionRunning=True, key="release")
+
+
 def changed_create(f):
     w = Workflow(f)
     w.step()
     w.step()
     w.step(lose="session.create")
     w.changed_host()
+    args = release_args(w, "deck_host_changed")
+    github.ok(w.peer.call("work.release", **args))
+    assert w.state() == [("detached", 0)]
+    github.error(w.peer.call("config.get"), "UNAUTHORIZED")
     w.peer.close()
 
 
 def changed_turn(f):
-    w = Workflow(f)
+    w = Workflow(f, scan=False, manualPublication=True)
+    github.ok(w.peer.call("work.create", **manual))
+    host = w.deck.data["host"]
     w.step()
     w.step()
     w.step(lose="session.send")
     w.changed_host()
+    args = release_args(w, "deck_host_changed")
+    calls = w.deck.calls.copy()
+    result = github.ok(w.peer.call("work.release", **args))
+    assert w.state() == [("detached", 0)]
+    w.peer.close()
+    w.deck.data["host"] = host
+    w.peer = w.connect()
+    assert github.ok(w.peer.call("work.release", **args)) == result
+    w.step()
+    assert w.deck.calls == calls
+    github.ok(w.peer.call("cleanup.plan", workId=args["workId"]))
     w.peer.close()
 
 
 def unknown_operation(f):
-    w = Workflow(f)
+    w = Workflow(f, manualPublication=True)
     w.step()
     w.step()
     w.step(lose="session.create")
@@ -268,6 +309,46 @@ def unknown_operation(f):
     assert rows(f, "select reason from work_items") == [("operation_unknown",)]
     w.step()
     assert w.deck.calls.count("operation.get") == 2 and w.deck.calls.count("session.create") == 1
+    args = release_args(w, "operation_unknown")
+    work = args["workId"]
+    github.error(w.peer.call("work.resume", key="resume", workId=work, expectedState="attention",
+                             expectedRevision=2), "STALE")
+    github.error(w.peer.call("cleanup.plan", workId=work), "UNSAFE")
+    github.ok(w.peer.call("work.create", **manual))
+    for _ in range(3):
+        w.step()
+    assert w.state() == [("attention", 1), ("queued", 0)], w.state()
+    for change in [dict(operationKey="wrong"), dict(expectedState="working"), dict(expectedRevision=1)]:
+        github.error(w.peer.call("work.release", **(args | change)), "STALE")
+    github.error(w.peer.call("work.release", **(args | dict(noSessionRunning=False))), "INVALID")
+    github.error(w.peer.call("work.release", **{k: v for k, v in args.items() if k != "noSessionRunning"}), "INVALID")
+    w.change("""insert into attempts(operation_key,work_id,kind,expected,outcome,started)
+                select 'push',work_id,'git.push','','intent',0 from attempts where outcome='unknown'""")
+    github.error(w.peer.call("work.release", **args), "STALE")
+    assert w.state() == [("attention", 1), ("queued", 0)]
+    w.change("update attempts set outcome='confirmed' where operation_key='push'")
+    github.ok(w.peer.call("enabled.set", key="disable", enabled=False, expectedRevision=2))
+    github.error(w.peer.call("work.release", **args), "STALE")
+    args = release_args(w, "operation_unknown")
+    w.crash_after_commit("work.release", **args)
+    assert w.state() == [("detached", 0), ("queued", 0)]
+    assert rows(f, "select outcome,finished is not null from attempts where kind='session.create'") == [("abandoned", 1)]
+    assert github.ok(w.peer.call("work.release", **args)) == dict(workId=work, state="detached")
+    github.error(w.peer.call("work.release", **(args | dict(operationKey="other"))), "CONFLICT")
+    github.error(w.peer.call("work.release", **(args | dict(key="again"))), "STALE")
+    info = github.ok(w.peer.call("work.inspect", workId=work))
+    assert "heldRequest" not in info and Path(info["worktree"]["path"]).is_dir()
+    github.ok(w.peer.call("enabled.set", key="enable-again", enabled=True, expectedRevision=3))
+    assert w.step()["started"] == 1
+    assert w.state() == [("detached", 0), ("preparing", 1)]
+    assert w.deck.calls.count("operation.get") == 2 and w.deck.calls.count("session.create") == 1
+    (Path(info["worktree"]["path"]) / "a").write_text("retain until confirmed")
+    plan = github.ok(w.peer.call("cleanup.plan", workId=work))
+    cleanup = dict(key="clean", planId=plan["planId"], observedDigest=plan["observedDigest"])
+    github.error(w.peer.call("cleanup.apply", **cleanup), "UNSAFE")
+    github.ok(w.peer.call("cleanup.apply", **cleanup, confirmation=plan["risks"][0]["discard"]))
+    assert github.ok(github.scan(w.peer, "rescan"))["queued"] == 0
+    assert rows(f, "select work_id from issues where issue is not null") == [(work,)]
     w.peer.close()
 
 
@@ -620,17 +701,8 @@ def manual_creation(f):
     config = github.ok(p.call("config.get"))["config"]
     config["manualPublication"] = True
     github.ok(p.call("config.set", config=config, expectedRevision=1, key="grant"))
-    # Kill after commit before transmission and replay on a new channel.
-    marker = f.state / "kill-create"
-    marker.touch()
-    try:
-        p.call("work.create", **manual)
-    except AssertionError:
-        assert p.p.wait(timeout=5) == -9
-    else:
-        raise AssertionError("expected crash")
-    marker.unlink()
-    w.peer = p = w.connect()
+    w.crash_after_commit("work.create", **manual)
+    p = w.peer
     saved, = rows(f, "select result from rpc_receipts where key='manual'")
     task = github.ok(p.call("work.create", **manual))
     assert task == json.loads(saved[0]) and task["state"] == "queued"

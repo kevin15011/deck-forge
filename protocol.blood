@@ -132,7 +132,7 @@ priv fn handshake(mut ch: Channel) needs { std.os.Libc, std.sys.Stdio, std.sys.C
     ch.dry = h.dryRun
     let features = if ch.mode == "read" { "[\"config.get\",\"status\",\"work.inspect\"]" } else if ch.dry {
         "[\"config.get\",\"status\",\"work.inspect\",\"run\",\"work.create\",\"cleanup.plan\"]"
-    } else { "[\"config.get\",\"status\",\"work.inspect\",\"run\",\"work.create\",\"cleanup.plan\",\"config.set\",\"enabled.set\",\"cleanup.apply\",\"issue.approve\",\"work.resume\"]" }
+    } else { "[\"config.get\",\"status\",\"work.inspect\",\"run\",\"work.create\",\"cleanup.plan\",\"config.set\",\"enabled.set\",\"cleanup.apply\",\"issue.approve\",\"work.resume\",\"work.release\"]" }
     transmit(reply(msg.id, "{\"protocol\":1,\"version\":\"0.1.0\",\"nonce\":${std.json.encode(h.nonce)},\"features\":$features}"), end)?
 }
 

@@ -46,6 +46,14 @@ session request, Forge holds the work in attention with `deck_host_changed`
 or `operation_unknown`. Inspect the session in Deck before intervening.
 Forge keeps the slot reserved and does not repeat the request.
 
+Only after you verify that no session is still running, use protocol v1
+`work.inspect` to read `heldRequest`. Send [`work.release`](protocol-v1.md#releasing-held-work)
+with its operation key and revision, the project and work IDs, a fresh key,
+`expectedState: "attention"` and `noSessionRunning: true`. This works even
+with scanning disabled. Forge abandons the request locally and frees the
+slot. It cannot stop a session for you. The detached work keeps its branch,
+checkout, history and issue association. Use ordinary cleanup separately.
+
 **Enabling automation authorizes Forge to create and update its own GitHub
 branches, open pull requests and run up to three correction turns per PR with
 the selected profile.** Schema 6 disables previously enabled projects for
