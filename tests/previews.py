@@ -66,9 +66,9 @@ def previews(f):
     before = snapshot(f, w.deck)
     github.error(p.call("work.create", **dict(request, title="changed")), "CONFLICT")
     assert snapshot(f, w.deck) == before
-    assert preview("analyze")["actions"][0]["workId"] == item["workId"]
+    assert preview("initial")["actions"][0]["workId"] == item["workId"]
     w.step()
-    assert "model.analyze" in w.deck.calls
+    assert w.decided
     w.change("""update queue set dependencies='["missing"]'""")
     preview("dependencies")
     w.change("update queue set dependencies='[]'")
@@ -90,7 +90,7 @@ def previews(f):
     w.change("update delivery set published_oid=''")
     w.change("update work_items set state='monitoring'")
     w.change("update delivery set findings='feedback'")
-    preview("classify")
+    preview("feedback")
     w.change("update delivery set findings=''")
     for kind in ("git.fetch", "git.push", "github.pr.create"):
         w.change(f"""insert into attempts(operation_key,work_id,kind,expected,outcome,started)
@@ -126,7 +126,7 @@ def previews(f):
     preview("disabled")
     w.change("update automation set enabled=1")
     w.change("update workflow set plan=''")
-    preview("analyze")
+    preview("initial")
     w.change("update automation set policy=2")
     preview("disabled")
     before = snapshot(f, w.deck)

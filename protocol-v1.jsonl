@@ -1,5 +1,5 @@
 {"v":1,"id":"d1","op":"hello","args":{"min":1,"max":1,"nonce":"n1","cap":"00000000000000000000000000000000","scope":{"project":"p1","mode":"work","revision":1},"hostId":"h1","dryRun":false}}
-{"v":1,"id":"d1","ok":true,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["config.get","config.set","enabled.set","run","status","work.inspect","work.create","cleanup.plan","cleanup.apply","issue.approve","work.resume","work.release"]}}
+{"v":1,"id":"d1","ok":true,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["config.get","config.set","enabled.set","run","status","work.inspect","work.create","cleanup.plan","cleanup.apply","issue.approve","work.resume","work.release","work.list","work.context","work.decide"]}}
 {"v":1,"id":"f1","cap":"00000000000000000000000000000000","op":"operation.get","args":{"key":"turn:w:initial","operation":"session.send"}}
 {"v":1,"id":"d2","cap":"00000000000000000000000000000000","op":"work.inspect","args":{"projectId":"p1","workId":"w"}}
 {"v":1,"id":"d2","ok":false,"error":{"code":"NOT_FOUND","message":"NOT_FOUND","outcome":"not_applied","retryable":false}}
@@ -17,8 +17,12 @@
 {"v":1,"id":"d8","cap":"00000000000000000000000000000000","op":"issue.approve","args":{"projectId":"p1","key":"approve","expectedRevision":2,"issueId":"I_1","number":1}}
 {"v":1,"id":"d8","ok":true,"result":{"workId":"w2","state":"queued"}}
 {"v":1,"id":"d9","cap":"00000000000000000000000000000000","op":"run","args":{"projectId":"p1","key":"reconcile1","trigger":"reconcile","dryRun":false}}
-{"v":1,"id":"f2","cap":"00000000000000000000000000000000","op":"model.analyze","args":{"projectId":"p1","key":"analysis:k","profileId":"agent","profileRevision":1,"purpose":"planning","schemaVersion":1,"input":"{\"untrustedIssue\":{\"issueId\":\"I_1\",\"title\":\"Repair title\",\"body\":\"\"},\"knownWork\":[]}"}}
-{"v":1,"id":"f2","ok":true,"result":{"analysisId":"a1","output":{"decision":"ask_user","summary":"Ambiguous title","instructions":[],"acceptance":[],"priority":1,"dependencies":[],"likelyPaths":[],"evidenceIds":["I_1"],"needsUser":true,"reason":"Which title?"}}}
+{"v":1,"id":"d900","cap":"00000000000000000000000000000000","op":"work.list","args":{"projectId":"p1","view":"pending"}}
+{"v":1,"id":"d900","ok":true,"result":{"items":[{"workId":"w1","state":"queued","number":1,"title":"Repair parser","decisionId":"q1","decisionKind":"initial","reason":"","sessionId":"","prUrl":""}],"fingerprint":"1111111111111111111111111111111111111111111111111111111111111111"}}
+{"v":1,"id":"d901","cap":"00000000000000000000000000000000","op":"work.context","args":{"projectId":"p1","workId":"w1"}}
+{"v":1,"id":"d901","ok":true,"result":{"item":{"workId":"w1","state":"queued","number":1,"title":"Repair parser","decisionId":"q1","decisionKind":"initial","reason":"","sessionId":"","prUrl":""},"knownWork":[],"limits":{"decisionBytes":24576,"corrections":3,"used":0},"untrustedIssue":{"issueId":"I_1","title":"Repair parser","body":"Handle empty input"}}}
+{"v":1,"id":"d902","cap":"00000000000000000000000000000000","op":"work.decide","args":{"projectId":"p1","workId":"w1","decisionId":"q1","action":"start","summary":"Repair parser","instructions":["Handle empty input"],"acceptance":["Parser returns an empty list"],"priority":1,"dependencies":[],"likelyPaths":[],"evidenceIds":["I_1"]}}
+{"v":1,"id":"d902","ok":true,"result":{"workId":"w1","decisionId":"q1","action":"start"}}
 {"v":1,"id":"d9","ok":true,"result":{"runId":"r1","coalesced":false,"partial":false,"examined":0,"queued":0,"started":0,"blocked":1,"actions":[{"issueId":"I_1","number":1,"workId":"w2","reason":"attention","detail":"Which title?"}]}}
 {"v":1,"id":"d10","cap":"00000000000000000000000000000000","op":"work.resume","args":{"projectId":"p1","workId":"w2","key":"resume1","expectedState":"attention","expectedRevision":2}}
 {"v":1,"id":"d10","ok":true,"result":{"workId":"w2","state":"queued"}}
@@ -27,6 +31,6 @@
 {"v":1,"id":"d12","cap":"00000000000000000000000000000000","op":"work.release","args":{"projectId":"p1","workId":"w4","operationKey":"session:w4","expectedState":"attention","expectedRevision":2,"noSessionRunning":true,"key":"release1"}}
 {"v":1,"id":"d12","ok":true,"result":{"workId":"w4","state":"detached"}}
 {"v":1,"id":"d81","cap":"00000000000000000000000000000000","op":"run","args":{"projectId":"p1","key":"preview1","trigger":"reconcile","dryRun":true}}
-{"v":1,"id":"d81","ok":true,"result":{"runId":"r1","coalesced":false,"partial":false,"examined":0,"queued":0,"started":0,"blocked":0,"reason":"remote_not_refreshed","actions":[{"issueId":null,"number":null,"workId":"w3","reason":"analyze","detail":""}]}}
+{"v":1,"id":"d81","ok":true,"result":{"runId":"r1","coalesced":false,"partial":false,"examined":0,"queued":0,"started":0,"blocked":0,"reason":"remote_not_refreshed","actions":[{"issueId":null,"number":null,"workId":"w3","reason":"initial","detail":""}]}}
 {"v":1,"id":"d82","cap":"00000000000000000000000000000000","op":"work.create","args":{"projectId":"p1","title":"Repair title","task":"Correct the heading","key":"typed2","openPr":true,"dryRun":true}}
 {"v":1,"id":"d82","ok":true,"result":{"state":"preview"}}

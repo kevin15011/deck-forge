@@ -23,7 +23,7 @@ def migration(f):
     path = f.state / "forge.db"
     # Recreate the exact v1 schema with real Git registrations on every CI run.
     with closing(sqlite3.connect(path)) as db, db:
-        for table in ("delivery", "workflow", "issues", "automation", "rpc_receipts", "queue", "attempts", "runs", "work_items", "projects"):
+        for table in ("pending", "decisions", "delivery", "workflow", "issues", "automation", "rpc_receipts", "queue", "attempts", "runs", "work_items", "projects"):
             db.execute("drop table if exists " + table)
         db.execute("pragma user_version=1")
     cli.edit_record(f, pending["id"], lambda w: w.update(phase="incomplete", copy_ignored=["secret"]))
@@ -47,11 +47,13 @@ def migration(f):
         db.execute("drop table attempts")
     for item in [ready, pending, removing]:
         plan = f.cli("cleanup", item["id"], "--plan")
-        assert rows(f, "pragma user_version") == [(6,)]
+        assert rows(f, "pragma user_version") == [(7,)]
         f.cli("cleanup", item["id"], "--confirm", plan["id"])
     assert not f.cli("list")
     for version in (2, 3, 4, 5):
         with closing(sqlite3.connect(path)) as db, db:
+            db.execute("drop table pending")
+            db.execute("drop table decisions")
             db.execute("drop table delivery")
             if version < 5:
                 db.execute("drop table workflow")
@@ -68,7 +70,7 @@ def migration(f):
             assert not rows(f, "select name from sqlite_master where name='workflow'")
             (f.state / "kill-five").unlink()
         f.create("--branch", f"migrate-{version}")
-        assert rows(f, "pragma user_version") == [(6,)]
+        assert rows(f, "pragma user_version") == [(7,)]
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("pragma user_version=123")
     before = path.read_bytes()

@@ -10,9 +10,7 @@ priv fn probe_client(mut ch: Channel) needs { std.os.Libc, std.sys.Stdio, std.sy
     let page = profiles_list(mut ch)?
     if page.profiles.len() != 1 { fail invalid() }
     let p = page.profiles[0].clone()
-    if !p.available || !p.coordinatorAvailable { fail invalid() }
-    let _ = model_analyze(mut ch, Analyze { key: "analysis:${item.id}", projectId: ch.project.clone(),
-        profileId: p.id.clone(), profileRevision: p.revision, purpose: "summary", input: "fixture" })?
+    if !p.available { fail invalid() }
     let session = session_create(mut ch, CreateSession { key: "session:${item.id}", projectId: ch.project.clone(),
         workId: item.id.clone(), worktreePath: item.path.clone(), rootIdentity: item.registration.split("/")[0].clone(), commonIdentity: item.repository.clone(),
         branch: item.branch.clone(), baseOid: item.base.clone(),

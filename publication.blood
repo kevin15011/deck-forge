@@ -131,12 +131,11 @@ priv fn monitor(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
             if d.proposal.is_empty() {
                 d.findings = std.json.encode(data)
                 d.fix = digest(input)
-                d.analysis = "analysis:${nonce()?}"
-                d.delay = 0
+                if input.contains(ch.cap) { fail refused("unsafe_feedback") }
                 d.summary.detail = "feedback_pending"
             } else {
                 let p: Proposal = std.json.decode(d.proposal) catch { _ => fail incomplete() }
-                classified = p.decision == "proceed" && !p.needsUser
+                classified = one_of(p.decision,"proceed no_fix") && !p.needsUser && !d.summary.truncated
                 if p.decision == "wait" { d.summary.detail = "feedback_wait" }
                 if p.decision == "fix" {
                     queue_correction(mut d,data,p)

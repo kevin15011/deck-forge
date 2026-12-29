@@ -1,25 +1,33 @@
 namespace deck_forge
 
 priv fn save_evidence(mut db: bsqlite.Database, flow: Flow, job: Job, d: Delivery, detail: str, now: i64) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    if detail == "evaluated" && !d.findings.is_empty() {
+        offer(mut db,job.id,"feedback",flow.revision,d.summary.feedback,"","")?
+    } else {
+        // A temporary readiness hold hides the offer while findings are absent.
+        // Reuse its id only if the actionable evidence stays the same.
+        let keep = if detail == "evaluated" && d.next == "monitoring" { d.summary.feedback.clone() } else { "" }
+        let _ = db.exec_params("UPDATE pending SET kind='' WHERE work_id=? AND kind='feedback' AND fingerprint!=?",[value(job.id),value(keep)])?
+    }
     if detail == "monitoring" && job.state == "publishing" {
         // The per-head deadline also bounds how long a running check
-        // can delay analysis, including in projects without reviewers.
+        // can delay feedback, including in projects without reviewers.
         let due = now + flow.config.reviewTimeoutMinutes*60_000_000_000
         let summary = EvidenceSummary {}
         for _ in flow.config.reviewers { summary.reviewers += 1 }
-        let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,review_due=?,notified=0,fix_digest='',fix_proposal='',fix_analysis_key='',findings='',fix_failures=0 WHERE work_id=?",[value(std.json.encode(summary)),.Int(due),value(job.id)])?
+        let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,review_due=?,notified=0,fix_digest='',fix_proposal='',findings='' WHERE work_id=?",[value(std.json.encode(summary)),.Int(due),value(job.id)])?
     } else if detail == "evaluated" {
         let summary = std.json.encode(d.summary)
         if summary.len() > 16384 { fail incomplete() }
-        let _ = db.exec_params("UPDATE delivery SET evidence_digest=?,evidence_summary=?,review_due=?,fix_digest=?,fix_proposal=?,fix_analysis_key=?,findings=?,fix_failures=? WHERE work_id=?",
-            [value(d.evidence),value(summary),.Int(d.due),value(d.fix),value(d.proposal),value(d.analysis),value(d.findings),.Int(d.failures),value(job.id)])?
+        let _ = db.exec_params("UPDATE delivery SET evidence_digest=?,evidence_summary=?,review_due=?,fix_digest=?,fix_proposal=?,findings=? WHERE work_id=?",
+            [value(d.evidence),value(summary),.Int(d.due),value(d.fix),value(d.proposal),value(d.findings),value(job.id)])?
     } else if one_of(job.state,"monitoring ready fix_queued") {
         // A failure can happen after assess replaced the in-memory digest.
         // Only the last committed digest can identify the cached proposal.
         let saved = delivery(mut db,job.id)?
         let summary = EvidenceSummary { state: "incomplete", detail: detail.clone(),
             reviewers: saved.summary.reviewers, feedback: saved.summary.feedback.clone() }
-        let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,fix_analysis_key='',findings='' WHERE work_id=?",[value(std.json.encode(summary)),value(job.id)])?
+        let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,findings='' WHERE work_id=?",[value(std.json.encode(summary)),value(job.id)])?
     }
 }
 
@@ -77,7 +85,7 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     if d.due == 0 { d.due = now + flow.config.reviewTimeoutMinutes*60_000_000_000 }
     if e.running && now < d.due { e.blocked = true; e.summary.detail = "checks_pending" }
     if p.mergeStateStatus == "BEHIND" { e.summary.detail = "branch_behind" }
-    if e.summary.feedback != d.summary.feedback { d.proposal = ""; d.analysis = ""; d.failures = 0 }
+    if e.summary.feedback != d.summary.feedback { d.proposal = ""; d.fix = "" }
     d.evidence = key.clone()
     d.summary = e.summary.clone()
     d.next = "monitoring"

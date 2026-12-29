@@ -32,11 +32,15 @@ class Peer:
     # Forge enforces the real deadlines. This limit only catches a hang, and
     # another build can hold a disk flush for several seconds.
     def receive(self, timeout=30):
+        start = time.monotonic()
         if not select.select([self.p.stdout], [], [], timeout)[0]:
             os.killpg(self.p.pid, signal.SIGKILL)
             self.p.wait()
             raise TimeoutError("outcome unknown")
         data = self.p.stdout.readline(1048578)
+        if not data:
+            code = self.p.wait(timeout=5)
+            raise AssertionError(("connection closed", round(time.monotonic()-start, 2), code, self.p.stderr.read(256)))
         assert data.endswith(b"\n"), data[:20]
         return json.loads(data)
 
@@ -113,6 +117,9 @@ def operations(f):
     assert set(peer.start()) == set(contract.schema["forge"]) - {"hello"}
     golden = [json.loads(s) for s in (contract.root / "protocol-v1.jsonl").read_text().splitlines()]
     assert peer.call("work.inspect", workId="w") == golden[4]
+    assert peer.call("work.list", view="pending")["result"]["items"] == []
+    for invalid in (dict(view="unknown"), dict(view="all", limit=101), dict(view="all", cursor="bad")):
+        assert peer.call("work.list", **invalid)["error"]["code"] == "INVALID"
     assert peer.call("other")["error"]["code"] == "UNSUPPORTED"
     assert peer.call("work.create", **{**create, "openPr": True})["error"]["code"] == "NOT_FOUND"
     assert not (f.state / "forge.db").exists()
@@ -288,6 +295,8 @@ def budget(f, probe):
 
 def upgrade(f):
     f.create()
+    ledger.rows(f, "drop table pending")
+    ledger.rows(f, "drop table decisions")
     ledger.rows(f, "drop table workflow")
     ledger.rows(f, "drop table issues")
     ledger.rows(f, "drop table automation")
@@ -298,7 +307,7 @@ def upgrade(f):
     replay_peer.start()
     assert replay_peer.call("work.create", **create)["ok"]
     replay_peer.close()
-    assert ledger.rows(f, "pragma user_version") == [(6,)]
+    assert ledger.rows(f, "pragma user_version") == [(7,)]
     assert len(f.cli("list")) == 2
 
 

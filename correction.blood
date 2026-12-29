@@ -46,59 +46,6 @@ priv fn queue_correction(mut d: Delivery, data: Feedback, p: Proposal) {
     d.summary.classes.sort()
 }
 
-priv fn classify(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
-    let data: Feedback = std.json.decode(d.findings) catch { _ => fail incomplete() }
-    let input = feedback_input(data)?
-    if input.contains(ch.cap) { fail refused("unsafe_feedback") }
-    if digest(input) != d.fix || data.head != d.published || data.pr != d.pr { fail incomplete() }
-    precedence(mut ch,job)?
-    let request = Analyze { key: d.analysis.clone(), projectId: ch.project.clone(), profileId: flow.config.profileId.clone(),
-        profileRevision: flow.config.profileRevision, purpose: "feedback", input }
-    let reason = "analysis_unavailable"
-    let raw = try { model_analyze(mut ch,request)?.output.clone() } catch {
-        Problem { code: 6, .. } => fail invalid(),
-        Problem { message, .. } => {
-            if one_of(message,"BUSY RATE_LIMITED APPROVAL_REQUIRED UNKNOWN_OUTCOME") { reason = message.clone() }
-            ""
-        },
-        _ => fail invalid(),
-    }
-    let parsed: Option<Proposal> = {
-        let db = bsqlite.Database.open(flow.path)?
-        defer bsqlite.Database.close(move db)
-        try { .Some(validate_feedback(mut db,job,data,raw)?) } catch { Problem { .. } => .None, _ => ? }
-    }
-    d.next = "monitoring"
-    d.summary.detail = reason.clone()
-    if parsed is .Some(p) {
-        d.findings = ""
-        d.proposal = std.json.encode(p)
-        d.failures = 0
-        if p.needsUser || p.decision == "ask_user" { d.next = "attention"; d.summary.detail = "needs_user" }
-        else if p.decision == "fix" {
-            queue_correction(mut d,data,p)
-        } else if d.summary.truncated {
-            d.next = "attention"
-            d.summary.detail = "feedback_truncated"
-        } else if p.decision == "proceed" && d.summary.failed > 0 {
-            d.next = "attention"
-            d.summary.detail = "unresolved_failure"
-        } else if p.decision == "wait" {
-            d.delay = 60_000_000_000
-            d.summary.detail = "feedback_wait"
-        } else { d.summary.detail = "verify_evidence" }
-    } else {
-        d.delay = 30_000_000_000
-        if !one_of(reason,"BUSY RATE_LIMITED") {
-            d.failures += 1
-            d.delay *= d.failures
-            if d.failures >= 3 || reason == "APPROVAL_REQUIRED" { d.next = "attention"; d.findings = "" }
-            else if reason != "UNKNOWN_OUTCOME" { d.analysis = "analysis:${nonce()?}" }
-        }
-    }
-    finish_step(flow,job,d,"evaluated")?
-}
-
 priv fn correction_limit(d: Delivery) -> str {
     if d.corrections >= 3 { return "correction_limit" }
     for item in d.summary.classes {

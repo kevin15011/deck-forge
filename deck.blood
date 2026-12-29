@@ -19,7 +19,7 @@ priv fn ask(mut ch: Channel, op: str, args: str) -> str needs { std.os.Libc, std
     if ch.serial >= 1024 || ch.dry || ch.mode != "work" || args.contains(ch.cap) { fail invalid() }
     ch.serial += 1
     let id = "f${ch.serial}"
-    let end = deadline(if op == "model.analyze" { 45 } else { 10 })
+    let end = deadline(10)
     if ch.outer != 0 && end > ch.outer { end = ch.outer }
     transmit("{\"v\":1,\"id\":\"$id\",\"cap\":${std.json.encode(ch.cap)},\"op\":\"$op\",\"args\":$args}", end)?
     loop {
@@ -42,7 +42,7 @@ priv fn ask(mut ch: Channel, op: str, args: str) -> str needs { std.os.Libc, std
         }
         let err: PeerError = std.json.decode(result.error) catch { _ => fail invalid() }
         if !result.result.is_empty() || err.message.len() > 1024 || err.retryAfterMs > 86400000 ||
-            !one_of(err.code, "INVALID UNAUTHORIZED INCOMPATIBLE DISABLED STALE CONFLICT BUSY NOT_FOUND PROFILE_UNAVAILABLE MODEL_UNAVAILABLE APPROVAL_REQUIRED RATE_LIMITED STORAGE UNSAFE UNKNOWN_OUTCOME UNSUPPORTED") ||
+            !one_of(err.code, "INVALID UNAUTHORIZED INCOMPATIBLE DISABLED STALE CONFLICT BUSY NOT_FOUND PROFILE_UNAVAILABLE APPROVAL_REQUIRED RATE_LIMITED STORAGE UNSAFE UNKNOWN_OUTCOME UNSUPPORTED") ||
             !one_of(err.outcome, "not_applied applied unknown") { fail invalid() }
         if err.outcome != "not_applied" { fail refused("UNKNOWN_OUTCOME") }
         fail Problem { code: 7, message: err.code.clone(), wire: err.code.clone() }
@@ -51,7 +51,7 @@ priv fn ask(mut ch: Channel, op: str, args: str) -> str needs { std.os.Libc, std
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-priv struct Profile { id: str, name: str, revision: i64, available: bool, coordinatorAvailable: bool }
+priv struct Profile { id: str, name: str, revision: i64, available: bool, coordinatorAvailable: bool = false }
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
 priv struct Profiles { profiles: Vec<Profile>, nextCursor: str = "" }
@@ -67,28 +67,6 @@ priv fn profiles_list(mut ch: Channel, cursor: str = "") -> Profiles needs { std
         if !opaque(p.id) || !ids.insert(p.id.clone()) || p.revision < 1 || p.name.trim().is_empty() || p.name.len() > 512 { fail invalid() }
     }
     page
-}
-
-@derive(std.Json)
-@std.Json(deny_unknown_fields: true)
-priv struct AnalysisOutput { summary: str }
-@derive(std.Json)
-@std.Json(deny_unknown_fields: true)
-priv struct Analysis { analysisId: str, @std.Json(raw: true) output: str }
-@derive(std.Json)
-priv struct Analyze { key: str, projectId: str, profileId: str, profileRevision: i64, purpose: str, input: str, schemaVersion: i64 = 1 }
-
-priv fn model_analyze(mut ch: Channel, request: Analyze) -> Analysis needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
-    if request.projectId != ch.project || request.schemaVersion != 1 || !one_of(request.purpose, "summary planning feedback") ||
-        !opaque(request.key) || !opaque(request.profileId) || request.profileRevision < 1 || request.input.len() > 65536 { fail invalid() }
-    let raw = ask(mut ch, "model.analyze", std.json.encode(request))?
-    let a: Analysis = std.json.decode(raw) catch { _ => fail refused("invalid_analysis") }
-    if !opaque(a.analysisId) { fail refused("invalid_analysis") }
-    if request.purpose == "summary" {
-        let output: AnalysisOutput = std.json.decode(a.output) catch { _ => fail invalid() }
-        if output.summary.len() > 4096 || output.summary.trim().is_empty() { fail invalid() }
-    }
-    a
 }
 
 @derive(std.Json)

@@ -31,7 +31,7 @@ def run_case(f, case):
     policy = {"evidence-policy": dict(expectedChecks=[dict(context="build", kind="check", appId="APP_1",
                                                             allowNeutral=True, allowSkipped=True)]),
               "evidence-free": dict(allowNoChecks=True), "evidence-review": dict(reviewers=["BOT_1"])}
-    if case in ("evidence-long", "evidence-tied", "evidence-limit", "evidence-count", "evidence-ci"):
+    if case in ("evidence-no-fix", "evidence-long", "evidence-tied", "evidence-limit", "evidence-count", "evidence-ci"):
         policy[case] = policy["evidence-review"]
     if case == "typed":
         (home / "typed").touch()
@@ -369,6 +369,6 @@ def exercise(case):
 
 
 if __name__ == "__main__":
-    cases = "typed evidence evidence-revoke evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-policy evidence-input evidence-replay evidence-crash evidence-settled evidence-host evidence-model evidence-lower evidence-fix evidence-user evidence-head evidence-free evidence-review evidence-repeat evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
+    cases = "typed evidence evidence-revoke evidence-no-fix evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-policy evidence-input evidence-replay evidence-crash evidence-settled evidence-host evidence-decision evidence-lower evidence-fix evidence-user evidence-head evidence-free evidence-review evidence-repeat evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         list(pool.map(exercise, sys.argv[1:] or cases.split()))

@@ -132,7 +132,7 @@ priv fn bind_issues(mut db: bsqlite.Database, project: str, revision: i64, c: Co
         }
         if one_of(state,"monitoring ready fix_queued") && (integer(v[6])? == 0 || field(v[3])? != config) {
             if state != "monitoring" { advance(mut db,id,.Monitoring,"configuration_changed")? }
-            let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary='{}',fix_proposal='',fix_analysis_key='',findings='' WHERE work_id=?",[value(id)])?
+            let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary='{}',fix_proposal='',findings='' WHERE work_id=?",[value(id)])?
             let _ = db.exec_params("UPDATE workflow SET due=0 WHERE work_id=?",[value(id)])?
         }
         if field(v[3])? != config && !one_of(state, "publishing monitoring ready fix_queued") {
@@ -140,7 +140,7 @@ priv fn bind_issues(mut db: bsqlite.Database, project: str, revision: i64, c: Co
                 if state != "attention" { advance(mut db, id, .Attention, "Configuration changed")? }
             } else {
                 if reserved { requeue(mut db, id, "", "Configuration changed")? }
-                let _ = db.exec_params("UPDATE workflow SET plan='',analysis_key='',failures=0,preparations=0,deferrals=0,due=0 WHERE work_id=?", [value(id)])?
+                let _ = db.exec_params("UPDATE workflow SET plan='',failures=0,preparations=0,deferrals=0,due=0 WHERE work_id=?", [value(id)])?
                 let _ = db.exec_params("UPDATE queue SET priority=0,dependencies='[]',reason='' WHERE work_id=?", [value(id)])?
                 if state == "attention" {
                     let _ = db.exec_params("UPDATE work_items SET previous='queued' WHERE id=?", [value(id)])?
@@ -148,6 +148,7 @@ priv fn bind_issues(mut db: bsqlite.Database, project: str, revision: i64, c: Co
                 }
             }
         }
+        let _ = db.exec_params("UPDATE workflow SET due=0 WHERE work_id=? AND work_id IN (SELECT work_id FROM pending WHERE kind!='' AND revision!=?)",[value(id),.Int(revision)])?
         let _ = db.exec_params("UPDATE issues SET revision=?,config=? WHERE work_id=?", [.Int(revision),value(config),value(id)])?
     }
 }

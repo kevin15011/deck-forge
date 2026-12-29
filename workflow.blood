@@ -10,7 +10,7 @@ priv struct HeldWork { issueId: Option<str>, number: Option<i64>, workId: str, r
 
 priv struct Job {
     id: str, project: str, issue: Option<IssueRef>, manual: str, state: str, previous: str, mentions: Vec<str>,
-    plan: str, fingerprint: str, analysis: str, failures: i64, preparations: i64,
+    plan: str, fingerprint: str, failures: i64, preparations: i64,
     due: i64, command: str, stopped: bool, session: str, uncertain: str, tree: Option<Work>,
     pending_key: str, reason: str, current: bool, deferrals: i64, git_reads: i64
 }
@@ -43,20 +43,20 @@ priv fn jobs(flow: Flow) -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqli
     read_jobs(mut db,flow)?
 }
 
-priv fn read_jobs(mut db: bsqlite.Database, flow: Flow) -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
-    let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.analysis_key,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads,coalesce(u.operation_key,''),coalesce(i.manual,'') FROM workflow f JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (w.state NOT IN ('detached','cleaned') OR f.stopped=0 OR u.kind IS NOT NULL) ORDER BY f.due,coalesce((SELECT observed FROM delivery WHERE work_id=w.id),0),w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project)])?
+priv fn read_jobs(mut db: bsqlite.Database, flow: Flow, only: str = "") -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads,coalesce(u.operation_key,''),coalesce(i.manual,'') FROM workflow f JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (?='' OR w.id=?) AND (w.state NOT IN ('detached','cleaned') OR f.stopped=0 OR u.kind IS NOT NULL) ORDER BY f.due,coalesce((SELECT observed FROM delivery WHERE work_id=w.id),0),w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project),value(only),value(only)])?
     let list: Vec<Job> = []
     for row in rows.rows {
         let v = row.vals
-        let tree: Option<Work> = std.json.decode(field(v[16])?) catch { _ => fail wire_error("STORAGE") }
+        let tree: Option<Work> = std.json.decode(field(v[15])?) catch { _ => fail wire_error("STORAGE") }
         let mentions: Vec<str> = std.json.decode(field(v[5])?) catch { _ => fail wire_error("STORAGE") }
-        let manual = field(v[22])?
+        let manual = field(v[21])?
         let issue: Option<IssueRef> = if manual.is_empty() { .Some(IssueRef { id: field(v[1])?, number: integer(v[2])? }) } else { .None }
         let enabled = if manual.is_empty() { flow.scanning } else { flow.manual }
-        list.push(Job { pending_key: field(v[21])?, id: field(v[0])?, project: flow.project.clone(), issue, manual,
-            state: field(v[3])?, previous: field(v[4])?, mentions, plan: field(v[6])?, fingerprint: field(v[7])?, analysis: field(v[8])?,
-            failures: integer(v[9])?, preparations: integer(v[10])?, due: integer(v[11])?, command: field(v[12])?,
-            stopped: integer(v[13])? == 1, session: field(v[14])?, uncertain: field(v[15])?, tree, deferrals: integer(v[19])?, git_reads: integer(v[20])?, reason: field(v[18])?, current: enabled && integer(v[17])? == 1 })
+        list.push(Job { pending_key: field(v[20])?, id: field(v[0])?, project: flow.project.clone(), issue, manual,
+            state: field(v[3])?, previous: field(v[4])?, mentions, plan: field(v[6])?, fingerprint: field(v[7])?,
+            failures: integer(v[8])?, preparations: integer(v[9])?, due: integer(v[10])?, command: field(v[11])?,
+            stopped: integer(v[12])? == 1, session: field(v[13])?, uncertain: field(v[14])?, tree, deferrals: integer(v[18])?, git_reads: integer(v[19])?, reason: field(v[17])?, current: enabled && integer(v[16])? == 1 })
     }
     list
 }
@@ -81,7 +81,7 @@ priv fn preview_action(mut db: bsqlite.Database, flow: Flow, job: Job, d: Delive
         return "disabled"
     }
     if job.state == "queued" {
-        if job.plan.is_empty() { return "analyze" }
+        if job.plan.is_empty() { return "initial" }
         if !can_resume(mut db,job.id)? { return "capacity" }
         let queue = db.query_params("SELECT dependencies,eligible FROM queue WHERE work_id=? AND action='prepare'",[value(job.id)])?
         if queue.is_empty() { return "waiting" }
@@ -95,7 +95,7 @@ priv fn preview_action(mut db: bsqlite.Database, flow: Flow, job: Job, d: Delive
     if job.state == "publishing" {
         return if d.pr.is_empty() && !d.published.is_empty() { "create_pr" } else { "push" }
     }
-    if !d.findings.is_empty() { return "classify" }
+    if !d.findings.is_empty() { return "feedback" }
     if job.state == "fix_queued" { return "check_correction" }
     if one_of(job.state,"monitoring ready") { return "observe_pr" }
     "waiting"
@@ -127,8 +127,14 @@ priv fn workflow(mut ch: Channel, opts: Options, a: Automation) -> str needs { s
     let scoped = opts.clone()
     scoped.payload = digest("$project:$binding:${opts.payload}")
     let path = "${opts.state}/forge.db"
-    if !std.sys.Fs.exists(path)? { fail wire_error("DISABLED") }
+    if !std.sys.Fs.exists(path)? {
+        if opts.rpc == "work.list" { return empty_work() }
+        fail wire_error("DISABLED")
+    }
     private_dir(opts.state, opts.until)?
+    if one_of(opts.rpc,"work.list work.context work.decide") {
+        return work_request(scoped,a,project,binding,common)?
+    }
     if opts.dry {
         let db = bsqlite.Database.open(path)?
         defer bsqlite.Database.close(move db)
@@ -202,7 +208,7 @@ priv fn resume_work(mut ch: Channel, flow: Flow, job: Job) -> str needs { std.os
         for stage in stages() {
             if stage_name(stage) == job.previous { advance(mut db, job.id, stage, "", true)? }
         }
-        let _ = db.exec_params("UPDATE workflow SET failures=0,preparations=0,git_reads=0,deferrals=0,due=0,analysis_key='' WHERE work_id=?", [value(job.id)])?
+        let _ = db.exec_params("UPDATE workflow SET failures=0,preparations=0,git_reads=0,deferrals=0,due=0 WHERE work_id=?", [value(job.id)])?
         let answer = resume_answer(mut db, flow, job, job.previous)?
         let _ = db.exec("COMMIT")?
         answer
@@ -250,7 +256,7 @@ priv fn evidence_for(flow: Flow, job: Job) -> str needs { std.os.Libc, std.sys.C
         else if evidence.text.len() > 32768 { advance(mut db, job.id, .Attention, "Issue too large")? }
         else {
             requeue(mut db, job.id, "", "Issue changed")?
-            let _ = db.exec_params("UPDATE workflow SET plan='',analysis_key='',due=0 WHERE work_id=?", [value(job.id)])?
+            let _ = db.exec_params("UPDATE workflow SET plan='',due=0 WHERE work_id=?", [value(job.id)])?
         }
         let _ = db.exec("COMMIT")?
     })?
@@ -461,7 +467,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
                         missed += 1
                         continue
                     }
-                    plan_issue(mut ch, flow, job, text)?
+                    offer_initial(flow,job,text,ch.cap)?
                     break
                 }
             }

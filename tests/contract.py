@@ -27,8 +27,8 @@ def validate(value, rule):
         if set(value) == {"state"}:
             return validate(value, "QueuePreview")
         validate(value, "QueuedReceipt" if value["state"] == "queued" else "WorktreeReceipt")
-    elif rule == "Summary|Analysis":
-        validate(value, "Summary" if set(value) == {"summary"} else "Analysis")
+    elif rule == "Instructions|Reason":
+        validate(value, "Instructions" if value["action"] in ("start", "fix") else "Reason")
     elif rule == "inode":
         assert type(value) is str and re.fullmatch("[1-9][0-9]{0,19}", value) and int(value) < 2**64
     elif rule == "priority":

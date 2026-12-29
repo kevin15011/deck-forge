@@ -8,7 +8,7 @@ priv struct Intent {
 
 priv struct Delivery {
     summary: EvidenceSummary = EvidenceSummary {}, evidence: str = "", due: i64 = 0, notified: i64 = 0,
-    fix: str = "", proposal: str = "", analysis: str = "", failures: i64 = 0, corrections: i64 = 0,
+    fix: str = "", proposal: str = "", corrections: i64 = 0,
     classes: Vec<str> = [], findings: str = "", next: str = "", delay: i64 = 0,
     production: str = "", issue: str = "", accepted: str = "", decision: str = "",
     target: str = "", candidate: str = "", published: str = "", marker: str = "",
@@ -18,15 +18,15 @@ priv struct Delivery {
 }
 
 priv fn delivery(mut db: bsqlite.Database, id: str) -> Delivery needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
-    let rows = db.query_params("SELECT d.production_config,d.production_issue,d.accepted_digest,d.observed_digest,d.target_oid,d.candidate_oid,d.published_oid,coalesce(d.marker,''),coalesce(d.pr_id,''),coalesce(d.pr_number,0),d.pr_state,d.observed,d.sources,d.empty_reads,coalesce(a.kind,''),coalesce(a.operation_key,''),coalesce(a.expected,''),i.config,d.pr_head,d.pr_target,d.hook_digest,d.push_rejections,d.evidence_summary,d.evidence_digest,d.review_due,d.notified,d.fix_digest,d.fix_proposal,d.fix_analysis_key,d.fix_failures,d.corrections,d.last_classes,d.findings FROM issues i LEFT JOIN delivery d ON i.work_id=d.work_id LEFT JOIN attempts a ON a.work_id=i.work_id AND a.kind IN ('git.fetch','git.push','github.pr.create') AND a.outcome='intent' WHERE i.work_id=?", [value(id)])?
+    let rows = db.query_params("SELECT d.production_config,d.production_issue,d.accepted_digest,d.observed_digest,d.target_oid,d.candidate_oid,d.published_oid,coalesce(d.marker,''),coalesce(d.pr_id,''),coalesce(d.pr_number,0),d.pr_state,d.observed,d.sources,d.empty_reads,coalesce(a.kind,''),coalesce(a.operation_key,''),coalesce(a.expected,''),i.config,d.pr_head,d.pr_target,d.hook_digest,d.push_rejections,d.evidence_summary,d.evidence_digest,d.review_due,d.notified,d.fix_digest,d.fix_proposal,d.corrections,d.last_classes,d.findings FROM issues i LEFT JOIN delivery d ON i.work_id=d.work_id LEFT JOIN attempts a ON a.work_id=i.work_id AND a.kind IN ('git.fetch','git.push','github.pr.create') AND a.outcome='intent' WHERE i.work_id=?", [value(id)])?
     if rows.is_empty() { return Delivery {} }
     let v = rows.rows[0].vals
     if !(v[0] is .Text(_)) { return Delivery { config: field(v[17])? } }
     let summary: EvidenceSummary = std.json.decode(field(v[22])?) catch { _ => fail wire_error("STORAGE") }
-    let classes: Vec<str> = std.json.decode(field(v[31])?) catch { _ => fail wire_error("STORAGE") }
+    let classes: Vec<str> = std.json.decode(field(v[29])?) catch { _ => fail wire_error("STORAGE") }
     Delivery { summary, evidence: field(v[23])?, due: integer(v[24])?, notified: integer(v[25])?,
-        fix: field(v[26])?, proposal: field(v[27])?, analysis: field(v[28])?, failures: integer(v[29])?,
-        corrections: integer(v[30])?, classes, findings: field(v[32])?, production: field(v[0])?, issue: field(v[1])?, accepted: field(v[2])?, decision: field(v[3])?,
+        fix: field(v[26])?, proposal: field(v[27])?,
+        corrections: integer(v[28])?, classes, findings: field(v[30])?, production: field(v[0])?, issue: field(v[1])?, accepted: field(v[2])?, decision: field(v[3])?,
         target: field(v[4])?, candidate: field(v[5])?, published: field(v[6])?, marker: field(v[7])?,
         pr: field(v[8])?, number: integer(v[9])?, state: field(v[10])?, observed: integer(v[11])?, sources: field(v[12])?,
         pr_head: field(v[18])?, pr_target: field(v[19])?, hook: field(v[20])?, rejected: integer(v[21])?,

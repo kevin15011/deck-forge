@@ -15,8 +15,7 @@ priv fn delivery_step(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery, sa
         else if !d.kind.is_empty() { settle_git(flow,job,mut d)? }
         else if job.state == "publishing" { publish(mut ch,flow,job,mut d)? }
         else if one_of(job.state,"monitoring ready fix_queued") {
-            if !d.findings.is_empty() { classify(mut ch,flow,job,mut d)? }
-            else { monitor(mut ch,flow,job,mut d)? }
+            monitor(mut ch,flow,job,mut d)?
         }
         else {
             let .Some(a) = flow.opts.automation else { fail invalid() }
@@ -124,7 +123,7 @@ priv fn accept_decision(flow: Flow, job: Job, d: Delivery, tree: Work) -> str ne
         let _ = db.exec_params("UPDATE workflow SET git_reads=0,deferrals=0,due=0 WHERE work_id=?",[value(job.id)])?
         if one_of(job.previous,"ready fix_queued") {
             let _ = db.exec_params("UPDATE work_items SET previous='monitoring' WHERE id=?",[value(job.id)])?
-            let _ = db.exec_params("UPDATE delivery SET evidence_digest='',fix_analysis_key='',fix_proposal='',findings='' WHERE work_id=?",[value(job.id)])?
+            let _ = db.exec_params("UPDATE delivery SET evidence_digest='',fix_proposal='',findings='' WHERE work_id=?",[value(job.id)])?
         }
         advance(mut db,job.id,if job.previous != "publishing" { .Monitoring } else { .Publishing },"",true)?
         let result = resume_answer(mut db,flow,job,if job.previous == "publishing" { "publishing" } else { "monitoring" })?

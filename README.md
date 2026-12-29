@@ -44,7 +44,14 @@ repositories require explicit human users.
 Manual and scheduled runs report a decision per issue and share one durable
 queue. Deck schedules separate `reconcile` runs with fresh keys. Each call
 observes existing sessions, advances reserved work, selects planned work and
-can plan one queued item. A checkout and an analysis require separate calls.
+offers a decision for an eligible queued item. Forge never calls a model.
+Deck checks `work.list` for a changed pending fingerprint. A visible Deck
+session reads `work.context` and submits `work.decide`. A single `start`
+stores instructions and acceptance criteria for an issue or manual PR task.
+Reconciliation creates the worktree and session, sends the first turn and
+publishes verified changes without asking the user to confirm each step.
+Pending decisions consume no execution slots. After a lost reply, retry the
+same decision ID and arguments to recover the receipt.
 Follow `nextWakeAt` until work settles. Only automation `copyPaths` authorizes
 unattended copying.
 
@@ -75,10 +82,10 @@ agree at least a minute apart. Missing bot reviews trigger one notification
 per head after `reviewTimeoutMinutes` (5–1440, default 60). They stay pending.
 Every run sharing a check name must satisfy policy. Forge waits for running
 checks before classifying failures, up to the same per-head deadline.
-A model decision to wait holds until the findings change. Long feedback
-is screened in full and marked when shortened for the model. Truncated
-feedback cannot establish readiness. If the model proposes no correction,
-Forge requests attention. A branch behind its target stays pending.
+Deck can request a `fix`, `wait` for changed findings or `ask_user` for
+attention. Forge screens feedback before shortening long excerpts.
+A `no_fix` decision cannot clear failed checks, incomplete evidence or
+human objections. A branch behind its target stays pending.
 
 Corrections use the original session and update the existing PR. Human change
 requests, user intervention, exhausted budgets and unverified changes require
@@ -214,10 +221,10 @@ hidden index flags, special files or nesting above
 Use `--state-dir /absolute/private/path` or the default
 `${XDG_STATE_HOME:-~/.local/state}/deck2/deck-forge`. Use a physical path
 outside the repository, owned by you with mode 0700. Forge creates it if
-absent. It holds `forge.db` (SQLite schema 6, WAL, FULL), a writer lock and
+absent. It holds `forge.db` (SQLite schema 7, WAL, FULL), a writer lock and
 `worktrees/PROJECT_ID/WORK_ID`. After an interruption, the next normal run
 checks the Git registration and recorded identities. The first create, cleanup or
-automation write upgrades schemas 1 through 5 in transactional steps. Read commands and dry
+automation write upgrades schemas 1 through 6 in transactional steps. Read commands and dry
 runs leave the schema unchanged. Worktree commands never retry a previous
 creation. A temporary Git or filesystem error leaves the intent open for
 another observation. An interrupted copy requires inspection. A persistent

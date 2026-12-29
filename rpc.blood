@@ -59,7 +59,7 @@ priv fn options(ch: Channel, msg: Incoming) -> Options fails { std.json.Bad, Pro
         opts.key = a.key.clone()
         opts.payload = digest(std.json.encode(a))
         project = a.projectId.clone()
-    } else if one_of(msg.op, "config.get config.set enabled.set run issue.approve work.resume work.release") {
+    } else if one_of(msg.op, "config.get config.set enabled.set run issue.approve work.resume work.release work.list work.context work.decide") {
         opts.automation = .Some(automation_args(ch, msg, mut opts)?)
         return opts
     } else { fail wire_error("UNSUPPORTED") }

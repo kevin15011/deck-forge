@@ -47,8 +47,7 @@ class Deck:
         if a.get("projectId", "p1") != "p1":
             raise ValueError("UNAUTHORIZED")
         if op == "profiles.list":
-            return dict(profiles=[dict(id="agent", name="test", revision=1, available=True,
-                                       coordinatorAvailable=True)])
+            return dict(profiles=[dict(id="agent", name="test", revision=1, available=True)])
         if op == "session.get":
             if a["sessionId"] != "s1" or a.get("commandId") not in (None, "c1", "user", d["last"]):
                 raise ValueError("NOT_FOUND")
@@ -81,29 +80,7 @@ class Deck:
             if saved["digest"] != payload:
                 raise ValueError("CONFLICT")
             return saved["result"]
-        if op == "model.analyze":
-            output = dict(summary="fixture")
-            if a["purpose"] == "feedback":
-                data = json.loads(a["input"])
-                contract.validate(data, "FeedbackInput")
-                feedback = data["untrustedFeedback"]
-                self.feedback = feedback["findings"]
-                assert feedback["paths"] == ["a"] and len(a["input"].encode()) <= 32768
-                output.update(decision="fix", instructions=["correct the defect"], acceptance=["tests pass"],
-                              priority=0, dependencies=[], likelyPaths=["a"], needsUser=False, reason="",
-                              evidenceIds=[item["id"] for item in feedback["findings"]])
-                output.update(d.get("feedback", {}))
-            if a["purpose"] == "planning":
-                data = json.loads(a["input"])
-                issue = data.get("untrustedIssue") or data["untrustedTask"]
-                if "untrustedTask" in data:
-                    assert issue["body"] == "Build this\nCloses #77" and issue["title"] == "--help"
-                assert "\x1b" not in issue["body"]
-                output.update(decision="proceed", instructions=["implement"], acceptance=["test"], priority=2,
-                              dependencies=[], likelyPaths=[], evidenceIds=[issue.get("issueId") or issue["workId"]], needsUser=False, reason="")
-                output.update(d.get("proposal", {}))
-            result = dict(analysisId="a1", output=output)
-        elif op == "session.create":
+        if op == "session.create":
             path = Path(a["worktreePath"])
             admin = self.f.repo / ".git/worktrees" / a["workId"]
             if (path.resolve() != path or self.f.state / "worktrees" not in path.parents
@@ -161,16 +138,14 @@ class Deck:
                 answer = dict(v=1, id=msg["id"], ok=False, error=dict(
                     code=str(exc), message="refused", retryable=False, outcome="not_applied"))
             contract.frame(answer, op)
+            if op == "profiles.list" and fault == "legacy_profile":
+                result["profiles"][0]["coordinatorAvailable"] = True
             if op == target:
                 if fault == "host_death":
                     print(peer.p.pid, flush=True)
                     os.kill(os.getpid(), signal.SIGKILL)
                 if interleave:
                     assert peer.call("work.inspect", workId=msg["args"]["workId"])["ok"]
-                if fault == "slow_model":
-                    time.sleep(10.25)
-                    assert peer.p.poll() is None, "model call closed at the ordinary deadline"
-                    assert peer.call("work.inspect", workId=self.f.cli("list")[0]["id"])["ok"]
                 if fault == "interrupt":
                     self.interrupt()
                 if fault in ("kill", "lost", "delay"):
@@ -227,7 +202,7 @@ def verify(binary):
                 result = proc.returncode
             else:
                 result = d.exercise(fault, target, interleave=(fault == "lost"))
-            if fault == "slow_model":
+            if fault == "legacy_profile":
                 assert not result and len(d.data["turns"]) == 1
                 return
             if fault == "interrupt":
@@ -235,7 +210,7 @@ def verify(binary):
             else:
                 assert result and (target in d.calls or fault == "host_death"), (result, d.calls)
             if fault in ("malformed", "wrong", "identity"):
-                if target in ("profiles.list", "model.analyze"):
+                if target == "profiles.list":
                     assert not d.data["sessions"]
                     return
             if fault == "before" and target == "session.create":
@@ -273,8 +248,8 @@ def verify(binary):
         exercise.__name__ = f"{target} {fault}"
         cli.run(exercise)
 
-    cases = [("slow_model", "model.analyze"), ("delay", "session.send"), ("interrupt", "session.send"),
-             ("malformed", "model.analyze"), ("malformed", "profiles.list"),
+    cases = [("legacy_profile", "profiles.list"), ("delay", "session.send"), ("interrupt", "session.send"),
+             ("malformed", "profiles.list"),
              ("identity", "session.send")]
     cases.extend((fault, op) for op in ["session.create", "session.send"]
                  for fault in ("lost", "kill", "host_death", "before", "wrong", "malformed"))

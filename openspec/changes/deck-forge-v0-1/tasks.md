@@ -21,7 +21,7 @@ Requirement IDs refer to `specs/`. A slice is done when its acceptance passes on
 - [x] 7d. Tasks entered by hand in Deck follow the same path to an open PR. Depends on 7c
 - [x] 7e. Explicit release of work held by an unconfirmed session request: `design.md` section 14. Depends on 7c
 - [x] 8. Two-platform release candidate and offline previews (DEV-01): `design.md` section 15. Depends on 7c. The draft-release job runs only on a version tag and has not run yet
-- [ ] 8A. Replace model.analyze with durable planning and feedback decisions, queue projections and bounded context. Update the protocol, fixtures, recovery and workflow tests (AI-01, PR-01, FC-01). Depends on 8
+- [x] 8A. Replace model.analyze with durable planning and feedback decisions, queue projections and bounded context. Update the protocol, fixtures, recovery and workflow tests (AI-01, PR-01, FC-01). Depends on 8
 - [ ] 8B. Create well-formed GitHub issues without approval, detect likely duplicates and reconcile uncertain creation. Refresh release candidates (GH-03, RC-01). Depends on 8A
 
 ## Deck repository

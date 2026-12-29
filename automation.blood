@@ -89,6 +89,7 @@ priv struct ReleaseWork {
 }
 
 priv struct Automation {
+    decision: str = "", view: str = "",
     release: Option<ReleaseWork> = .None,
     title: str = "", reconcile: bool = false, issue: str = "", number: i64 = 0, mentions: Vec<str> = [],
     last: i64 = 0, resume: i64 = 0, reason: str = "", binding: str, env: Vec<str>, expected: i64 = 0, enabled: bool = false, config: str = ""
@@ -98,6 +99,32 @@ priv fn automation_args(ch: Channel, msg: Incoming, mut opts: Options) -> Automa
     let a = Automation { binding: digest("${digest(ch.host)}:${digest(ch.project)}"), env: ch.gh_env.clone() }
     let project = ""
     let payload = ""
+    if one_of(msg.op,"work.list work.context work.decide") {
+        a.reconcile = true
+        if msg.op == "work.list" {
+            let args: WorkList = std.json.decode(msg.args)?
+            opts.cursor = std.num.parse_u64(args.cursor) ?? 10000001
+            if !one_of(args.view,"pending all") || args.limit < 1 || args.limit > 100 || opts.cursor > 10000000 { fail wire_error("INVALID") }
+            opts.limit = args.limit
+            a.view = args.view.clone()
+            project = args.projectId.clone()
+        } else if msg.op == "work.context" {
+            let args: WorkArgs = std.json.decode(msg.args)?
+            project = args.projectId.clone()
+            opts.id = args.workId.clone()
+        } else {
+            if ch.mode != "work" || ch.dry { fail wire_error("UNAUTHORIZED") }
+            let args = parse_decision(msg.args)?
+            project = args.projectId.clone()
+            opts.id = args.workId.clone()
+            a.decision = std.json.encode(args)
+            if a.decision.contains(ch.cap) || secret(a.decision) { fail wire_error("INVALID") }
+            opts.payload = digest(a.decision)
+        }
+        if project != ch.project { fail wire_error("UNAUTHORIZED") }
+        if msg.op != "work.list" && !opaque(opts.id) { fail wire_error("INVALID") }
+        return a
+    }
     if msg.op == "config.get" {
         let args: GetConfig = std.json.decode(msg.args)?
         project = args.projectId.clone()
@@ -165,7 +192,7 @@ priv struct Snapshot { policy: i64 = 0, manual: bool = false, last: i64 = 0, rev
 
 priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: str, binding: str) -> Snapshot needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
-    if version < 0 || version > 6 { fail wire_error("STORAGE") }
+    if version < 0 || version > 7 { fail wire_error("STORAGE") }
     if version >= 3 && !opts.key.is_empty() && (!opts.dry || opts.rpc == "work.create") {
         let replay = replay_receipt(mut db, opts)?
         if !replay.is_empty() { return Snapshot { replay } }

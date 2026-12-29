@@ -4,6 +4,7 @@ import os
 import fcntl
 import json
 import sqlite3
+import select
 from pathlib import Path
 from contextlib import closing
 
@@ -19,6 +20,8 @@ class Workflow:
     def __init__(self, f, mode="ok", binary=None, copy=False, scan=True, **policy):
         self.f = f
         self.binary = binary or Path(os.environ["FORGE_PROBE"])
+        self.decided = []
+        self.auto = True
         self.raw = False
         root = f.repo.parent
         if not (root / "origin").exists():
@@ -76,6 +79,33 @@ class Workflow:
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute(statement)
 
+    def pending(self, **args):
+        return github.ok(self.peer.call("work.list", view="pending", **args))
+
+    def instructions(self, item):
+        data = github.ok(self.peer.call("work.context", workId=item["workId"]))
+        assert data["item"] == item
+        if "untrustedFeedback" in data:
+            feedback = data["untrustedFeedback"]
+            self.deck.feedback = feedback["findings"]
+            assert feedback["paths"] == ["a"]
+            return dict(workId=item["workId"], decisionId=item["decisionId"], action="fix", summary="fixture",
+                        instructions=["correct the defect"], acceptance=["tests pass"], priority=0, dependencies=[],
+                        likelyPaths=["a"], evidenceIds=[finding["id"] for finding in self.deck.feedback])
+        issue = data.get("untrustedIssue") or data["untrustedTask"]
+        if "untrustedTask" in data:
+            assert issue["body"] == "Build this\nCloses #77" and issue["title"] == "--help"
+        assert "\x1b" not in issue["body"]
+        return dict(workId=item["workId"], decisionId=item["decisionId"], action="start", summary="fixture",
+                    instructions=["implement"], acceptance=["test"], priority=2, dependencies=[], likelyPaths=[],
+                    evidenceIds=[issue.get("issueId") or issue["workId"]])
+
+    def decide(self, args):
+        receipt = github.ok(self.peer.call("work.decide", **args))
+        assert receipt == {key: args[key] for key in ("workId", "decisionId", "action")}
+        self.decided.append(receipt)
+        return receipt
+
     def step(self, lose="", hook=None, op="run", **args):
         if op == "work.resume":
             args.setdefault("expectedRevision", rows(self.f, "select revision from automation")[0][0])
@@ -97,7 +127,12 @@ class Workflow:
             msg = p.receive(300 if op == "run" else 30)
             if msg["id"] == request["id"]:
                 contract.frame(msg, op)
-                return github.ok(msg)
+                result = github.ok(msg)
+                if self.auto and op == "run":
+                    for item in self.pending()["items"]:
+                        if item["decisionKind"] == "initial":
+                            self.decide(self.instructions(item))
+                return result
             contract.frame(msg)
             name = msg["op"]
             if name == "session.send":
@@ -118,24 +153,21 @@ class Workflow:
             result = self.deck.handle(name, msg["args"])
             if hook:
                 hook(name, msg["args"])
-            if name == "model.analyze" and self.deck.data.pop("uncertain", False):
-                p.send(dict(v=1, id=msg["id"], ok=False, error=dict(code="UNKNOWN_OUTCOME",
-                       message="lost", retryable=True, outcome="unknown")))
-                continue
             if lose == name:
                 p.p.kill()
                 p.p.communicate()
                 self.peer = self.connect()
                 return
             reply = dict(v=1, id=msg["id"], ok=True, result=result)
-            if not self.deck.data.get("proposal"):
-                contract.frame(reply, name)
+            contract.frame(reply, name)
             p.send(reply)
 
 
 def schema_five(f):
     w = Workflow(f)
     with closing(sqlite3.connect(w.db)) as db, db:
+        db.execute("drop table pending")
+        db.execute("drop table decisions")
         db.execute("drop table delivery")
         for table in ("issues", "automation"):
             config = json.loads(db.execute(f"select config from {table}").fetchone()[0])
@@ -146,7 +178,7 @@ def schema_five(f):
         db.execute("pragma user_version=5")
     w.raw = True
     w.step()
-    assert rows(f,"pragma user_version") == [(6,)]
+    assert rows(f,"pragma user_version") == [(7,)]
     config = github.ok(w.peer.call("config.get"))
     assert not config["enabled"]
     check, = config["config"]["expectedChecks"]
@@ -160,6 +192,8 @@ def publish(f):
     w = Workflow(f, copy=True)
     # Preserve queued work through both migrations, with explicit re-enablement.
     with closing(sqlite3.connect(w.db)) as db, db:
+        db.execute("drop table pending")
+        db.execute("drop table decisions")
         db.execute("drop table delivery")
         db.execute("drop table workflow")
         db.execute("pragma user_version=4")
@@ -169,10 +203,9 @@ def publish(f):
     w.raw = False
     assert not github.ok(w.peer.call("config.get"))["enabled"]
     github.ok(w.peer.call("enabled.set", key="again", expectedRevision=2, enabled=True))
-    w.step(lose="model.analyze")
     w.step()
     assert w.state() == [("queued", 0)]
-    assert len(w.deck.data["receipts"]) == 1
+    assert len(w.decided) == 1
     assert w.step()["started"] == 1
     w.step(lose="session.create")
     work, key = rows(f, "select work_id,operation_key from attempts where outcome='unknown'")[0]
@@ -211,21 +244,61 @@ def publish(f):
     w.peer.close()
 
 
-def uncertain_model(f):
-    w = Workflow(f)
-    w.step(lose="model.analyze")
-    # With the first process stopped and no durable result, Deck can recompute.
-    key, = w.deck.data["receipts"]
-    w.deck.data["receipts"].clear()
-    w.deck.commit()
-    w.deck.data["uncertain"] = True
+def schema_six(f):
+    w = Workflow(f, "multiple")
+    w.auto = False
     w.step()
-    w.change("update workflow set due=0")
-    w.deck.data["proposal"] = dict(decision="wait")
+    w.decide(w.instructions(w.pending()["items"][0]))
     w.step()
-    assert w.deck.calls == ["model.analyze"] * 3 and list(w.deck.data["receipts"]) == [key]
-    assert rows(f, "select plan from workflow")[0][0]
+    w.step()
+    assert len(w.deck.data["turns"]) == 1
+    with closing(sqlite3.connect(w.db)) as db, db:
+        db.execute("drop table pending")
+        db.execute("drop table decisions")
+        db.execute("update workflow set failures=2,due=9223372036854775807 where command=''")
+        db.execute("pragma user_version=6")
+    w.step()
+    pending, = w.pending()["items"]
+    assert pending["number"] == 2 and pending["decisionKind"] == "initial"
+    assert rows(f, "pragma user_version") == [(7,)]
+    assert len(w.deck.data["turns"]) == len(w.deck.data["sessions"]) == 1
     w.peer.close()
+
+
+def race_decision(f):
+    w = Workflow(f)
+    w.auto = False
+    w.step()
+    item, = w.pending()["items"]
+    args = w.instructions(item)
+    other = w.connect()
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        receipts = list(pool.map(lambda p: github.ok(p.call("work.decide", **args)), [w.peer, other]))
+    assert receipts[0] == receipts[1] and not w.pending()["items"]
+    other.close()
+    w.step()
+    w.step()
+    assert github.ok(w.peer.call("work.decide", **dict(reversed(list(args.items()))))) == receipts[0]
+    github.error(w.peer.call("work.decide", **dict(args, priority=1)), "CONFLICT")
+    one_turn(w)
+
+
+def lost_reply(f):
+    w = Workflow(f)
+    w.auto = False
+    w.step()
+    item, = w.pending()["items"]
+    args = w.instructions(item)
+    w.peer.send(dict(v=1, id="d99", op="work.decide", cap=w.peer.cap, args=dict(projectId="p1", **args)))
+    assert select.select([w.peer.p.stdout], [], [], 15)[0]
+    w.peer.p.stdin.close()
+    w.peer.p.wait(timeout=15)
+    w.peer = w.connect()
+    assert not w.pending()["items"]
+    w.decide(args)
+    assert w.step()["started"] == 1
+    w.step()
+    one_turn(w)
 
 
 def replaced_tree(f):
@@ -354,27 +427,29 @@ def unknown_operation(f):
 
 def planning(f):
     w = Workflow(f)
-    work, = rows(f, "select id from work_items")[0]
-    for proposal in (dict(decision="wait"), dict(decision="fix"), dict(extra=True),
-                     dict(evidenceIds=["I_fake"]), dict(likelyPaths=["../outside"]),
-                     dict(dependencies=[work]), dict(priority=4), dict(decision="ask_user"),
-                     dict(needsUser=True)):
-        w.deck.data["proposal"] = proposal
-        for i in range(1 if "needsUser" in proposal or proposal.get("decision") == "ask_user" else 3):
-            w.change("update workflow set due=0")
-            w.step()
-            assert rows(f, "select plan from workflow") == [("",)]
-            assert not w.deck.data["sessions"] and not f.cli("list")
-            if i < 2 and proposal.get("decision") not in ("ask_user",) and not proposal.get("needsUser"):
-                assert w.state() == [("queued", 0)]
+    w.auto = False
+    w.step()
+    item, = w.pending()["items"]
+    args = w.instructions(item)
+    work = item["workId"]
+    for bad in (dict(action="fix"), dict(extra=True), dict(evidenceIds=["I_fake"]),
+                dict(likelyPaths=["../outside"]), dict(dependencies=[work]), dict(priority=4),
+                dict(instructions=[]), dict(acceptance=[]), dict(action="ask_user"), dict(needsUser=True)):
+        github.error(w.peer.call("work.decide", **dict(args, **bad)), "INVALID")
+        assert w.pending()["items"] == [item]
+    for action in ("wait", "ask_user"):
+        for i in range(3 if action == "wait" else 1):
+            item, = w.pending()["items"]
+            w.decide(dict(workId=work, decisionId=item["decisionId"], action=action, reason="clarify scope"))
+            assert not w.pending()["items"]
+            if w.state() == [("queued", 0)]:
                 assert rows(f, "select due from workflow")[0][0] > 0
+                w.change("update workflow set due=0")
+                w.step()
+                assert item != w.pending()["items"][0]
         assert w.state() == [("attention", 0)]
         assert w.step(op="work.resume", workId=work, expectedState="attention")["state"] == "queued"
-    w.deck.data["reject"] = {"model.analyze": "MODEL_UNAVAILABLE"}
-    for _ in range(3):
-        w.change("update workflow set due=0")
         w.step()
-    assert w.state() == [("attention", 0)]
     w.peer.close()
 
 
@@ -436,7 +511,7 @@ def edited(f):
     w.step(hook=edit)
     assert w.state() == [("queued", 0)] and not w.deck.data["turns"]
     w.step()
-    assert w.deck.calls.count("model.analyze") == 2
+    assert len(w.decided) == 2
     w.step()
 
     def turn(name, args):
@@ -555,7 +630,7 @@ def one_turn(w):
 def toggle_queued(f):
     w = Workflow(f)
     revise(w)
-    assert w.step().get("nextWakeAt") and w.deck.calls == ["model.analyze"]
+    assert w.step().get("nextWakeAt") and len(w.decided) == 1
     w.step()
     w.step()
     one_turn(w)
@@ -569,7 +644,7 @@ def toggle_reserved(f):
     assert w.state() == [("queued", 0)], w.state()
     assert w.step()["started"] == 1
     w.step()
-    assert w.deck.calls.count("model.analyze") == 1
+    assert len(w.decided) == 1
     one_turn(w)
 
 
@@ -578,7 +653,7 @@ def changed_before(f):
     w.step()
     revise(w, True)
     w.step()
-    assert w.deck.calls == ["model.analyze"] * 2 and not f.cli("list"), w.deck.calls
+    assert len(w.decided) == 2 and not f.cli("list"), w.deck.calls
     w.peer.close()
 
 
@@ -614,9 +689,16 @@ def unreadable(f):
 def known_work(f):
     w = Workflow(f, "multiple")
     second = rows(f, "select work_id from issues where number=2")[0][0]
-    inputs = []
-    w.step(hook=lambda name, args: inputs.append(json.loads(args["input"])))
-    assert inputs[0].get("knownWork") == [dict(workId=second, number=2)]
+    w.auto = False
+    w.step()
+    first, = w.pending()["items"]
+    data = github.ok(w.peer.call("work.context", workId=first["workId"]))
+    assert data["knownWork"] == [dict(workId=second, number=2)]
+    w.step()
+    page = w.pending(limit=1)
+    next_page = w.pending(limit=1, cursor=page["nextCursor"])
+    assert page["items"] == [first] and next_page["items"][0]["workId"] == second
+    assert page["fingerprint"] == next_page["fingerprint"]
     w.peer.close()
 
 
@@ -639,14 +721,29 @@ def deferred_session(f):
     one_turn(w)
 
 
-def busy_plan(f):
+def pending_changes(f):
     w = Workflow(f)
-    w.deck.data["reject"] = {"model.analyze": "BUSY"}
-    for _ in range(3):
-        w.change("update workflow set due=0")
-        w.step()
-    assert w.state() == [("queued", 0)], w.state()
-    assert rows(f, "select failures from workflow") == [(0,)]
+    w.auto = False
+    w.step()
+    initial = w.pending()
+    args = w.instructions(initial["items"][0])
+    w.change("update workflow set due=0")
+    w.step()
+    assert w.pending() == initial and w.state() == [("queued", 0)]
+    w.mode.write_text("edited")
+    w.change("update workflow set due=0")
+    w.step()
+    edited, = w.pending()["items"]
+    assert edited["workId"] == args["workId"] and edited["decisionId"] != args["decisionId"]
+    github.error(w.peer.call("work.decide", **args), "STALE")
+    args = w.instructions(edited)
+    github.ok(w.peer.call("enabled.set", key="off", expectedRevision=2, enabled=False))
+    assert not w.pending()["items"]
+    github.error(w.peer.call("work.decide", **args), "DISABLED")
+    github.ok(w.peer.call("enabled.set", key="on", expectedRevision=3, enabled=True))
+    w.step()
+    assert w.pending()["items"][0]["decisionId"] != args["decisionId"]
+    github.error(w.peer.call("work.decide", **args), "STALE")
     w.peer.close()
 
 
@@ -764,8 +861,8 @@ def mixed_capacity(f):
     w.peer.close()
 
 
-corrections = [manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, uncertain_model, changed_create, changed_turn, unknown_operation, schema_five, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
-               toggle_queued, unreadable, busy_plan, changed_before, known_work]
+corrections = [manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, race_decision, lost_reply, changed_create, changed_turn, unknown_operation, schema_five, schema_six, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
+               toggle_queued, unreadable, pending_changes, changed_before, known_work]
 
 
 if __name__ == "__main__":

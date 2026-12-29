@@ -7,7 +7,12 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
     home = f.repo.parent
     def observe(expected, **data):
         (home / "checks").write_text(json.dumps(data))
-        result = tick()
+        pending = w.pending()["items"]
+        if expected == "fix_queued" and pending:
+            w.decide(w.instructions(pending[0]))
+            result = {"actions": []}
+        else:
+            result = tick()
         info = github.ok(w.peer.call("work.inspect", workId=work))
         assert w.state() == [(expected, int(expected == "fixing"))], (data, w.state(), info)
         return result["actions"], info["pr"]
@@ -37,38 +42,57 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         observe("fix_queued", check="SUCCESS", other="FAILURE", duplicate=True, text="failed")
         observe("monitoring", mode="missing", **failure)
         assert len(w.deck.data["turns"]) == 1
-        calls = w.deck.calls.count("model.analyze")
+        calls = len(w.decided)
         secret = "ghp_" + "SYNTHETIC"*4
         observe("attention", check="FAILURE", text="a"*2000 + " " + secret)
-        assert w.deck.calls.count("model.analyze") == calls
+        assert len(w.decided) == calls
         assert all(secret.encode() not in p.read_bytes() for p in f.state.glob("forge.db*"))
         return
     if case == "evidence-input":
-        w.deck.data["feedback"] = dict(decision="wait")
-        calls = w.deck.calls.count("model.analyze")
-        for _ in range(5):
-            _, info = observe("monitoring", **failure)
-        assert w.deck.calls.count("model.analyze") == calls+1 and info["detail"] == "feedback_wait"
+        observe("monitoring", **failure)
+        before = w.pending()
+        item, = before["items"]
+        args = w.instructions(item)
         observe("monitoring", extra=True, **failure)
-        observe("monitoring", extra=True, **failure)
-        assert w.deck.calls.count("model.analyze") == calls+1
-        w.deck.data["feedback"] = dict(decision="proceed")
+        assert w.pending()["fingerprint"] == before["fingerprint"]
+        observe("monitoring", mergeState="BEHIND", **failure)
+        assert not w.pending()["items"]
+        observe("monitoring", **failure)
+        assert w.pending()["fingerprint"] == before["fingerprint"]
+        github.error(w.peer.call("work.decide", **dict(args, evidenceIds=["invented"])), "INVALID")
+        github.error(w.peer.call("work.decide", **dict(args, likelyPaths=["outside"])), "INVALID")
+        github.error(w.peer.call("work.decide", **dict(args, instructions=["git push"])), "INVALID")
         observe("monitoring", check="FAILURE", text="different")
-        _, info = observe("attention", check="FAILURE", text="different")
-        assert w.deck.calls.count("model.analyze") == calls+2
-        assert info["failedChecks"] == 1 and info["detail"] == "unresolved_failure"
+        github.error(w.peer.call("work.decide", **args), "STALE")
+        changed, = w.pending()["items"]
+        reason = dict(workId=work, decisionId=changed["decisionId"], reason="pending results")
+        github.error(w.peer.call("work.decide", action="no_fix", **reason), "INVALID")
+        w.decide(dict(action="wait", **reason))
+        observe("monitoring", check="FAILURE", text="different", extra=True)
+        assert not w.pending()["items"]
+        observe("monitoring", **failure)
+        assert w.pending()["items"][0]["decisionId"] != args["decisionId"]
         return
     if case == "evidence-ci":
-        calls = w.deck.calls.count("model.analyze")
+        calls = len(w.decided)
         for _ in range(2):
             observe("monitoring", other="PENDING", **failure)
-        assert w.deck.calls.count("model.analyze") == calls
+        assert len(w.decided) == calls
         w.change("update delivery set review_due=1000000")
         observe("monitoring", other="PENDING", **failure)
         observe("fix_queued", other="PENDING", **failure)
         observe("monitoring", other="SUCCESS", **failure)
         observe("fix_queued", other="SUCCESS", **failure)
-        assert w.deck.calls.count("model.analyze") == calls+1
+        assert len(w.decided) == calls+1
+        return
+    if case == "evidence-no-fix":
+        review = dict(check="SUCCESS", review="COMMENTED", body="optional suggestion")
+        observe("monitoring", **review)
+        item, = w.pending()["items"]
+        w.decide(dict(workId=work, decisionId=item["decisionId"], action="no_fix", reason="optional change"))
+        observe("ready", **review)
+        observe("attention", human=True, **review)
+        assert len(w.deck.data["turns"]) == 1
         return
     if case == "evidence-long":
         prefix = "a"*1023 + "é"
@@ -78,11 +102,12 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         item, = w.deck.feedback
         assert item["truncated"] and item["excerpt"] == "a"*1023
         review["body"] = prefix+"second"
-        w.deck.data["feedback"] = dict(decision="proceed")
         observe("monitoring", **review)
         observe("monitoring", **review)
-        _, info = observe("attention", **review)
-        assert info["detail"] == "feedback_truncated"
+        pending, = w.pending()["items"]
+        args = w.instructions(pending)
+        github.error(w.peer.call("work.decide", workId=work, decisionId=args["decisionId"],
+                                 action="no_fix", reason="not actionable"), "INVALID")
         assert item["fullDigest"] != w.deck.feedback[0]["fullDigest"]
         return
     if case in ("evidence-limit", "evidence-count"):
@@ -158,12 +183,13 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         name = ["build", "lint", "test", "format"][index] if case == "evidence-budget" else "build"
         failure = dict(check="FAILURE", name=name, text="assertion failed")
         observe("monitoring", **failure)
-        if case == "evidence-model":
-            w.deck.data["uncertain"] = True
-            observe("monitoring", **failure)
-            keys = set(w.deck.data["receipts"])
-            observe("fix_queued", **failure)
-            assert set(w.deck.data["receipts"]) == keys
+        if case == "evidence-decision":
+            pending, = w.pending()["items"]
+            args = w.instructions(pending)
+            receipt = w.decide(args)
+            observe("fixing", **failure)
+            assert github.ok(w.peer.call("work.decide", **args)) == receipt
+            assert len(w.deck.data["turns"]) == 2 and len(w.deck.data["sessions"]) == 1
             return
         observe("fix_queued", **failure)
         if case in ("evidence-crash", "evidence-settled"):
@@ -229,10 +255,10 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             w.deck.data.update(stopped=True, phase="completed")
             w.change("update workflow set stopped=1")
             w.change("update work_items set state='monitoring',reserved=0")
-            analyses = w.deck.calls.count("model.analyze")
+            decisions = len(w.decided)
             observe("fix_queued", extra=True, **failure)
             observe("attention", extra=True, **failure)
-            assert w.deck.calls.count("model.analyze") == analyses
+            assert len(w.decided) == decisions
             assert w.deck.calls.count("session.send") == 2 and len(w.deck.data["turns"]) == 2
             assert rows(f, "select corrections from delivery") == [(1,)]
             return
