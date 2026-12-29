@@ -30,7 +30,7 @@ Migration 3 adds rpc_receipts. For keyed worktree changes, Forge hashes the type
 
 The client commits an unknown attempt before session.create or session.send, keyed by the original operation key and bound to the payload, host, project and policy revision. A confirmed receipt is reused. An uncertain attempt queries operation.get. Accepted, completed and interrupted records must supply their original receipt and matching identities. Only absent with the matching operation and no receipt or identities permits another send. A changed host blocks lookup. A changed policy blocks new admissions and still permits same-host observation. Interruption moves work to attention. Only proof of a stopped attempt releases a reservation. The fake preserves queued user input and drains it once on stop.
 
-The summary purpose returns Summary. The planning purpose returns Analysis. Usage, arbitrary output schemas, and follow-up scheduling remain unsupported.
+The summary purpose returns Summary. The planning and feedback purposes return Analysis. Usage and arbitrary output schemas remain unsupported.
 
 ## Project automation
 
@@ -38,10 +38,10 @@ The [wire grammar](protocol-v1.json) defines all accepted fields. Use a work sco
 
 1. Read config.get. A fresh project has revision 0, enabled false and config null. This revision is separate from Deck's scope revision.
 2. Send config.set with a fresh key and expectedRevision. Both config.set and enabled.set increment the revision and return STALE on a failed comparison. Replacing settings disables automation. The approved locator uses owner, repository and label. Supply their GitHub node IDs in ownerId, repositoryId and labelId, the ownerType, allowedUserIds, remote target branch, profileId and positive profileRevision. Deck must obtain all configuration node IDs with the same `X-Github-Next-Global-ID: 1` header Forge sends on every GraphQL request. Use the new IDs with a type separator (`_`). Legacy base64 IDs fail with INVALID and message `legacy_id`. Fetch current IDs before resubmitting. Names only locate objects. Store no secrets in these fields.
-3. Use enabled.set to authorize a saved configuration. Before enabling, tell the user that enablement authorizes creating and updating Forge’s own GitHub branches, opening PRs and running up to three correction turns per PR with the chosen profile. This version implements publication and lifecycle observation only. Forge verifies repository, owner, label and allowed user IDs with gh. An organization needs at least one allowed human. For a personal repository, allowedUserIds may be empty. On enablement, STALE indicates a revision or observed identity mismatch. UNAUTHORIZED covers scope or recognized gh authentication failures. Both require correction. GITHUB_UNAVAILABLE is retryable and indicates an unavailable or incomplete GitHub response, including unclassified gh failures. Disabling needs no network. A changed Deck policy revision requires renewed enablement before a real run.
+3. Use enabled.set to authorize a saved configuration. Before enabling, tell the user that enablement authorizes creating and updating Forge’s own GitHub branches, opening PRs and running up to three correction turns per PR with the chosen profile. Forge verifies repository, owner, label and allowed user IDs with gh. An organization needs at least one allowed human. For a personal repository, allowedUserIds may be empty. On enablement, STALE indicates a revision or observed identity mismatch. UNAUTHORIZED covers scope or recognized gh authentication failures. Both require correction. GITHUB_UNAVAILABLE is retryable and indicates an unavailable or incomplete GitHub response, including unclassified gh failures. Disabling needs no network. A changed Deck policy revision requires renewed enablement before a real run.
 4. Use run with a fresh key, manual or scheduled trigger and dryRun matching hello. A preview works while disabled and stores no receipt. A real scan requires enablement. Both report queued (would queue for previews), blocked, examined and started (always zero). Use separate reconcile calls to advance the ledger. The feedback trigger is invalid. Dry-run reconciliation returns UNSUPPORTED. Deck owns the timer.
 
-Interval is 5–1440 minutes with default 30. Capacity is 1–2 with default 1. Threshold defaults are 80% CPU, 2097152 KiB and 15% memory, 10485760 KiB and 10% disk. Percentages are 1–100 and KiB values are positive up to 90000000000000000. Allowed users, checks and reviewers each accept up to 32 unique IDs or names. Copy paths follow the CLI's exact relative path validation with a limit of 32. Each template permits 4096 UTF-8 bytes and the normalized configuration permits 65536 bytes. Thresholds and copy approvals apply during reconciliation. Checks and reviewers are reserved for later delivery. The reserved automatic branch for issue N is exactly `deck/issue-N-forge`.
+Interval is 5–1440 minutes with default 30. Capacity is 1–2 with default 1. Threshold defaults are 80% CPU, 2097152 KiB and 15% memory, 10485760 KiB and 10% disk. Percentages are 1–100 and KiB values are positive up to 90000000000000000. Allowed users, checks and reviewers each accept up to 32 unique identities. Automatic admissions use at most one slot per project and two globally. Copy paths follow the CLI's exact relative path validation with a limit of 32. Each template permits 4096 UTF-8 bytes and the normalized configuration permits 65536 bytes. Thresholds and copy approvals apply during reconciliation. The reserved automatic branch for issue N is exactly `deck/issue-N-forge`.
 
 Forge skips individual GitHub requests for known sources and rechecks candidate sources under the writer lock. Real scans save progress with the queue and receipt. A fresh run resumes after the last examined issue and wraps around. A preview can read progress without advancing it. The cursor belongs to the project's configuration and resets on configuration or enablement writes.
 
@@ -90,7 +90,7 @@ Schema 5 adds workflow keyed by issues.work_id. It holds mention IDs, the issue 
 
 Schema 6 adds delivery records and disables automation in existing configurations. Re-enable explicitly. A migrated publishing item requires work.resume. Read-only access does not migrate the database. The first turn asks the agent to validate and commit in the assigned worktree. Only Forge may publish.
 
-Use run with trigger reconcile and a fresh key. Forge settles pending operations against their original intent before rebinding. A run spends at most one slow step on a fetch, checkout, analysis, push or PR creation. It also observes at most one due monitored PR. Monitoring holds no slot and never reports ready. Schedule the earliest nextWakeAt independently of scan intervals. Local continuation has a one-second minimum, open PRs poll after 60 seconds and temporary failures back off from 30 seconds to five minutes. Disabled automation starts no new effect.
+Use run with trigger reconcile and a fresh key. Forge settles pending operations against their original intent before rebinding. A run spends at most one slow step on a fetch, checkout, analysis, push, PR creation or full observation of one due PR. Monitoring holds no slot. Schedule the earliest nextWakeAt independently of scan intervals. Local continuation has a one-second minimum, open PRs poll after 60 seconds and temporary failures back off from 30 seconds to five minutes. Disabled automation starts no new effect.
 
 The automatic checkout starts at the exact target commit verified through GitHub and Git. A matching origin may use GitHub HTTPS, GitHub SSH or a simple SSH alias with the same path. Network Git uses the verified GitHub.com HTTPS locator, restricted configuration and a fixed gh helper. A pre-push hook in the effective repository, global or system hooks directory blocks pushing by default. skipPushHooks defaults to false. Set it only when the project explicitly relies on CI. Alternatively push the exact inspected head through the project workflow and resume. Forge never executes a project hook.
 
@@ -102,4 +102,75 @@ The first push uses an exact absent-ref lease. Before publication a different re
 
 After an uncertain creation Forge searches all PR states, verifies the actor, repositories, head, target, issue reference and marker, and adopts one exact match. Other edits to the body, such as a review bot's summary, do not prevent adoption. Three complete empty reads produce pr_outcome_unknown. Explicit resume requires another complete empty lookup before a new attempt. Incomplete evidence defers. A conflicting match ends the attempt with attention. Cleanup can detach this work without resending creation or claiming the conflicting PR.
 
-Actions include publishing, monitoring, deferred, attention, closed and merged. Status.pr is the nullable immutable ID. work.inspect.pr includes id, number, url, state, headOid, target, targetOid and observedAt in UTC milliseconds. After association, Forge follows the immutable PR ID, number and repository. Body edits, retargeting and new commits do not authorize another push. Both cleanup planning and application read the PR live, including for detached and attention work. An open or unreadable PR or unsettled publication blocks cleanup. A terminal plan binds the observed PR identity, state, target and head. Removal requires a matching fresh observation and transitions to cleaned. The branch and permanent issue association remain.
+Actions include publishing, monitoring, review_timeout, fix_queued, fixing, ready, deferred, attention, closed and merged. Status.pr is the nullable immutable ID. work.inspect.pr includes id, number, url, state, headOid, target, targetOid and observedAt in UTC milliseconds. After association, Forge follows the immutable PR ID, number and repository. Body edits, retargeting and new commits do not authorize another push. Both cleanup planning and application read the PR live, including for detached and attention work. An open or unreadable PR or unsettled publication blocks cleanup. A terminal plan binds the observed PR identity, state, target and head. Removal requires a matching fresh observation and transitions to cleaned. The branch and permanent issue association remain.
+
+## Evidence and correction
+
+Set reviewers explicitly to a list of GitHub Bot node IDs, verified on
+enablement. An empty list selects no automated reviewers. A login, user ID
+or application ID cannot certify a bot review. reviewTimeoutMinutes is
+5–1440 and defaults to 60. A submitted current-head approval qualifies.
+For tied latest submission times, combine the bot’s findings and require
+every tied review to qualify. A commented review requires classification
+of current findings. An issue
+comment alone cannot complete review. A missing review produces one
+review_timeout action with expected_reviewer_missing per published head.
+Monitoring continues after the deadline.
+
+Each expectedChecks entry requires context and kind (check, status or
+either). A check may include appId, a GraphQL App node ID. Normalized output uses null when unconstrained. allowNeutral and
+allowSkipped default to false. Requirements add to repository policy and
+observed checks and statuses on the head and applicable test merge. Only
+completed successes and explicitly accepted exceptions satisfy them.
+Every run with the same context and source must satisfy policy. A later
+success cannot mask a failure. targetOid is the current target ref tip.
+GitHub's PR baseRefOid may lag it. Both observations must be stable during
+pagination and both contribute to the evidence digest.
+allowNoChecks defaults to false. If true, a check-free PR needs consistent
+complete observations at least 60 seconds apart. Ready PRs poll every five
+minutes. Missing pages, policy or mergeability prevent readiness.
+
+work.inspect.pr also includes evidenceState (unknown, pending, failed,
+actionable, satisfied or incomplete), nonnegative counts pendingChecks,
+failedChecks, pendingReviewers, actionableFindings and correctionCount,
+and optional reviewerDeadlineAt, notifiedAt (UTC milliseconds) and detail.
+Monitoring details include checks_missing, checks_pending, review_pending,
+review_without_head, mergeability_unknown and feedback_pending. A branch
+behind its target stays pending with branch_behind. Forge never updates
+the base automatically. Incomplete reads revoke ready or fix_queued and
+defer with incomplete_evidence. Ready reports evidence_satisfied.
+Human change requests and open current human threads require attention
+with human_feedback. Forge never approves, merges or posts feedback.
+
+model.analyze with purpose feedback and schemaVersion 1 receives a JSON
+string matching FeedbackInput. Forge waits for observed checks to finish
+before classification, up to reviewTimeoutMinutes from publication of
+the head, even without reviewers. This deadline cannot satisfy a check.
+Only FAILURE annotations contribute to diagnostics for the model.
+
+The input limit is 32 KiB, with at most 200 paths and 32 findings.
+Forge screens full text for secrets before limiting each excerpt to 1024
+UTF-8 bytes. Each FeedbackFinding includes truncated and fullDigest, the
+BLAKE3 digest of the full finding text. Combined excerpts exceeding 16 KiB,
+too many findings or oversized input require attention with feedback_limit.
+A shortened finding may support a fix. If classification returns wait or
+proceed with truncated findings, Forge requests attention with
+feedback_truncated, including for COMMENTED reviews.
+
+The output limit is 24576 bytes. Use priority zero and no dependencies. fix requires
+instructions, acceptance and current synthetic evidenceIds. Proposed paths
+must be in scope. wait holds with feedback_wait until the head, target
+or findings change. Unrelated passing checks do not repeat classification.
+ask_user or needsUser requires attention. proceed with a failed check
+requires attention with unresolved_failure.
+
+fix_queued holds no slot. After revalidation Forge reserves capacity and
+journals session.send together, using kind followup, the original contract
+revision, expectedLastCommandId and turn:<work>:fix:<digest>. A lost reply
+is reconciled via operation.get. Only confirmed admission charges the budget.
+The same findings on one head cannot trigger another turn. Two consecutive
+corrections of a recurring failure class or three corrections per PR stop
+further corrections with repeated_failure or correction_limit. A correction
+without a new nonempty commit reports no_progress. A changed command,
+queued input or a foreign head stops automation. The correction follows the
+same publication checks and exact fast-forward lease on the existing PR.

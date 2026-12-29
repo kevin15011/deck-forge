@@ -50,10 +50,11 @@ def migration(f):
         assert rows(f, "pragma user_version") == [(6,)]
         f.cli("cleanup", item["id"], "--confirm", plan["id"])
     assert not f.cli("list")
-    for version in (2, 3, 4):
+    for version in (2, 3, 4, 5):
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("drop table delivery")
-            db.execute("drop table workflow")
+            if version < 5:
+                db.execute("drop table workflow")
             if version < 4:
                 db.execute("drop table issues")
                 db.execute("drop table automation")
@@ -177,8 +178,8 @@ def pairs():
                  preparing="workspace_ready attention queued", workspace_ready="session_ready attention queued",
                  session_ready="working attention queued", working="publishing waiting_user attention",
                  waiting_user="working", publishing="monitoring attention closed merged",
-                 monitoring="fix_queued ready closed merged attention", fix_queued="fixing",
-                 fixing="publishing waiting_user attention", ready="monitoring closed merged",
+                 monitoring="fix_queued ready closed merged attention", fix_queued="fixing monitoring closed merged attention",
+                 fixing="publishing waiting_user attention closed merged", ready="monitoring closed merged attention",
                  attention="working", closed="cleaned", merged="cleaned",
                  excluded="", detached="", cleaned="")
     for old, targets in edges.items():

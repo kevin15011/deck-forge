@@ -18,6 +18,7 @@ priv fn clear_intent(flow: Flow, job: Job, key: str, reason: str) needs { std.os
             if one_of(reason, "BUSY RATE_LIMITED") { defer_work(mut db, job, reason)? }
             else { postpone(mut db, job, false, reason, one_of(reason, "APPROVAL_REQUIRED STALE CONFLICT UNAUTHORIZED UNSAFE DISABLED"))? }
         }
+        if job.state == "fix_queued" { settle(mut db,job.id)? }
         if reason.is_empty() { clear_deferral(mut db, job.id)? }
         let _ = db.exec("COMMIT")?
     })?
@@ -35,7 +36,7 @@ priv fn defer_read(flow: Flow, job: Job, code: str) needs { std.os.Libc, std.sys
 }
 
 priv fn recover_session(mut ch: Channel, flow: Flow, job: Job) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
-    let key = if job.uncertain == "session.create" { "session:${job.id}" } else { "turn:${job.id}:initial" }
+    let key = job.pending_key.clone()
     let record = operation_get(mut ch, key, job.uncertain) catch {
         Problem { code: 6, .. } => fail invalid(),
         Problem { wire, .. } => return defer_read(flow, job, wire)?,
@@ -59,6 +60,13 @@ priv fn check_completed(mut db: bsqlite.Database, job: Job, until: u64) needs { 
         return
     }
     let _ = db.exec_params("UPDATE workflow SET git_reads=0,due=0 WHERE work_id=?", [value(job.id)])?
+    if job.state == "fixing" || job.previous == "fixing" {
+        let d = delivery(mut db,job.id)?
+        if status.head == d.published || (git(tree.path,["diff","--no-ext-diff","--no-textconv","--name-only",d.published.clone(),status.head.clone(),"--"],until) ?? "").is_empty() {
+            advance(mut db,job.id,.Attention,"no_progress")?
+            return
+        }
+    }
     if status.head != tree.base || !status.changes.is_empty() { advance(mut db, job.id, .Publishing, "verify_candidate")? }
     else { advance(mut db, job.id, .Attention, "No verified changes")? }
 }
@@ -82,6 +90,23 @@ priv fn observe_session(mut ch: Channel, flow: Flow, job: Job, resume: bool = fa
         command.phase.clone()
     } else { info.phase.clone() }
     let stopped = (info.activeAttempt is .Some(active) && active.stopped) && !info.pendingInput && !one_of(info.phase, "running queued waiting_approval")
+    // Terminal lifecycle takes precedence over a no-progress hold. A PR
+    // observation by itself can never establish that the command stopped.
+    if !resume && job.current && stopped && (job.state == "fixing" || (job.state == "waiting_user" && job.previous == "fixing")) {
+        let d = load_delivery(flow,job.id)?
+        let pr = known_pull(flow,job,d) catch {
+            Problem { .. } => {
+                finish_step(flow,job,d,"incomplete_evidence")?
+                return ""
+            },
+            _ => ?,
+        }
+        if pr.state != "OPEN" {
+            observe_pull(mut d,pr)
+            finish_step(flow,job,d,"monitoring")?
+            return ""
+        }
+    }
     std.sys.Fs.with_lock(flow.lock, .ExclusiveNonBlocking, || -> str {
         let db = bsqlite.Database.open_rw(flow.path)?
         defer bsqlite.Database.close(move db)
@@ -96,18 +121,18 @@ priv fn observe_session(mut ch: Channel, flow: Flow, job: Job, resume: bool = fa
                 let _ = db.exec_params("UPDATE delivery SET candidate_oid='',accepted_digest='',hook_digest='',observed_digest='',push_rejections=0 WHERE work_id=?",[value(job.id)])?
             }
             if job.previous == "session_ready" { advance(mut db, job.id, .SessionReady, "", true)? }
-            advance(mut db, job.id, .Working, "", true)?
+            advance(mut db, job.id, if job.previous == "fixing" { .Fixing } else { .Working }, "", true)?
             let _ = db.exec_params("UPDATE workflow SET git_reads=0,due=0,command=?,stopped=0 WHERE work_id=?", [value(last),value(job.id)])?
-            let result = resume_answer(mut db, flow, job, "working")?
+            let result = resume_answer(mut db, flow, job, if job.previous == "fixing" { "fixing" } else { "working" })?
             let _ = db.exec("COMMIT")?
             return result
         }
-        if one_of(job.state, "working waiting_user") {
+        if one_of(job.state, "working fixing waiting_user") {
             let waiting = !revised && !newer && (phase == "waiting_approval" || (info.pendingInput && !one_of(phase, "interrupted failed cancelled unknown")))
             if waiting {
-                if job.state == "working" { advance(mut db, job.id, .WaitingUser, "Waiting for user")? }
+                if one_of(job.state,"working fixing") { advance(mut db, job.id, .WaitingUser, "Waiting for user")? }
             } else {
-                if job.state == "waiting_user" { advance(mut db, job.id, .Working, "", true)? }
+                if job.state == "waiting_user" { advance(mut db, job.id, if job.previous == "fixing" { .Fixing } else { .Working }, "", true)? }
                 if revised || newer || last.is_empty() { advance(mut db, job.id, .Attention, "Session command changed")? }
                 else if phase == "completed" && stopped && (info.command is .Some(c) && c.phase == "completed") {
                     check_completed(mut db, job, flow.opts.until)?

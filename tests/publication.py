@@ -28,7 +28,12 @@ def run_case(f, case):
     fetch.write_text("unchanged")
     refs = f.git("show-ref")
     (f.repo / "secret").write_text("ignored")
-    w = Workflow(f, copy=True)
+    policy = {"evidence-policy": dict(expectedChecks=[dict(context="build", kind="check", appId="APP_1",
+                                                            allowNeutral=True, allowSkipped=True)]),
+              "evidence-free": dict(allowNoChecks=True), "evidence-review": dict(reviewers=["BOT_1"])}
+    if case in ("evidence-long", "evidence-tied", "evidence-limit", "evidence-count", "evidence-ci"):
+        policy[case] = policy["evidence-review"]
+    w = Workflow(f, copy=True, **policy.get(case, {}))
     w.step()
     w.step()
     w.raw = True
@@ -270,6 +275,10 @@ def run_case(f, case):
         assert title.startswith("feat: [parser] <T> & ") and "@team" not in title and "team" in title
     if case == "compatible":
         assert json.loads((home / "input").read_text())["title"] == "Issue 1"
+    if case.startswith("evidence"):
+        from readiness import exercise_pr
+        exercise_pr(case, f, w, tick, update_pr, path, work, target)
+        return w.peer.close()
     if case not in ("pr-closed", "pr-merged"):
         assert w.state() == [("monitoring", 0)], (case, w.state(), rows(f, "select reason from work_items"))
         w.change("update workflow set due=0")
@@ -299,7 +308,8 @@ def run_case(f, case):
             update_pr(headRefOid="a"*40, baseRefName="release")
             tick()
             info = github.ok(w.peer.call("work.inspect", workId=work))
-            assert w.state() == [("monitoring", 0)] and info["pr"]["headOid"] == "a"*40
+            assert w.state() == [("attention", 0)] and info["pr"]["headOid"] == "a"*40
+            assert info["reason"] == "remote_head_changed"
             assert info["pr"]["target"] == "release" and (home / "pushes").read_text() == "1"
             w.mode.write_text("mention")
             tick()
@@ -344,6 +354,6 @@ def exercise(case):
 
 
 if __name__ == "__main__":
-    cases = "normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
+    cases = "evidence evidence-revoke evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-policy evidence-input evidence-replay evidence-crash evidence-settled evidence-fix evidence-user evidence-head evidence-free evidence-review evidence-repeat evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         list(pool.map(exercise, sys.argv[1:] or cases.split()))

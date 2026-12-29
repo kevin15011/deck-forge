@@ -79,7 +79,7 @@ priv struct Analysis { analysisId: str, @std.Json(raw: true) output: str }
 priv struct Analyze { key: str, projectId: str, profileId: str, profileRevision: i64, purpose: str, input: str, schemaVersion: i64 = 1 }
 
 priv fn model_analyze(mut ch: Channel, request: Analyze) -> Analysis needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
-    if request.projectId != ch.project || request.schemaVersion != 1 || !one_of(request.purpose, "summary planning") ||
+    if request.projectId != ch.project || request.schemaVersion != 1 || !one_of(request.purpose, "summary planning feedback") ||
         !opaque(request.key) || !opaque(request.profileId) || request.profileRevision < 1 || request.input.len() > 65536 { fail invalid() }
     let raw = ask(mut ch, "model.analyze", std.json.encode(request))?
     let a: Analysis = std.json.decode(raw) catch { _ => fail refused("invalid_analysis") }

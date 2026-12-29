@@ -16,20 +16,20 @@ priv fn printable(text: str) -> bool {
 }
 
 // Check every dependency edge under the same lock as the plan update.
-priv fn proposal(mut db: bsqlite.Database, job: Job, raw: str) -> Proposal needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+priv fn proposal(mut db: bsqlite.Database, job: Job, raw: str, feedback: bool = false) -> Proposal needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     if raw.len() > 24576 { fail invalid() }
     let p: Proposal = std.json.decode(raw) catch { _ => fail invalid() }
-    if !one_of(p.decision, "proceed wait ask_user") || p.priority < 0 || p.priority > 3 ||
+    if !one_of(p.decision, if feedback { "fix proceed wait ask_user" } else { "proceed wait ask_user" }) || p.priority < 0 || p.priority > 3 ||
         !printable(p.summary) || !printable(p.reason) || p.summary.trim().is_empty() ||
         p.summary.len() > 4096 || p.reason.len() > 1024 || !valid_list(p.dependencies) ||
-        !valid_list(p.evidenceIds) || (p.decision == "proceed" && (p.instructions.is_empty() || p.acceptance.is_empty())) {
+        !valid_list(p.evidenceIds) || (p.decision == (if feedback { "fix" } else { "proceed" }) && (p.instructions.is_empty() || p.acceptance.is_empty())) {
         fail invalid()
     }
     for lines in [p.instructions.clone(), p.acceptance.clone()] {
         if lines.len() > 16 { fail invalid() }
         for line in lines { if !printable(line) || line.trim().is_empty() || line.len() > 1024 { fail invalid() } }
     }
-    for id in p.evidenceIds { if id != job.issue.id { fail invalid() } }
+    for id in p.evidenceIds { if !feedback && id != job.issue.id { fail invalid() } }
     validate_paths(p.likelyPaths)?
     for path in p.likelyPaths { if path.len() > 512 || path.starts_with("-") { fail invalid() } }
     let seen = Set.new<str>()

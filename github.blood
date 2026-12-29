@@ -45,7 +45,7 @@ priv fn require_node(id: str) fails { Problem } {
     if !id.contains("_") { fail Problem { code: 3, wire: "INVALID", message: "legacy_id" } }
 }
 
-priv fn graphql(c: Config, env: Vec<str>, until: u64, query: str, extra: Vec<str>) -> Repository needs { std.sys.Process } fails { Problem } {
+priv fn graph_source(c: Config, env: Vec<str>, until: u64, query: str, extra: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
     let cmd = std.sys.command("gh")
     cmd.cwd = "/"
     cmd.env = .Some(env.clone())
@@ -68,6 +68,11 @@ priv fn graphql(c: Config, env: Vec<str>, until: u64, query: str, extra: Vec<str
     let src = result.stdout.to_str() catch { _ => fail incomplete() }
     let p = std.json.Pull.new(src)
     if !(unique_fields(mut p, 0) ?? false) || !p.at_end() { fail incomplete() }
+    src.clone()
+}
+
+priv fn graphql(c: Config, env: Vec<str>, until: u64, query: str, extra: Vec<str>) -> Repository needs { std.sys.Process } fails { Problem } {
+    let src = graph_source(c,env,until,query,extra)?
     let reply: GraphResponse = std.json.decode(src) catch { _ => fail incomplete() }
     if !reply.errors.is_empty() { fail incomplete() }
     let repo = reply.data.repository
@@ -83,8 +88,12 @@ priv fn graphql(c: Config, env: Vec<str>, until: u64, query: str, extra: Vec<str
     if label.id != c.labelId { fail refused("label_changed") }
     if query == BIND_QUERY {
         let .Some(users) = reply.data.users else { fail incomplete() }
-        if users.len() != c.allowedUserIds.len() { fail incomplete() }
-        for i in 0..users.len() {
+        if users.len() != c.allowedUserIds.len()+c.reviewers.len() { fail incomplete() }
+        for i in 0..c.reviewers.len() {
+            let bot = users[c.allowedUserIds.len()+i]
+            if bot.kind != "Bot" || bot.id != c.reviewers[i] { fail refused("user_changed") }
+        }
+        for i in 0..c.allowedUserIds.len() {
             require_node(users[i].id)?
             if users[i].kind != "User" || users[i].id != c.allowedUserIds[i] { fail refused("user_changed") }
         }
@@ -95,6 +104,10 @@ priv fn graphql(c: Config, env: Vec<str>, until: u64, query: str, extra: Vec<str
 priv fn bindings(c: Config, env: Vec<str>, until: u64) needs { std.sys.Process } fails { Problem } {
     let args: Vec<str> = []
     for id in c.allowedUserIds {
+        args.push("-f")
+        args.push("users[]=$id")
+    }
+    for id in c.reviewers {
         args.push("-f")
         args.push("users[]=$id")
     }

@@ -26,13 +26,14 @@ priv fn stage_name(stage: Stage) -> str {
 
 priv fn transition(old: Stage, next: Stage, previous: str, resolved: bool, terminal_pr: bool = false) -> bool {
     if old == next { return false }
-    if next == .Cleaned && terminal_pr && (old == .Detached || old == .Attention || old == .Monitoring) { return true }
+    if next == .Cleaned && terminal_pr && (old == .Detached || old == .Attention || old == .Monitoring || old == .FixQueued || old == .Ready) { return true }
     match old {
         .Excluded | .Detached | .Cleaned => return false,
         .Closed | .Merged => return next == .Cleaned,
         _ => (),
     }
     if next == .Detached { return true }
+    if (next == .Closed || next == .Merged) && (old == .Fixing || (old == .WaitingUser && previous == "fixing")) { return true }
     match old {
         .Discovered => next == .Queued || next == .Excluded || next == .Attention,
         .Queued => next == .Preparing || next == .Attention,
@@ -43,8 +44,8 @@ priv fn transition(old: Stage, next: Stage, previous: str, resolved: bool, termi
         .WaitingUser => resolved && previous == stage_name(next) && (next == .Working || next == .Fixing),
         .Publishing => next == .Monitoring || next == .Attention || next == .Closed || next == .Merged,
         .Monitoring => next == .FixQueued || next == .Ready || next == .Closed || next == .Merged || next == .Attention,
-        .FixQueued => next == .Fixing,
-        .Ready => next == .Monitoring || next == .Closed || next == .Merged,
+        .FixQueued => next == .Fixing || next == .Monitoring || next == .Attention || next == .Closed || next == .Merged,
+        .Ready => next == .Monitoring || next == .Attention || next == .Closed || next == .Merged,
         .Attention => resolved && previous == stage_name(next),
         _ => false,
     }
@@ -70,7 +71,7 @@ priv fn can_resume(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs
     let total = scalar(db.query("SELECT count(*) FROM work_items WHERE reserved=1")?)
     let capacity = scalar(db.query_params("SELECT capacity FROM projects WHERE id=?", [value(project)])?)
     let used = scalar(db.query_params("SELECT count(*) FROM work_items WHERE reserved=1 AND project_id=?", [value(project)])?)
-    total >= 0 && total < GLOBAL_LIMIT && used >= 0 && used < capacity
+    total >= 0 && total < GLOBAL_LIMIT && used == 0 && used < capacity
 }
 
 priv fn advance(mut db: bsqlite.Database, id: str, next: Stage, reason: str, resolved: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {

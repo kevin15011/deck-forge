@@ -11,7 +11,7 @@ from rpc import Peer
 
 config = dict(owner="owner", repository="repo", repositoryId="R_repo", ownerId="U_owner", ownerType="User",
               label="--help", labelId="LA_label", allowedUserIds=["U_allowed"], target="main",
-              profileId="dev", profileRevision=1)
+              profileId="dev", profileRevision=1, reviewers=[])
 
 
 def ok(reply):
@@ -38,10 +38,13 @@ def configure(f):
     assert ok(peer.call("config.get")) == dict(revision=0, enabled=False, config=None)
     args = dict(key="config", expectedRevision=0, config=config)
     for changes in (dict(intervalMinutes=4), dict(intervalMinutes=1441), dict(capacity=3),
+                    dict(reviewTimeoutMinutes=4), dict(reviewTimeoutMinutes=1441), dict(reviewers=["BOT_1"]*2),
+                    dict(expectedChecks=[dict(context="ci", kind="check")]*2),
                     dict(copyPaths=["../bad"]), dict(extra=True), dict(thresholds=dict(extra=True)),
                     dict(allowedUserIds=["U_allowed"]*33), dict(templates=dict(commit="a"*4097))):
         error(peer.call("config.set", **dict(args, config=dict(config, **changes))), "INVALID")
     assert not f.state.exists()
+    args["config"] = dict(config, expectedChecks=[dict(context="build", kind="either")])
     result = ok(peer.call("config.set", **args))
     assert result["config"]["intervalMinutes"] == 30
     assert ok(peer.call("config.set", **args)) == result

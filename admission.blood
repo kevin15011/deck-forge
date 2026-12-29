@@ -1,6 +1,6 @@
 namespace deck_forge
 
-priv struct Guard { flow: Flow, job: Job }
+priv struct Guard { flow: Flow, job: Job, sample: Option<Sample> = .None }
 priv struct Admission { key: str, kind: str, work: str, args: str }
 
 // A committed unknown record covers a crash even before the first byte leaves.
@@ -13,26 +13,38 @@ priv fn journal(ch: Channel, a: Admission, receipt: str = "", recovering: bool =
         let expected = digest("${std.json.encode(ch.host)}:${std.json.encode(ch.project)}:${ch.revision}:${a.args}")
         let rows = db.query_params("SELECT expected,receipt,kind,work_id FROM attempts WHERE operation_key=?", [value(a.key)])?
         let now = std.sys.Clock.wall().ns
+        let fix = a.kind == "session.send" && a.key.starts_with("turn:${a.work}:fix:")
         if rows.is_empty() {
             if !receipt.is_empty() { fail invalid() }
             if ch.guard is .Some(g) {
                 authorize(mut db, g.flow, g.job)?
                 let .Some(tree) = g.job.tree else { fail wire_error("UNSAFE") }
                 let .Some(seen) = inspect(tree, g.flow.opts.until)? else { fail wire_error("UNSAFE") }
-                if seen.head != tree.base || seen.locked { fail wire_error("UNSAFE") }
+                let expected_head = if fix { delivery(mut db,a.work)?.published.clone() } else { tree.base.clone() }
+                if seen.head != expected_head || seen.locked { fail wire_error("UNSAFE") }
             }
             let _ = db.exec("BEGIN")?
-            if a.kind == "session.send" && ch.guard is .Some(g) {
+            if fix {
+                let .Some(g) = ch.guard else { fail invalid() }
+                let .Some(sample) = g.sample else { fail invalid() }
+                let d = delivery(mut db,a.work)?
+                if a.key != "turn:${a.work}:fix:${d.fix}" || !correction_limit(d).is_empty() { fail refused("no_progress") }
+                let plan: Proposal = std.json.decode(g.job.plan) catch { _ => fail invalid() }
+                if !gate(sample,std.sys.Clock.wall().ns,g.flow.config.thresholds).is_empty() { fail refused("resources") }
+                if !can_resume(mut db,a.work)? || !dependencies_ready(mut db,std.json.encode(plan.dependencies))? { fail refused("capacity") }
+                if db.exec_params("UPDATE work_items SET reserved=1 WHERE id=? AND reserved=0 AND EXISTS(SELECT 1 FROM workflow WHERE work_id=? AND stopped=1 AND command=?)",[value(a.work),value(a.work),value(g.job.command)])? != 1 { fail refused("capacity") }
+            } else if a.kind == "session.send" && ch.guard is .Some(g) {
                 let _ = db.exec_params("UPDATE delivery SET production_config=?,production_issue=? WHERE work_id=?",
                     [value(std.json.encode(g.flow.config)),value(g.job.fingerprint),value(a.work)])?
             }
-            let stage = if a.kind == "session.create" { "workspace_ready" } else { "session_ready" }
+            let stage = if a.kind == "session.create" { "workspace_ready" } else if fix { "fix_queued" } else { "session_ready" }
             if db.exec_params("INSERT INTO attempts(operation_key,work_id,kind,expected,outcome,started) SELECT ?,id,?,?,'unknown',? FROM work_items WHERE id=? AND state=?",
                 [value(a.key), value(a.kind), value(expected), .Int(now), value(a.work), value(stage)])? != 1 { fail invalid() }
             let _ = db.exec("COMMIT")?
             return (true, "")
         }
         let row = rows.rows[0].vals
+        if fix && !recovering && receipt.is_empty() { fail refused("no_progress") }
         if (!recovering && field(row[0])? != expected) || field(row[2])? != a.kind || field(row[3])? != a.work { fail refused("CONFLICT") }
         let prior = field(row[1])?
         if receipt.is_empty() || !prior.is_empty() { return (false, prior) }
@@ -44,7 +56,13 @@ priv fn journal(ch: Channel, a: Admission, receipt: str = "", recovering: bool =
             let turn: TurnReceipt = std.json.decode(receipt) catch { _ => fail invalid() }
             let _ = db.exec_params("UPDATE workflow SET command=?,stopped=0 WHERE work_id=?", [value(turn.commandId),value(a.work)])?
         }
-        advance(mut db, a.work, if a.kind == "session.create" { .SessionReady } else { .Working }, "")?
+        if fix {
+            let d = delivery(mut db,a.work)?
+            let history = d.summary.classes.clone()
+            for item in d.summary.classes { if d.classes.contains(item) { history.push(item.clone()) } }
+            if db.exec_params("UPDATE delivery SET corrections=corrections+1,last_classes=?,candidate_oid='',accepted_digest='',hook_digest='',push_rejections=0 WHERE work_id=? AND corrections<3",[value(std.json.encode(history)),value(a.work)])? != 1 { fail invalid() }
+        }
+        advance(mut db, a.work, if fix { .Fixing } else if a.kind == "session.create" { .SessionReady } else { .Working }, "")?
         let _ = db.exec("COMMIT")?
         (false, receipt.clone())
     })?
@@ -86,7 +104,7 @@ priv fn interrupted(ch: Channel, work: str, stopped: bool) needs { std.sys.Fs, s
         defer bsqlite.Database.close(move db)
         prepare(mut db, false)?
         let _ = db.exec("BEGIN")?
-        if !db.query_params("SELECT id FROM work_items WHERE id=? AND state='working'", [value(work)])?.is_empty() {
+        if !db.query_params("SELECT id FROM work_items WHERE id=? AND state IN ('working','fixing')", [value(work)])?.is_empty() {
             advance(mut db, work, .Attention, "Interrupted turn. Review partial work before continuing.")?
         }
         if stopped { settle(mut db, work)? }

@@ -84,6 +84,23 @@ sys.exit(code)
     source = folder / "admission.blood"
     source.write_text(source.read_text().replace("needs { std.sys.Fs, std.sys.Clock }",
                                                  "needs { std.sys.Fs, std.sys.Clock, std.sys.Process }"))
+    code = source.read_text()
+    for point, marker in [('return (true, "")', 'before-followup'),
+                          ('let _ = db.exec("COMMIT")?\n        (false, receipt.clone())', 'before-charge'),
+                          ('(false, receipt.clone())', 'after-charge')]:
+        assert code.count(point) == 1
+        guard = 'if fix && (std.sys.Fs.exists("${ch.state}/' + marker + '") ?? false) { let _ = git(".", ["boundary"]) ?? "" }\n        '
+        code = code.replace(point, guard + point)
+    # Host delivery can race a duplicate receipt. Repeat the exact admission
+    # journal operation and require the already committed result.
+    point = "if record.state == \"interrupted\" ||"
+    assert code.count(point) == 1
+    source.write_text(code.replace(point, """
+    if recovering && a.key.contains(":fix:") {
+        let (_, replay) = journal(ch,a,std.json.encode(r),true)?
+        if replay != saved { fail invalid() }
+    }
+    """ + point))
     source = folder / "protocol.blood"
     source.write_text(source.read_text().replace("handshake(mut ch)?", """handshake(mut ch)?
     if std.sys.Fs.exists("${ch.state}/client") ?? false {

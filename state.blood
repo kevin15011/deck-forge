@@ -20,6 +20,21 @@ priv fn scalar(rows: bsqlite.RowSet) -> i64 {
     -1
 }
 
+@derive(std.Json)
+priv struct LegacyChecks { expectedChecks: Vec<str> = [] }
+
+// Schema 5 wrote canonical JSON with expectedChecks as a list of names.
+// Preserve all other settings, including the original reviewer identities.
+priv fn upgrade_checks(raw: str) -> str fails { Problem } {
+    let old: LegacyChecks = std.json.decode(raw) ?? LegacyChecks {}
+    if old.expectedChecks.is_empty() { return raw.clone() }
+    let parts = raw.split("\"expectedChecks\":${std.json.encode(old.expectedChecks)}")
+    if parts.len() != 2 { fail wire_error("STORAGE") }
+    let checks: Vec<ExpectedCheck> = []
+    for name in old.expectedChecks { checks.push(ExpectedCheck { context: name.clone(), kind: "either" }) }
+    "${parts[0]}\"expectedChecks\":${std.json.encode(checks)}${parts[1]}"
+}
+
 priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
     if version < 0 || version > 6 { fail refused("Unknown schema. Check the Forge version.") }
@@ -59,7 +74,14 @@ priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fa
     }
     if version < 6 {
         let _ = db.exec("BEGIN; UPDATE automation SET enabled=0")?
-        let _ = db.exec("CREATE TABLE delivery(work_id TEXT PRIMARY KEY REFERENCES issues(work_id), production_config TEXT NOT NULL DEFAULT '', production_issue TEXT NOT NULL DEFAULT '', accepted_digest TEXT NOT NULL DEFAULT '', hook_digest TEXT NOT NULL DEFAULT '', push_rejections INTEGER NOT NULL DEFAULT 0, observed_digest TEXT NOT NULL DEFAULT '', target_oid TEXT NOT NULL DEFAULT '', candidate_oid TEXT NOT NULL DEFAULT '', published_oid TEXT NOT NULL DEFAULT '', marker TEXT UNIQUE, pr_id TEXT UNIQUE, pr_number INTEGER CHECK(pr_number>0), pr_state TEXT NOT NULL DEFAULT '', pr_head TEXT NOT NULL DEFAULT '', pr_target TEXT NOT NULL DEFAULT '', observed INTEGER NOT NULL DEFAULT 0, sources TEXT NOT NULL DEFAULT '', empty_reads INTEGER NOT NULL DEFAULT 0)")?
+        for table in ["automation","issues"] {
+            for row in db.query("SELECT DISTINCT config FROM $table")?.rows {
+                let raw = field(row.vals[0])?
+                let normalized = upgrade_checks(raw)?
+                if normalized != raw { let _ = db.exec_params("UPDATE $table SET config=? WHERE config=?",[value(normalized),value(raw)])? }
+            }
+        }
+        let _ = db.exec("CREATE TABLE delivery(work_id TEXT PRIMARY KEY REFERENCES issues(work_id), production_config TEXT NOT NULL DEFAULT '', production_issue TEXT NOT NULL DEFAULT '', accepted_digest TEXT NOT NULL DEFAULT '', hook_digest TEXT NOT NULL DEFAULT '', push_rejections INTEGER NOT NULL DEFAULT 0, observed_digest TEXT NOT NULL DEFAULT '', target_oid TEXT NOT NULL DEFAULT '', candidate_oid TEXT NOT NULL DEFAULT '', published_oid TEXT NOT NULL DEFAULT '', marker TEXT UNIQUE, pr_id TEXT UNIQUE, pr_number INTEGER CHECK(pr_number>0), pr_state TEXT NOT NULL DEFAULT '', pr_head TEXT NOT NULL DEFAULT '', pr_target TEXT NOT NULL DEFAULT '', observed INTEGER NOT NULL DEFAULT 0, sources TEXT NOT NULL DEFAULT '', empty_reads INTEGER NOT NULL DEFAULT 0, evidence_digest TEXT NOT NULL DEFAULT '', evidence_summary TEXT NOT NULL DEFAULT '{}', review_due INTEGER NOT NULL DEFAULT 0, notified INTEGER NOT NULL DEFAULT 0, findings TEXT NOT NULL DEFAULT '', fix_digest TEXT NOT NULL DEFAULT '', fix_proposal TEXT NOT NULL DEFAULT '', fix_analysis_key TEXT NOT NULL DEFAULT '', fix_failures INTEGER NOT NULL DEFAULT 0, corrections INTEGER NOT NULL DEFAULT 0 CHECK(corrections BETWEEN 0 AND 3), last_classes TEXT NOT NULL DEFAULT '[]')")?
         let _ = db.exec("INSERT INTO delivery(work_id,production_config,production_issue) SELECT i.work_id,i.config,f.fingerprint FROM issues i JOIN workflow f ON i.work_id=f.work_id WHERE f.command!='' OR EXISTS(SELECT 1 FROM attempts a WHERE a.work_id=i.work_id AND a.kind='session.send')")?
         let _ = db.exec("INSERT OR IGNORE INTO delivery(work_id) SELECT work_id FROM issues; UPDATE work_items SET previous=state,state='attention',reason='publication_consent' WHERE state='publishing'; PRAGMA user_version=6; COMMIT")?
     }

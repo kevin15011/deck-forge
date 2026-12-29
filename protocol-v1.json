@@ -6,7 +6,7 @@
     "Handshake": {"id":"id","v":1,"op":"=hello","args":"Hello"},
     "Success": {"id":"id","v":1,"ok":true,"result":"object"},
     "Failure": {"id":"id","v":1,"ok":false,"error":{"code":"INVALID|UNAUTHORIZED|INCOMPATIBLE|DISABLED|STALE|CONFLICT|BUSY|NOT_FOUND|PROFILE_UNAVAILABLE|MODEL_UNAVAILABLE|APPROVAL_REQUIRED|RATE_LIMITED|GITHUB_UNAVAILABLE|STORAGE|UNSAFE|UNKNOWN_OUTCOME|UNSUPPORTED","message":"text","retryable":"bool","outcome":"applied|not_applied|unknown","retryAfterMs?":"uint"}},
-    "PullRequestStatus":{"id":"id","number":"positive","url":"text","state":"OPEN|CLOSED|MERGED","headOid":"text","target":"text","targetOid":"text","observedAt":"positive"},
+    "PullRequestStatus":{"id":"id","number":"positive","url":"text","state":"OPEN|CLOSED|MERGED","headOid":"text","target":"text","targetOid":"text","observedAt":"positive","evidenceState":"unknown|pending|failed|actionable|satisfied|incomplete","pendingChecks":"uint","failedChecks":"uint","pendingReviewers":"uint","actionableFindings":"uint","correctionCount":"uint","reviewerDeadlineAt?":"positive","notifiedAt?":"positive","detail?":"text"},
     "Status": {"id":"id","path":"text","branch":"text","target":"text","state":"id","head":"text","target_oid":"text","ahead":"uint","behind":"uint","locked":"bool","changes":["text"],"session":"?id","pr":"?id"},
     "Space": {"total":"int","available":"int"},
     "Plan": {"id":"id","work":"Status","ignored":["text"],"unmerged":["text"],"discard":"text","expires_ns":"positive","branch_retained":"bool","warning":"text"},
@@ -17,9 +17,12 @@
     "Turn":{"commandId":"id","sessionId":"id","phase":"Phase","acceptedAt":"positive","duplicate":"bool"},
     "Thresholds":{"cpuPercent?":"positive","memoryKiB?":"positive","memoryPercent?":"positive","diskKiB?":"positive","diskPercent?":"positive"},
     "Templates":{"branch?":"text","commit?":"text","prTitle?":"text","prBody?":"text"},
-    "Config":{"owner":"id","repository":"id","repositoryId":"id","ownerId":"id","ownerType":"User|Organization","label":"id","labelId":"id","allowedUserIds?":["id"],"target":"id","profileId":"id","profileRevision":"positive","intervalMinutes?":"positive","capacity?":"positive","thresholds?":"Thresholds","expectedChecks?":["id"],"reviewers?":["id"],"templates?":"Templates","skipPushHooks?":"bool","copyPaths?":["text"]},
+    "ExpectedCheck":{"context":"text","kind":"check|status|either","appId?":"?id","allowNeutral?":"bool","allowSkipped?":"bool"},
+    "Config":{"owner":"id","repository":"id","repositoryId":"id","ownerId":"id","ownerType":"User|Organization","label":"id","labelId":"id","allowedUserIds?":["id"],"target":"id","profileId":"id","profileRevision":"positive","intervalMinutes?":"positive","capacity?":"positive","thresholds?":"Thresholds","expectedChecks?":["ExpectedCheck"],"reviewers":["id"],"allowNoChecks?":"bool","reviewTimeoutMinutes?":"positive","templates?":"Templates","skipPushHooks?":"bool","copyPaths?":["text"]},
     "Action":{"issueId":"id","number":"positive","reason":"id","workId?":"id","detail?":"text"},
     "Summary":{"summary":"summary"},
+    "FeedbackFinding":{"id":"digest","category":"check|status|review|thread","source":"text","path":"text","excerpt":"text","truncated":"bool","fullDigest":"digest","failure":"digest"},
+    "FeedbackInput":{"untrustedFeedback":{"pr":"id","head":"oid","target":"oid","paths":["text"],"findings":["FeedbackFinding"]}},
     "AnalysisOutput":"Summary|Analysis",
     "Analysis":{"decision":"proceed|fix|wait|ask_user","summary":"summary","instructions":["text"],"acceptance":["text"],"priority":"priority","dependencies":["id"],"likelyPaths":["text"],"evidenceIds":["id"],"needsUser":"bool","reason":"text"},
     "Continuation":{"workId":"id","state":"id"},
@@ -45,6 +48,6 @@
     "session.send":[{"key":"id","sessionId":"id","workId":"id","kind":"initial|followup","instructions":"text","expectedContractRevision":"positive","expectedLastCommandId":"?id"},"Turn"],
     "session.get":[{"sessionId":"id","commandId?":"id"},{"sessionId":"id","workId":"id","contractRevision":"positive","phase":"Phase","lastCommandId":"?id","command?":"?Command","pendingInput":"bool","activeAttempt":"?Active","needsAttention":"bool","canSubmit":"bool"}],
     "operation.get":[{"key":"id"},{"state":"absent|accepted|completed|interrupted|unknown","operation":"session.create|session.send","sessionId?":"id","commandId?":"id","reason?":"text","result?":"object"}],
-    "model.analyze":[{"key":"id","projectId":"id","profileId":"id","profileRevision":"positive","purpose":"summary|planning","input":"text","schemaVersion":1},{"analysisId":"id","output":"AnalysisOutput"}]
+    "model.analyze":[{"key":"id","projectId":"id","profileId":"id","profileRevision":"positive","purpose":"summary|planning|feedback","input":"text","schemaVersion":1},{"analysisId":"id","output":"AnalysisOutput"}]
   }
 }

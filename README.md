@@ -28,8 +28,26 @@ unattended copying.
 **Enabling automation authorizes Forge to create and update its own GitHub
 branches, open pull requests and run up to three correction turns per PR with
 the selected profile.** Schema 6 disables previously enabled projects for
-renewed consent. This release stops at monitoring. It sends one initial turn
-and no corrections, never marks a PR ready and never approves or merges it.
+renewed consent. Specify `reviewers` as immutable GitHub Bot node IDs or
+choose `[]` explicitly. Each `expectedChecks` entry has a context and a kind
+(`check`, `status` or `either`). For check runs, `appId` can constrain the app.
+Use `allowNeutral` and `allowSkipped` only for explicit exceptions.
+
+Forge monitors the published head and applicable test merge. A project
+without checks stays pending unless `allowNoChecks` is true and observations
+agree at least a minute apart. Missing bot reviews trigger one notification
+per head after `reviewTimeoutMinutes` (5–1440, default 60). They stay pending.
+Every run sharing a check name must satisfy policy. Forge waits for running
+checks before classifying failures, up to the same per-head deadline.
+A model decision to wait holds until the findings change. Long feedback
+is screened in full and marked when shortened for the model. Truncated
+feedback cannot establish readiness. If the model proposes no correction,
+Forge requests attention. A branch behind its target stays pending.
+
+Corrections use the original session and update the existing PR. Human change
+requests, user intervention, exhausted budgets and unverified changes require
+attention. A ready PR still needs human review and merging. Forge keeps
+polling and revokes readiness when evidence stops satisfying policy.
 
 For automatic work, use a complete clone with one matching origin. Forge
 compares GitHub and Git observations, fetches the remote target without

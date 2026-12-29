@@ -16,7 +16,7 @@ from rpc import Peer
 
 
 class Workflow:
-    def __init__(self, f, mode="ok", binary=None, copy=False):
+    def __init__(self, f, mode="ok", binary=None, copy=False, **policy):
         self.f = f
         self.binary = binary or Path(os.environ["FORGE_PROBE"])
         self.raw = False
@@ -33,7 +33,7 @@ class Workflow:
         self.n = 0
         self.peer = self.connect()
         self.db = f.state / "forge.db"
-        config = dict(github.config, profileId="agent", copyPaths=["secret"] if copy else [], thresholds=dict(
+        config = dict(github.config, **policy, profileId="agent", copyPaths=["secret"] if copy else [], thresholds=dict(
             cpuPercent=100, memoryKiB=1, memoryPercent=1, diskKiB=1, diskPercent=1))
         github.ok(self.peer.call("config.set", key="set", expectedRevision=0, config=config))
         github.ok(self.peer.call("enabled.set", key="enable", expectedRevision=1, enabled=True))
@@ -103,6 +103,28 @@ class Workflow:
             if not self.deck.data.get("proposal"):
                 contract.frame(reply, name)
             p.send(reply)
+
+
+def schema_five(f):
+    w = Workflow(f)
+    with closing(sqlite3.connect(w.db)) as db, db:
+        db.execute("drop table delivery")
+        for table in ("issues", "automation"):
+            config = json.loads(db.execute(f"select config from {table}").fetchone()[0])
+            config.update(expectedChecks=["build"])
+            for field in ("allowNoChecks", "reviewTimeoutMinutes", "skipPushHooks"):
+                config.pop(field, None)
+            db.execute(f"update {table} set config=?", [json.dumps(config, separators=(",", ":"))])
+        db.execute("pragma user_version=5")
+    w.raw = True
+    w.step()
+    assert rows(f,"pragma user_version") == [(6,)]
+    config = github.ok(w.peer.call("config.get"))
+    assert not config["enabled"]
+    check, = config["config"]["expectedChecks"]
+    assert check["context"] == "build" and check["kind"] == "either"
+    assert w.state() == [("queued", 0)]
+    w.peer.close()
 
 
 def publish(f):
@@ -495,7 +517,7 @@ def git_outage(f):
     w.peer.close()
 
 
-corrections = [limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
+corrections = [schema_five, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
                toggle_queued, unreadable, busy_plan, changed_before, known_work]
 
 

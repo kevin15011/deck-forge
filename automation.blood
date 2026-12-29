@@ -11,12 +11,18 @@ priv struct Thresholds {
 priv struct Templates { branch: str = "", commit: str = "", prTitle: str = "", prBody: str = "" }
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
+priv struct ExpectedCheck {
+    context: str, kind: str, appId: Option<str> = .None, allowNeutral: bool = false, allowSkipped: bool = false
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
 priv struct Config {
     owner: str, repository: str, repositoryId: str, ownerId: str, ownerType: str,
     label: str, labelId: str, allowedUserIds: Vec<str> = [],
     target: str, profileId: str, profileRevision: i64,
     intervalMinutes: i64 = 30, capacity: i64 = 1, thresholds: Thresholds = Thresholds {},
-    expectedChecks: Vec<str> = [], reviewers: Vec<str> = [], templates: Templates = Templates {},
+    expectedChecks: Vec<ExpectedCheck> = [], reviewers: Vec<str>,
+    allowNoChecks: bool = false, reviewTimeoutMinutes: i64 = 60, templates: Templates = Templates {},
     skipPushHooks: bool = false, copyPaths: Vec<str> = []
 }
 
@@ -34,7 +40,7 @@ priv fn validate_config(c: Config) fails { Problem } {
         t.cpuPercent < 1 || t.cpuPercent > 100 || t.memoryPercent < 1 || t.memoryPercent > 100 ||
         t.diskPercent < 1 || t.diskPercent > 100 || t.memoryKiB < 1 || t.diskKiB < 1 ||
         t.memoryKiB > 90000000000000000 || t.diskKiB > 90000000000000000 ||
-        !valid_list(c.allowedUserIds) || !valid_list(c.expectedChecks) || !valid_list(c.reviewers) ||
+        !valid_list(c.allowedUserIds) || c.expectedChecks.len() > 32 || c.reviewTimeoutMinutes < 5 || c.reviewTimeoutMinutes > 1440 || !valid_list(c.reviewers) ||
         std.json.encode(c).len() > 65536 { fail wire_error("INVALID") }
     for s in [c.owner.clone(), c.repository.clone(), c.repositoryId.clone(), c.ownerId.clone(), c.label.clone(), c.labelId.clone(), c.target.clone(), c.profileId.clone()] {
         if !opaque(s) { fail wire_error("INVALID") }
@@ -43,6 +49,14 @@ priv fn validate_config(c: Config) fails { Problem } {
         if s.len() > 4096 || s.contains("\0") { fail wire_error("INVALID") }
     }
     for id in [c.repositoryId.clone(), c.ownerId.clone(), c.labelId.clone()] { require_node(id)? }
+    let checks = Set.new<str>()
+    for e in c.expectedChecks {
+        if !one_of(e.kind,"check status either") || !printable(e.context) || e.context.trim().is_empty() ||
+            e.context.len() > 512 || (e.appId is .Some(_) && e.kind != "check") ||
+            !checks.insert(std.json.encode(ExpectedCheck { context: e.context.clone(), kind: e.kind.clone(), appId: e.appId.clone() })) { fail wire_error("INVALID") }
+        if e.appId is .Some(id) { require_node(id)? }
+    }
+    for id in c.reviewers { require_node(id)? }
     for id in c.allowedUserIds { require_node(id)? }
     validate_paths(c.copyPaths) catch { _ => fail wire_error("INVALID") }
     validate_name(c.target) catch { _ => fail wire_error("INVALID") }
@@ -155,7 +169,8 @@ priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: st
         fail wire_error("STALE")
     }
     let .Int(last) = vals[5] else { fail wire_error("STORAGE") }
-    Snapshot { last, revision, enabled: version >= 6 && enabled == 1, config: field(vals[3])? }
+    let config = field(vals[3])?
+    Snapshot { last, revision, enabled: version >= 6 && enabled == 1, config: if version < 6 { upgrade_checks(config)? } else { config.clone() } }
 }
 
 @derive(std.Json)

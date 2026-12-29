@@ -1,7 +1,9 @@
 namespace deck_forge
 
 @derive(std.Json)
-priv struct PullStatus { id: str, number: i64, url: str, state: str, headOid: str, target: str, targetOid: str, observedAt: i64 }
+priv struct PullStatus { id: str, number: i64, url: str, state: str, headOid: str, target: str, targetOid: str, observedAt: i64,
+    evidenceState: str, pendingChecks: i64, failedChecks: i64, pendingReviewers: i64, actionableFindings: i64,
+    correctionCount: i64, detail: str }
 
 priv fn delivery_status(mut db: bsqlite.Database, id: str) -> Delivery needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     if scalar(db.query("PRAGMA user_version")?) < 6 { return Delivery {} }
@@ -30,8 +32,15 @@ priv fn inspection(mut db: bsqlite.Database, id: str) -> str needs { std.sys.Fs 
         let c: Config = std.json.decode(d.config) catch { _ => fail wire_error("STORAGE") }
         let status = PullStatus { id: d.pr.clone(), number: d.number, state: d.state.clone(),
             url: "https://github.com/${c.owner}/${c.repository}/pull/${d.number}", headOid: d.pr_head.clone(),
-            target: d.pr_target.clone(), targetOid: d.target.clone(), observedAt: d.observed/1000000 }
-        fields.push(",\"pr\":${std.json.encode(status)}")
+            target: d.pr_target.clone(), targetOid: d.target.clone(), observedAt: d.observed/1000000,
+            evidenceState: d.summary.state.clone(), pendingChecks: d.summary.pending, failedChecks: d.summary.failed,
+            pendingReviewers: d.summary.reviewers, actionableFindings: d.summary.actionable, correctionCount: d.corrections,
+            detail: d.summary.detail.clone() }
+        let raw = std.json.encode(status)
+        fields.push(",\"pr\":${raw[0..raw.len()-1]}")
+        if d.due > 0 && !c.reviewers.is_empty() { fields.push(",\"reviewerDeadlineAt\":${d.due/1000000}") }
+        if d.notified > 0 { fields.push(",\"notifiedAt\":${d.notified/1000000}") }
+        fields.push("}")
     }
     fields
 }

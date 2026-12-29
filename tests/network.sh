@@ -30,6 +30,7 @@ if [ "$stage" = "$op-intent" ]; then kill -9 "$PPID"; exit; fi
 if [ "$op" = push ]; then
     case " $* " in
         *" --force-with-lease=refs/heads/deck/issue-1-forge: -- "*) ;;
+        *" --force-with-lease=refs/heads/deck/issue-1-forge:$(cat "$HOME/origin/refs/heads/deck/issue-1-forge") -- "*) ;;
         *) exit 1 ;;
     esac
     case "$previous" in +*) exit 1 ;; esac

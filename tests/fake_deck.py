@@ -50,13 +50,13 @@ class Deck:
             return dict(profiles=[dict(id="agent", name="test", revision=1, available=True,
                                        coordinatorAvailable=True)])
         if op == "session.get":
-            if a["sessionId"] != "s1" or a.get("commandId") not in (None, "c1", "user"):
+            if a["sessionId"] != "s1" or a.get("commandId") not in (None, "c1", "user", d["last"]):
                 raise ValueError("NOT_FOUND")
             phase = d.get("phase", "interrupted" if d.get("interrupted") else "running")
             return dict(sessionId="s1", workId=d["sessions"][0], phase=phase,
                         lastCommandId=d["last"], contractRevision=d["revision"],
                         pendingInput=bool(d["queued"]), activeAttempt=dict(stopped=d["stopped"]),
-                        needsAttention=bool(d.get("interrupted")), canSubmit=False,
+                        needsAttention=bool(d.get("interrupted")), canSubmit=bool(d["stopped"] and not d["queued"] and not d.get("interrupted")),
                         command=dict(id=a.get("commandId", d["last"]), phase=phase, outcome="unknown"))
         key = a["key"]
         saved = d["receipts"].get(key)
@@ -79,6 +79,16 @@ class Deck:
             return saved["result"]
         if op == "model.analyze":
             output = dict(summary="fixture")
+            if a["purpose"] == "feedback":
+                data = json.loads(a["input"])
+                contract.validate(data, "FeedbackInput")
+                feedback = data["untrustedFeedback"]
+                self.feedback = feedback["findings"]
+                assert feedback["paths"] == ["a"] and len(a["input"].encode()) <= 32768
+                output.update(decision="fix", instructions=["correct the defect"], acceptance=["tests pass"],
+                              priority=0, dependencies=[], likelyPaths=["a"], needsUser=False, reason="",
+                              evidenceIds=[item["id"] for item in feedback["findings"]])
+                output.update(d.get("feedback", {}))
             if a["purpose"] == "planning":
                 issue = json.loads(a["input"])["untrustedIssue"]
                 assert "\x1b" not in issue["body"]
@@ -105,8 +115,11 @@ class Deck:
                     or a["expectedLastCommandId"] != d["last"] or d["queued"]):
                 raise ValueError("STALE")
             d["turns"].append(key)
-            d["last"] = "c1"
-            result = dict(commandId="c1", sessionId="s1", phase="queued",
+            d["last"] = f"c{len(d['turns'])}"
+            if len(d["turns"]) > 1:
+                assert a["kind"] == "followup" and ":fix:" in key and "untrustedFeedback" in a["instructions"]
+                d.update(stopped=False, phase="running")
+            result = dict(commandId=d["last"], sessionId="s1", phase="queued",
                           acceptedAt=1000, duplicate=False)
         else:
             raise ValueError("UNSUPPORTED")

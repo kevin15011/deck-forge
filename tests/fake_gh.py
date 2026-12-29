@@ -58,6 +58,8 @@ def page(nodes, total=None, cursor=None):
 
 
 published = json.loads((home / "pr").read_text()) if (home / "pr").exists() else []
+if published and (home / "checks").exists():
+    published[0]["headRefOid"] = (home / "origin/refs/heads" / published[0]["headRefName"]).read_text().strip()
 if mode == "merged":
     published[0]["state"] = "MERGED"
 if "ForgeTarget(" in query:
@@ -67,6 +69,70 @@ elif "ForgePulls(" in query:
     repo["matches"] = page(published)
 elif "ForgePull(" in query:
     data["node"] = next(pr for pr in published if pr["id"] == fields["id"])
+elif "ForgeEvidence(" in query or "ForgePage(" in query:
+    spec = json.loads((home / "checks").read_text()) if (home / "checks").exists() else {}
+    mode = spec.get("mode")
+    base = (home / "base").read_text()
+    head = published[0]["headRefOid"]
+    test = "e"*40
+    def commit(oid, key):
+        return dict(oid=oid, statusCheckRollup=dict(id=key))
+    if "ForgeEvidence(" in query:
+        repo.update(head=commit(head, "SC_head"), ref=dict(id="REF_1", target=dict(oid=base),
+            branchProtectionRule=None, refUpdateRule=None),
+            pullRequest=dict(published[0], merged=False, isDraft=False, updatedAt="now",
+            mergeable="UNKNOWN" if mode == "unknown" else "MERGEABLE", mergeStateStatus=spec.get("mergeState", "CLEAN"),
+            reviewDecision=None, baseRefOid=spec.get("baseRefOid", base), potentialMergeCommit=commit(test, "SC_test") if mode == "merge" else None))
+        if mode == "policy":
+            del repo["ref"]["refUpdateRule"]
+    else:
+        key = fields["id"]
+        nodes = []
+        if key.startswith("SC_") and spec.get("check"):
+            check = "FAILURE" if key == "SC_test" else spec["check"]
+            run = dict(id="CR_1", kind="CheckRun", context=spec.get("name", "build"), status="COMPLETED",
+                       conclusion=check, completedAt="now", isRequired=True,
+                       summary=spec.get("text"), checkSuite=dict(app=dict(id="APP_1", databaseId=1),
+                       commit=dict(oid=test if key == "SC_test" else head)))
+            if mode == "wrong-app":
+                run["checkSuite"]["app"].update(id="APP_2")
+            nodes.append(run)
+            if mode == "status":
+                nodes.append(dict(id="ST_1", kind="StatusContext", context="build", state="PENDING",
+                                  isRequired=True, author=dict(kind="User", id="U_1"), updatedAt="now",
+                                  createdAt="now", commit=dict(oid=head)))
+            if spec.get("other"):
+                other = spec["other"]
+                nodes.append(dict(run, id="CR_2", context="build" if spec.get("duplicate") else "docs",
+                                  status="IN_PROGRESS" if other == "PENDING" else "COMPLETED", conclusion=other))
+            if spec.get("extra"):
+                nodes.insert(0, dict(run, id="CR_2", context="docs", conclusion="SUCCESS"))
+        if key == "CR_1":
+            for level, message in spec.get("notes", []):
+                note = dict(path="a", message=message, title=None)
+                if "annotationLevel" in query:
+                    note.update(annotationLevel=level)
+                nodes.append(note)
+        if mode == "thread" and "page:reviewThreads(" in query:
+            nodes.append(dict(id="TH_1", isResolved=False, isOutdated=False, path="a", line=1))
+        if key == "TH_1":
+            nodes.append(dict(id="RC_2" if after else "RC_1", author=dict(kind="User", id="U_a"),
+                              commit=dict(oid=head), body="private", createdAt="now", updatedAt="now"))
+        if key == "REF_1" and mode == "required":
+            nodes.append(dict(id="R_1", kind="REQUIRED_STATUS_CHECKS", parameters=dict(
+                requiredStatusChecks=[dict(context="build", integrationId=2)], strictRequiredStatusChecksPolicy=True)))
+        if "page:reviews(" in query and (spec.get("human") or spec.get("review")):
+            human = spec.get("human")
+            nodes.append(dict(id="RV_1", author=dict(kind="User", id="U_a") if human else dict(kind="Bot", id="BOT_1"),
+                commit=dict(oid=head), submittedAt="now", updatedAt="now", body=spec.get("body", ""),
+                state="CHANGES_REQUESTED" if human else spec["review"]))
+            for i, (state, body) in enumerate(spec.get("tied", [])):
+                nodes.append(dict(nodes[0], id=f"RV_extra{i}", state=state, body=body))
+        data["node"] = dict(id=key, page=page(nodes, 5 if mode == "missing" else None))
+        if key == "TH_1":
+            data["node"]["page"] = page(nodes, 2, None if after else "more")
+        if mode == "partial":
+            response["errors"] = [{"message":"private"}]
 elif "ForgeBindings(" in query:
     if "users[]" not in fields and "$users:[ID!]!" in query:
         sys.exit(1)
@@ -80,7 +146,7 @@ elif "ForgeBindings(" in query:
         for key in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
                     "SSL_CERT_FILE", "SSL_CERT_DIR"):
             assert os.environ[key] == "fixture-" + key
-    data["users"] = [dict(kind="User", id=v.split("=", 1)[1]) for v in sys.argv if v.startswith("users[]=")]
+    data["users"] = [dict(kind="Bot" if "=BOT_" in v else "User", id=v.split("=", 1)[1]) for v in sys.argv if v.startswith("users[]=")]
 elif "ForgeIssues(" in query:
     if mode == "partial":
         response["errors"] = [{"message": "SYNTHETIC_VALUE"}]
