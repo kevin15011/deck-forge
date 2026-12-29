@@ -40,6 +40,10 @@ priv fn integer(v: bsqlite.OwnedVal) -> i64 fails { Problem } {
 priv fn jobs(flow: Flow) -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let db = bsqlite.Database.open(flow.path)?
     defer bsqlite.Database.close(move db)
+    read_jobs(mut db,flow)?
+}
+
+priv fn read_jobs(mut db: bsqlite.Database, flow: Flow) -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.analysis_key,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads,coalesce(u.operation_key,''),coalesce(i.manual,'') FROM workflow f JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (w.state NOT IN ('detached','cleaned') OR f.stopped=0 OR u.kind IS NOT NULL) ORDER BY f.due,coalesce((SELECT observed FROM delivery WHERE work_id=w.id),0),w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project)])?
     let list: Vec<Job> = []
     for row in rows.rows {
@@ -65,6 +69,56 @@ priv fn authorize(mut db: bsqlite.Database, flow: Flow, job: Job) needs { std.os
         db.query_params("SELECT id FROM work_items WHERE id=? AND state=? AND project_id=? AND (reserved=1 OR state IN ('queued','attention','publishing','monitoring','fix_queued','ready'))", [value(job.id),value(job.state),value(flow.project)])?.is_empty() { fail wire_error("STALE") }
 }
 
+priv fn preview_action(mut db: bsqlite.Database, flow: Flow, job: Job, d: Delivery, now: i64) -> str needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    if job.state == "attention" { return "attention" }
+    if job.due > now { return "deferred" }
+    if !job.uncertain.is_empty() { return "operation.get" }
+    if !job.session.is_empty() && (!job.stopped || one_of(job.state,"working fixing waiting_user")) { return "observe_session" }
+    if !d.kind.is_empty() { return "settle_${d.kind}" }
+    if job.tree is .Some(tree) && one_of(tree.phase,"creating removing incomplete") { return "recover_worktree" }
+    if !job.current {
+        if (job.manual.is_empty() && flow.scanning) || (!job.manual.is_empty() && flow.manual) { return "refresh_binding" }
+        return "disabled"
+    }
+    if job.state == "queued" {
+        if job.plan.is_empty() { return "analyze" }
+        if !can_resume(mut db,job.id)? { return "capacity" }
+        let queue = db.query_params("SELECT dependencies,eligible FROM queue WHERE work_id=? AND action='prepare'",[value(job.id)])?
+        if queue.is_empty() { return "waiting" }
+        if integer(queue.rows[0].vals[1])? > now { return "deferred" }
+        if !dependencies_ready(mut db,field(queue.rows[0].vals[0])?)? { return "dependencies" }
+        return "reserve"
+    }
+    if job.state == "preparing" { return if d.target.is_empty() { "fetch_target" } else { "prepare_worktree" } }
+    if job.state == "workspace_ready" { return "session.create" }
+    if job.state == "session_ready" { return "session.send" }
+    if job.state == "publishing" {
+        return if d.pr.is_empty() && !d.published.is_empty() { "create_pr" } else { "push" }
+    }
+    if !d.findings.is_empty() { return "classify" }
+    if job.state == "fix_queued" { return "check_correction" }
+    if one_of(job.state,"monitoring ready") { return "observe_pr" }
+    "waiting"
+}
+
+priv fn preview_run(mut db: bsqlite.Database, flow: Flow) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem, bsqlite.Error } {
+    let actions: Vec<HeldWork> = []
+    let blocked: u64 = 0
+    let now = std.sys.Clock.wall().ns
+    for job in read_jobs(mut db,flow)? {
+        // A finished item stays visible while its session or request is unsettled.
+        if one_of(job.state,"closed merged") && job.stopped && job.uncertain.is_empty() { continue }
+        let d = delivery(mut db,job.id)?
+        let reason = preview_action(mut db,flow,job,d,now)?
+        if one_of(reason,"attention deferred disabled waiting capacity dependencies") { blocked += 1 }
+        let issueId: Option<str> = if job.issue is .Some(issue) { .Some(issue.id.clone()) } else { .None }
+        let number: Option<i64> = if job.issue is .Some(issue) { .Some(issue.number) } else { .None }
+        actions.push(HeldWork { issueId, number, workId: job.id.clone(), reason, detail: job.reason.clone() })
+    }
+    let id = nonce()?
+    "{\"runId\":\"$id\",\"coalesced\":false,\"partial\":false,\"examined\":0,\"queued\":0,\"started\":0,\"blocked\":$blocked,\"reason\":\"remote_not_refreshed\",\"actions\":${std.json.encode(actions)}}"
+}
+
 priv fn workflow(mut ch: Channel, opts: Options, a: Automation) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let common = project_root(opts)?
     let project = digest(common)
@@ -75,6 +129,17 @@ priv fn workflow(mut ch: Channel, opts: Options, a: Automation) -> str needs { s
     let path = "${opts.state}/forge.db"
     if !std.sys.Fs.exists(path)? { fail wire_error("DISABLED") }
     private_dir(opts.state, opts.until)?
+    if opts.dry {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN")?
+        let before = automation_snapshot(mut db,scoped,project,binding)?
+        if before.config == "null" { fail wire_error("DISABLED") }
+        if scalar(db.query("PRAGMA user_version")?) < 6 { fail wire_error("STALE") }
+        let config: Config = std.json.decode(before.config) catch { _ => fail wire_error("STORAGE") }
+        return preview_run(mut db, Flow { path, lock: "", project, common, binding: a.binding.clone(), binding_full: binding,
+            opts: scoped, config, scanning: before.enabled, manual: before.manual, revision: before.revision })?
+    }
     // Only one driver per project. This mutex never gates ledger reads, writes
     // or disablement. Process death releases it before receipt reconciliation.
     std.sys.Fs.with_lock("${opts.state}/reconcile-$project.lock", .ExclusiveNonBlocking, || -> str {

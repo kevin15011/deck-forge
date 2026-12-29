@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v*']
 
 permissions:
   contents: read
@@ -23,9 +24,11 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target: linux-x86_64
+            platform: linux-x64
             sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
           - runner: macos-26
             target: macos-arm64
+            platform: darwin-arm64
             sha256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -69,3 +72,59 @@ jobs:
         run: |
           export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
           ./tests/run
+      - name: Pack the tested release binary
+        run: python3 scripts/candidate.py pack ./deck-forge ${{ matrix.platform }} parts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: part-${{ matrix.platform }}
+          path: parts/
+          if-no-files-found: error
+          compression-level: 0
+
+  candidate:
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: parts
+      - name: Verify both archives and write the manifest
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
+          python3 scripts/candidate.py combine parts "${args[@]}"
+          cd parts
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: candidate
+          path: |
+            parts/*.tar.gz
+            parts/manifest.json
+            parts/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+  draft:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: candidate
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: candidate
+      - run: sha256sum --check SHA256SUMS
+      - name: Create draft for human review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --title "$GITHUB_REF_NAME" --notes "" \
+            deck-forge-*.tar.gz manifest.json SHA256SUMS

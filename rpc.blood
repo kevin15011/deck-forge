@@ -36,7 +36,8 @@ priv fn options(ch: Channel, msg: Incoming) -> Options fails { std.json.Bad, Pro
         if ch.dry != a.dryRun || a.task.trim().is_empty() || a.task.len() > 16384 || a.task.contains("\0") ||
             !opaque(a.key) || a.title.trim().is_empty() || a.title.len() > 512 || (a.openPr && a.title.contains("\0")) || std.json.encode(a).contains(ch.cap) { fail wire_error("INVALID") }
         if a.openPr {
-            if ch.dry { fail wire_error("UNSUPPORTED") }
+            // Match a real request when checking an existing idempotency key.
+            a.dryRun = false
             opts.automation = .Some(Automation { binding: digest("${digest(ch.host)}:${digest(ch.project)}"), env: ch.gh_env.clone(),
                 title: a.title.clone() })
         }

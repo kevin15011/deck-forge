@@ -17,10 +17,10 @@ import recovery
 
 with tempfile.TemporaryDirectory() as directory, concurrent.futures.ThreadPoolExecutor(7) as pool:
     probe = pool.submit(recovery.instrument, Path(directory))
-    subprocess.run(["blood", "build", "--dev", "-o", os.environ["FORGE_TEST_BIN"]], check=True)
+    subprocess.run(["blood", "build", "--release", "-o", os.environ["FORGE_TEST_BIN"]], check=True)
     # Only the probe build can still be compiling alongside blood test.
     checks = [pool.submit(subprocess.run, [sys.executable, f"tests/{suite}.py"], check=True)
-              for suite in ("cli", "rpc", "github")]
+              for suite in ("cli", "rpc", "github", "previews", "packaging")]
     checks.append(pool.submit(subprocess.run, ["blood", "test"], check=True))
     binary = probe.result()
     for suite in ("workflow", "publication"):

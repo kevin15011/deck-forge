@@ -33,6 +33,7 @@
     "AnalysisOutput":"Summary|Analysis",
     "Analysis":{"decision":"proceed|fix|wait|ask_user","summary":"summary","instructions":["text"],"acceptance":["text"],"priority":"priority","dependencies":["id"],"likelyPaths":["text"],"evidenceIds":["id"],"needsUser":"bool","reason":"text"},
     "WorktreeReceipt":{"workId":"id","state":"active|preview|incomplete","branch":"text","path":"text"},
+    "QueuePreview":{"state":"=preview"},
     "QueuedReceipt":{"workId":"id","state":"=queued"},
     "Continuation":{"workId":"id","state":"id"},
     "Work":{"projectId":"id","workId":"id"}
@@ -48,7 +49,7 @@
     "hello":["Hello",{"protocol":1,"version":"id","nonce":"id","features":["config.get|config.set|enabled.set|run|status|work.inspect|work.create|cleanup.plan|cleanup.apply|issue.approve|work.resume|work.release"]}],
     "status":[{"projectId?":"id","limit?":"limit","cursor?":"id"},{"health":"=ok","revision":"positive","counts":{"worktrees":"uint"},"resources":{"taken":"int","busy":"int","memory":"Space","disk":"Space"},"items":["Status"],"nextCursor?":"id"}],
     "work.inspect":["Work",{"heldRequest?":{"operationKey":"id","reason":"operation_unknown|deck_host_changed","revision":"positive"},"worktree":"Status","pr?":"PullRequestStatus","observedDigest?":"digest","conventions?":{"branch":"text","commit":"text","prTitle":"text","prBody":"text"},"session?":{"sessionId":"id","commandId":"?id","contractRevision":"positive","state":"id","stopped":"bool"},"overlaps":[{"path":"text","ids":["id"]}],"reason?":"text"}],
-    "work.create":[{"projectId":"id","title":"title","task":"task","key":"id","openPr":"bool","dryRun":"bool"},"WorktreeReceipt|QueuedReceipt"],
+    "work.create":[{"projectId":"id","title":"title","task":"task","key":"id","openPr":"bool","dryRun":"bool"},"WorktreeReceipt|QueuedReceipt|QueuePreview"],
     "cleanup.plan":["Work",{"planId":"id","expiresAt":"positive","observedDigest":"digest","actions":["=remove"],"risks":["Plan"]}],
     "cleanup.apply":[{"projectId":"id","key":"id","planId":"id","observedDigest":"digest","confirmation?":"id"},{"removed":["id"],"retained":["text"],"warnings":["text"]}]
   },

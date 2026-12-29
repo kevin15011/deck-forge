@@ -148,7 +148,6 @@ priv fn automation_args(ch: Channel, msg: Incoming, mut opts: Options) -> Automa
     } else {
         let args: RunArgs = std.json.decode(msg.args)?
         a.reconcile = args.trigger == "reconcile"
-        if a.reconcile && ch.dry { fail wire_error("UNSUPPORTED") }
         if !one_of(args.trigger, "manual scheduled reconcile") || args.dryRun != ch.dry { fail wire_error("INVALID") }
         project = args.projectId.clone()
         opts.key = args.key.clone()
@@ -167,7 +166,7 @@ priv struct Snapshot { policy: i64 = 0, manual: bool = false, last: i64 = 0, rev
 priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: str, binding: str) -> Snapshot needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
     if version < 0 || version > 6 { fail wire_error("STORAGE") }
-    if version >= 3 && !opts.key.is_empty() && !opts.dry {
+    if version >= 3 && !opts.key.is_empty() && (!opts.dry || opts.rpc == "work.create") {
         let replay = replay_receipt(mut db, opts)?
         if !replay.is_empty() { return Snapshot { replay } }
     }
@@ -185,7 +184,8 @@ priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: st
         let saved: Config = std.json.decode(config) catch { _ => fail wire_error("STORAGE") }
         manual = saved.manualPublication
     }
-    if one_of(opts.rpc, "run issue.approve work.resume work.create") && !opts.dry && (enabled == 1 || manual) && policy != opts.revision {
+    let preview_scan = opts.dry && opts.rpc == "run" && opts.automation is .Some(request) && !request.reconcile
+    if one_of(opts.rpc, "run issue.approve work.resume work.create") && !preview_scan && (enabled == 1 || manual) && policy != opts.revision {
         if opts.automation is .Some(a) && a.reconcile && opts.rpc == "run" { return Snapshot { revision, config: field(vals[3])? } }
         fail wire_error("STALE")
     }
@@ -389,6 +389,7 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
         result = "{\"workId\":${std.json.encode(id)},\"state\":\"detached\"}"
     } else if opts.rpc == "work.create" {
         if !current.manual || current.config != a.config { fail wire_error("STALE") }
+        if opts.dry { return "{\"state\":\"preview\"}" }
         let text = std.json.encode(ManualText { workId: id.clone(), title: a.title.clone(), body: opts.task.clone() })
         enqueue(mut db, Request { id: id.clone(), project: project.clone(), source: "task:$id" }, std.sys.Clock.wall().ns)?
         let _ = db.exec_params("INSERT INTO issues(repository,work_id,revision,config,manual) VALUES(?,?,?,?,?)",

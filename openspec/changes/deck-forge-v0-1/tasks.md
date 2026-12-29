@@ -20,7 +20,7 @@ Requirement IDs refer to `specs/`. A slice is done when its acceptance passes on
 - [x] 7c. Contract corrections required by Deck: `design.md` section 14. Depends on 7b
 - [x] 7d. Tasks entered by hand in Deck follow the same path to an open PR. Depends on 7c
 - [x] 7e. Explicit release of work held by an unconfirmed session request: `design.md` section 14. Depends on 7c
-- [ ] 8. Two-platform release candidate and dry-run (DEV-01). Depends on 7c and a macOS runner
+- [x] 8. Two-platform release candidate and offline previews (DEV-01): `design.md` section 15. Depends on 7c. The draft-release job runs only on a version tag and has not run yet
 
 ## Deck repository
 

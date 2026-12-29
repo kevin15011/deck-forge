@@ -789,7 +789,7 @@ Notifications use existing `run.actions` plus durable `work.inspect` details. Em
 
 **Cleanup.** Extend cleanup guards to all open publication and correction attempts. Bind confirmed PR identity, lifecycle and head to the cleanup plan digest. Reobserve the association before applying cleanup. A closed, unmerged PR retains its local branch. A squash merge without provable ancestry also retains its branch. Preserve the current branch-retention policy and explicit discard confirmation. Successful terminal cleanup transitions to `cleaned`. Explicit cleanup of unpublished idle work remains a detach operation.
 
-**Dry-run.** Slice 7 keeps dry-run reconciliation `UNSUPPORTED`. Slice 8 defines its preview.
+**Dry-run.** Slice 7 keeps dry-run reconciliation `UNSUPPORTED`. Section 15 defines its preview.
 
 ### Protocol changes
 
@@ -1052,3 +1052,15 @@ Slice 7d makes `work.create` accept `openPr: true`. The task then uses the same 
 That consent is the configuration field `manualPublication`. It defaults to false and is separate from issue scanning, so disabling scans preserves manual work. Withdrawing it pauses new effects while outstanding operations settle. Creation returns a durable queued receipt, and reconciliation advances the task without an issue identity. A manual PR may mention an issue but never carries a closing reference.
 
 Slice 7e gives held work a way out. After `operation_unknown` or `deck_host_changed` the request may never be confirmed, for example because Deck removed the session or restored its database. Resume and cleanup both refuse that work, so its reservation would block the project permanently. `work.release` ends the hold only on an explicit user request that names the work, the held request and the user's confirmation that no session is still running. Forge records the request as abandoned, never as absent or completed, releases the slot and moves the work to `detached`. The worktree, branch and history remain, and ordinary cleanup becomes available. Forge never releases by timeout or on its own, and never repeats the request. Release is refused while another attempt of the same work is unsettled, because detached work is no longer observed. It works with scanning disabled and from a replacement host, without giving that host access to the project's automation.
+
+## 15. Release candidate and previews (slice 8)
+
+Adopted 2026-12-29.
+
+**Trust.** Deck embeds the digest of each helper it installs in its own signed binary (`managed_tools.rs`, `cbm_artifacts.rs`). Forge follows that model: each Deck release admits specific Forge archives by size and SHA-256. Forge has no signing key of its own. A checksum published beside an archive detects damage and does not establish trust.
+
+**Artifacts.** One archive for each of `linux-x64` and `darwin-arm64`, named `deck-forge-<version>-<platform>.tar.gz`. It holds the `deck-forge` executable and the notices for the third-party code linked into it. A manifest records the version, protocol range, source commit, compiler version, and the size and digest of every archive and executable. Packing the same executable twice gives identical bytes. Compiler output is not assumed to be reproducible, so the tested executable is the one that is packed.
+
+**Publication.** CI builds and tests candidates and keeps them as workflow artifacts. A version tag prepares a draft GitHub release. A person publishes it.
+
+**Previews.** A preview changes nothing in Forge, Git, GitHub or Deck, stores no receipt and makes no network or model call. `reconcile` on a dry-run channel reports, for each unfinished item, the next action Forge would attempt from its recorded state, or the reason it is waiting. It states that remote evidence was not refreshed. `work.create` with `openPr` reports the same refusals as the real call when they can be known locally. Reusing the key of an earlier real request returns that request's receipt. The existing `manual` and `scheduled` scan previews still read GitHub. A preview is a report and never authorizes the later action.

@@ -16,6 +16,13 @@ with the selected profile. This setting defaults to false. Send `work.create`
 with `openPr: true`, a title, task, unique key and `dryRun: false`. The receipt
 contains the queued work ID. Retry a lost reply with the same key and arguments.
 
+To preview either PR creation or reconciliation, set `dryRun: true` on
+both the work channel and the request. For a fresh key, `openPr: true`
+checks local consent and configuration and returns `state: preview`.
+Reconciliation reports the next step or wait per unfinished item and
+`remote_not_refreshed`. Neither preview changes state, contacts a peer,
+or grants permission. Manual and scheduled issue scans still read GitHub.
+
 Schedule `run` with trigger `reconcile` even when issue scanning is off. The
 task shares the issue queue, execution limits and checks. Its PR carries the
 Forge marker without an issue link. To withdraw permission, save the settings
@@ -117,14 +124,39 @@ same Blood release. Make Blood and Clang available on PATH, then run
 blood pkg fetch
 blood check
 blood lint
-blood build -o deck-forge
 ./tests/run
 ```
 
-The test command builds a development binary, runs Blood tests and uses
+The test command builds a release binary, runs Blood tests and uses
 Python 3 with SQLite for temporary Git repositories and crash tests.
 The crash probe builds a temporary copy whose Git wrapper kills only the
-probe at selected recovery boundaries. The instrumented build routes network Git to a temporary bare repository and uses fake GitHub and Deck peers. macOS remains unverified.
+probe at selected recovery boundaries. The instrumented build routes network Git to a temporary bare repository and uses fake GitHub and Deck peers.
+
+## Release candidates
+
+CI runs the suite once per platform and packs the same executable. After
+`./tests/run`, run `python3 scripts/candidate.py pack ./deck-forge linux-x64 parts`
+on Linux or substitute `darwin-arm64` on Apple silicon. Collect both pairs
+of archives and JSON records from the same commit into one directory and
+run `python3 scripts/candidate.py combine parts`. The manifest records sizes,
+digests, Linux library and symbol requirements and the macOS deployment
+target from the binaries. These are observations, not compatibility tests.
+The Linux build made on Ubuntu 24.04 needs glibc 2.38 or newer, so it does not
+start on Ubuntu 22.04 or Debian 12.
+
+From the candidate directory, run `shasum -a 256 -c SHA256SUMS`. This detects
+damage. Anyone replacing the archive could also replace its checksum.
+Deck must pin each approved size and digest independently in its signed
+release. A matching `v<version>` tag prepares a draft for human publication.
+
+The archive carries Blood 0.0.25's MIT license, third-party notices and
+Unicode license under `notices/blood/`. These apply to upstream code.
+`package.lock` pins [bsqlite](https://github.com/anomalyco/blood/tree/427981f4d5a53da52eaa1f70b75170bd23c2de46/pkg/bsqlite),
+a pure Blood implementation of the SQLite format. On Linux, `nm` on a
+`--release --symbols` build shows Blood runtime, bsqlite and
+`std.text.push_f64` (see Żmij and Dragonbox in Blood's notices).
+`readelf -d` shows libc and libm with no libsqlite3 dependency.
+The full upstream notice bundle also covers unused toolchain components.
 
 ## Commands
 
