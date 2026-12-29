@@ -23,7 +23,7 @@ priv struct Config {
     intervalMinutes: i64 = 30, capacity: i64 = 1, thresholds: Thresholds = Thresholds {},
     expectedChecks: Vec<ExpectedCheck> = [], reviewers: Vec<str>,
     allowNoChecks: bool = false, reviewTimeoutMinutes: i64 = 60, templates: Templates = Templates {},
-    skipPushHooks: bool = false, copyPaths: Vec<str> = []
+    manualPublication: bool = false, skipPushHooks: bool = false, copyPaths: Vec<str> = []
 }
 
 priv fn valid_list(items: Vec<str>) -> bool {
@@ -83,7 +83,7 @@ priv struct ApproveIssue { projectId: str, key: str, expectedRevision: i64, issu
 priv struct ResumeWork { projectId: str, key: str, workId: str, expectedState: str, expectedRevision: i64, observedDigest: str = "" }
 
 priv struct Automation {
-    reconcile: bool = false, issue: str = "", number: i64 = 0, mentions: Vec<str> = [],
+    title: str = "", reconcile: bool = false, issue: str = "", number: i64 = 0, mentions: Vec<str> = [],
     last: i64 = 0, resume: i64 = 0, reason: str = "", binding: str, env: Vec<str>, expected: i64 = 0, enabled: bool = false, config: str = ""
 }
 
@@ -147,7 +147,7 @@ priv fn automation_args(ch: Channel, msg: Incoming, mut opts: Options) -> Automa
     a
 }
 
-priv struct Snapshot { last: i64 = 0, revision: i64 = 0, enabled: bool = false, config: str = "null", replay: str = "" }
+priv struct Snapshot { policy: i64 = 0, manual: bool = false, last: i64 = 0, revision: i64 = 0, enabled: bool = false, config: str = "null", replay: str = "" }
 
 priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: str, binding: str) -> Snapshot needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
@@ -164,13 +164,18 @@ priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: st
     let .Int(revision) = vals[1] else { fail wire_error("STORAGE") }
     let .Int(enabled) = vals[2] else { fail wire_error("STORAGE") }
     let .Int(policy) = vals[4] else { fail wire_error("STORAGE") }
-    if one_of(opts.rpc, "run issue.approve work.resume") && !opts.dry && enabled == 1 && policy != opts.revision {
+    let config = field(vals[3])?
+    let manual = false
+    if version >= 6 {
+        let saved: Config = std.json.decode(config) catch { _ => fail wire_error("STORAGE") }
+        manual = saved.manualPublication
+    }
+    if one_of(opts.rpc, "run issue.approve work.resume work.create") && !opts.dry && (enabled == 1 || manual) && policy != opts.revision {
         if opts.automation is .Some(a) && a.reconcile && opts.rpc == "run" { return Snapshot { revision, config: field(vals[3])? } }
         fail wire_error("STALE")
     }
     let .Int(last) = vals[5] else { fail wire_error("STORAGE") }
-    let config = field(vals[3])?
-    Snapshot { last, revision, enabled: version >= 6 && enabled == 1, config: if version < 6 { upgrade_checks(config)? } else { config.clone() } }
+    Snapshot { policy, manual, last, revision, enabled: version >= 6 && enabled == 1, config: if version < 6 { upgrade_checks(config)? } else { config.clone() } }
 }
 
 @derive(std.Json)
@@ -181,7 +186,7 @@ priv fn known_issues(path: str, repository: str) -> Set<str> needs { std.sys.Fs 
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
     let ids = Set.new<str>()
-    for row in db.query_params("SELECT issue FROM issues WHERE repository=?", [value(repository)])?.rows {
+    for row in db.query_params("SELECT issue FROM issues WHERE repository=? AND issue IS NOT NULL", [value(repository)])?.rows {
         let _ = ids.insert(field(row.vals[0])?)
     }
     ids
@@ -238,14 +243,22 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
     if opts.rpc == "config.get" {
         return "{\"revision\":${before.revision},\"enabled\":${before.enabled},\"config\":${before.config}}"
     }
-    if opts.rpc == "run" || opts.rpc == "issue.approve" {
+    if opts.rpc == "work.create" {
+        if before.config == "null" { fail wire_error("NOT_FOUND") }
+        if !before.manual { fail wire_error("APPROVAL_REQUIRED") }
+        a.expected = before.revision
+    } else if opts.rpc == "run" || opts.rpc == "issue.approve" {
         if !opts.dry && !before.enabled { fail wire_error("DISABLED") }
         a.expected = before.revision
     } else if a.expected != before.revision { fail wire_error("STALE") }
     if a.config.is_empty() { a.config = before.config.clone() }
     if a.config == "null" { fail wire_error("NOT_FOUND") }
     let c: Config = std.json.decode(a.config) catch { _ => fail wire_error("STORAGE") }
-    if opts.rpc == "enabled.set" { a.config = std.json.encode(c) }
+    if opts.rpc == "enabled.set" {
+        // A scan toggle cannot grant manual publication under a new policy.
+        if c.manualPublication && before.policy != opts.revision && a.enabled { fail wire_error("STALE") }
+        a.config = std.json.encode(c)
+    }
     let actions: Vec<Action> = []
     let until = opts.until.saturating_sub(if opts.rpc == "run" { 2_000_000_000 } else { 500_000_000 })
     if opts.rpc == "config.set" {
@@ -334,12 +347,20 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
     if current.revision != a.expected { fail wire_error("STALE") }
     let id = nonce()?
     let result = ""
-    if opts.rpc == "run" || opts.rpc == "issue.approve" {
+    if opts.rpc == "work.create" {
+        if !current.manual || current.config != a.config { fail wire_error("STALE") }
+        let text = std.json.encode(ManualText { workId: id.clone(), title: a.title.clone(), body: opts.task.clone() })
+        enqueue(mut db, Request { id: id.clone(), project: project.clone(), source: "task:$id" }, std.sys.Clock.wall().ns)?
+        let _ = db.exec_params("INSERT INTO issues(repository,work_id,revision,config,manual) VALUES(?,?,?,?,?)",
+            [value(c.repositoryId),value(id),.Int(a.expected),value(a.config),value(text)])?
+        let _ = db.exec_params("INSERT INTO workflow(work_id) VALUES(?)",[value(id)])?
+        result = "{\"workId\":\"$id\",\"state\":\"queued\"}"
+    } else if opts.rpc == "run" || opts.rpc == "issue.approve" {
         if !opts.dry && !current.enabled { fail wire_error("DISABLED") }
         if current.config != a.config { fail wire_error("STALE") }
         if opts.rpc == "issue.approve" {
             let prior = db.query_params("SELECT work_id FROM issues WHERE repository=? AND issue=?", [value(c.repositoryId),value(a.issue)])?
-            if !prior.is_empty() { bind_issues(mut db, project, current.revision, c, true, field(prior.rows[0].vals[0])?)? }
+            if !prior.is_empty() { bind_issues(mut db, project, current.revision, c, true, c.manualPublication, field(prior.rows[0].vals[0])?)? }
             let held = db.query_params("SELECT w.id,w.previous FROM issues i JOIN work_items w ON i.work_id=w.id WHERE i.repository=? AND i.issue=? AND i.number=? AND i.revision=? AND w.project_id=? AND w.state='attention' AND w.reason='review_mention'", [value(c.repositoryId),value(a.issue),.Int(a.number),.Int(a.expected),value(project)])?
             if !held.is_empty() {
                 let work = field(held.rows[0].vals[0])?
@@ -381,7 +402,7 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
                     let work = nonce()?
                     if opts.rpc == "issue.approve" { id = work.clone() }
                     enqueue(mut db, Request { id: work.clone(), project: project.clone(), source: source.clone() }, std.sys.Clock.wall().ns)?
-                    let _ = db.exec_params("INSERT INTO issues VALUES(?,?,?,?,?,?)", [value(c.repositoryId), value(entry.issueId),
+                    let _ = db.exec_params("INSERT INTO issues(repository,issue,number,work_id,revision,config) VALUES(?,?,?,?,?,?)", [value(c.repositoryId), value(entry.issueId),
                         .Int(entry.number), value(work), .Int(a.expected), value(a.config)])?
                     let _ = db.exec_params("INSERT INTO workflow(work_id,mentions) VALUES(?,?)", [value(work), value(std.json.encode(a.mentions))])?
                 }
@@ -399,9 +420,10 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
         let revision = a.expected + 1
         ensure_project(mut db, project)?
         let _ = db.exec_params("UPDATE projects SET capacity=? WHERE id=?", [.Int(c.capacity), value(project)])?
+        let policy = if opts.rpc == "enabled.set" && !a.enabled && c.manualPublication { current.policy } else { opts.revision }
         let _ = db.exec_params("INSERT OR REPLACE INTO automation(project,binding,revision,enabled,config,policy) VALUES(?,?,?,?,?,?)", [value(project), value(a.binding),
-            .Int(revision), .Int(if a.enabled { 1 } else { 0 }), value(a.config), .Int(opts.revision)])?
-        if !a.enabled { bind_issues(mut db, project, revision, c, false)? }
+            .Int(revision), .Int(if a.enabled { 1 } else { 0 }), value(a.config), .Int(policy)])?
+        if !a.enabled { bind_issues(mut db, project, revision, c, false, c.manualPublication && policy == opts.revision)? }
         result = if opts.rpc == "config.set" { "{\"revision\":$revision,\"config\":${a.config},\"warnings\":[]}" }
             else { "{\"revision\":$revision,\"enabled\":${a.enabled}}" }
     }

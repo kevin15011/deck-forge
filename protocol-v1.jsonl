@@ -22,3 +22,5 @@
 {"v":1,"id":"d9","ok":true,"result":{"runId":"r1","coalesced":false,"partial":false,"examined":0,"queued":0,"started":0,"blocked":1,"actions":[{"issueId":"I_1","number":1,"workId":"w2","reason":"attention","detail":"Which title?"}]}}
 {"v":1,"id":"d10","cap":"00000000000000000000000000000000","op":"work.resume","args":{"projectId":"p1","workId":"w2","key":"resume1","expectedState":"attention","expectedRevision":2}}
 {"v":1,"id":"d10","ok":true,"result":{"workId":"w2","state":"queued"}}
+{"v":1,"id":"d11","cap":"00000000000000000000000000000000","op":"work.create","args":{"projectId":"p1","title":"Repair title","task":"Correct the heading","key":"typed1","openPr":true,"dryRun":false}}
+{"v":1,"id":"d11","ok":true,"result":{"workId":"w3","state":"queued"}}

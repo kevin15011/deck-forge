@@ -28,9 +28,11 @@ done
 export GIT_ALLOW_PROTOCOL=file
 if [ "$stage" = "$op-intent" ]; then kill -9 "$PPID"; exit; fi
 if [ "$op" = push ]; then
+    ref=${previous#*:}
+    case "$ref" in refs/heads/deck/issue-1-forge|refs/heads/deck/task-*) ;; *) exit 1 ;; esac
     case " $* " in
-        *" --force-with-lease=refs/heads/deck/issue-1-forge: -- "*) ;;
-        *" --force-with-lease=refs/heads/deck/issue-1-forge:$(cat "$HOME/origin/refs/heads/deck/issue-1-forge") -- "*) ;;
+        *" --force-with-lease=$ref: -- "*) ;;
+        *" --force-with-lease=$ref:$(cat "$HOME/origin/$ref") -- "*) ;;
         *) exit 1 ;;
     esac
     case "$previous" in +*) exit 1 ;; esac

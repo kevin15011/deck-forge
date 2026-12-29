@@ -33,9 +33,13 @@ priv fn options(ch: Channel, msg: Incoming) -> Options fails { std.json.Bad, Pro
         project = a.projectId.clone()
     } else if msg.op == "work.create" {
         let a: CreateArgs = std.json.decode(msg.args)?
-        if a.openPr { fail wire_error("UNSUPPORTED") }
         if ch.dry != a.dryRun || a.task.trim().is_empty() || a.task.len() > 16384 || a.task.contains("\0") ||
-            !opaque(a.key) || a.title.trim().is_empty() || a.title.len() > 512 || std.json.encode(a).contains(ch.cap) { fail wire_error("INVALID") }
+            !opaque(a.key) || a.title.trim().is_empty() || a.title.len() > 512 || (a.openPr && a.title.contains("\0")) || std.json.encode(a).contains(ch.cap) { fail wire_error("INVALID") }
+        if a.openPr {
+            if ch.dry { fail wire_error("UNSUPPORTED") }
+            opts.automation = .Some(Automation { binding: digest("${digest(ch.host)}:${digest(ch.project)}"), env: ch.gh_env.clone(),
+                title: a.title.clone() })
+        }
         opts.command = "create"
         opts.task = a.task.clone()
         opts.key = a.key.clone()
@@ -184,8 +188,26 @@ priv fn serve_local(mut db: bsqlite.Database, opts: Options, common: str, observ
     }
     if opts.command == "list" {
         let .Some(resources) = sample else { fail invalid() }
+        let total = count
+        if scalar(db.query("PRAGMA user_version")?) >= 6 {
+            let page = Map.new<str,u64>()
+            for index in 0..statuses.len() { page.insert(statuses[index].id.clone(),index) }
+            let tasks = db.query_params("SELECT w.id,w.state,t.id IS NULL FROM work_items w JOIN issues i ON i.work_id=w.id LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND i.issue IS NULL AND w.state!='cleaned' ORDER BY w.rowid",[value(digest(common))])?
+            for row in tasks.rows {
+                let id = field(row.vals[0])?
+                let state = field(row.vals[1])?
+                if integer(row.vals[2])? == 1 {
+                    if total >= opts.cursor && statuses.len() < opts.limit && total == opts.cursor + statuses.len() {
+                        statuses.push(Status { id: id.clone(), path: "", target: "", branch: "deck/task-$id", state })
+                    }
+                    total += 1
+                } else if page.remove(id) is .Some(index) {
+                    statuses[index].state = state.clone()
+                }
+            }
+        }
         let i = opts.cursor + statuses.len()
-        let next = if i < count { ",\"nextCursor\":\"$i\"" } else { "" }
+        let next = if i < total { ",\"nextCursor\":\"$i\"" } else { "" }
         return "{\"health\":\"ok\",\"revision\":${opts.revision},\"counts\":{\"worktrees\":$count},\"resources\":${std.json.encode(resources)},\"items\":${std.json.encode(statuses)}$next}"
     }
     if opts.command == "create" {

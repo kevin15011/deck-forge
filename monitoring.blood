@@ -43,7 +43,7 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     let obs = Poll { until: if limit < flow.opts.until { limit } else { flow.opts.until } }
     let r = read_snapshot(flow,mut obs,d)?
     let p = r.pullRequest
-    if p.headRefName != issue_branch(job.issue.number) { fail refused("remote_head_changed") }
+    if p.headRefName != work_branch(job) { fail refused("remote_head_changed") }
     let e = Assessment {}
     e.facts.push("${r.id}:${p.id}:${p.baseRefOid}:${r.ref.target.oid}:${p.headRefOid}:${p.mergeable}:${p.mergeStateStatus}:${p.isDraft}")
     checks(flow,mut obs,d,r.head,mut e)?

@@ -2,17 +2,34 @@ namespace deck_forge
 
 priv struct Flow {
     path: str, lock: str, project: str, common: str, binding: str, binding_full: str, revision: i64,
-    opts: Options, config: Config
+    scanning: bool, manual: bool, opts: Options, config: Config
 }
 
 @derive(std.Json)
-priv struct HeldWork { issueId: str, number: i64, workId: str, reason: str, detail: str }
+priv struct HeldWork { issueId: Option<str>, number: Option<i64>, workId: str, reason: str, detail: str }
 
 priv struct Job {
-    id: str, project: str, issue: IssueRef, state: str, previous: str, mentions: Vec<str>,
+    id: str, project: str, issue: Option<IssueRef>, manual: str, state: str, previous: str, mentions: Vec<str>,
     plan: str, fingerprint: str, analysis: str, failures: i64, preparations: i64,
     due: i64, command: str, stopped: bool, session: str, uncertain: str, tree: Option<Work>,
     pending_key: str, reason: str, current: bool, deferrals: i64, git_reads: i64
+}
+
+@derive(std.Json)
+priv struct ManualText { workId: str, title: str, body: str }
+
+priv fn work_branch(job: Job) -> str {
+    if job.issue is .Some(issue) { return issue_branch(issue.number) }
+    "deck/task-${job.id}"
+}
+
+priv fn work_title(job: Job) -> str {
+    if job.issue is .Some(issue) { return "Issue #${issue.number}" }
+    "Task ${job.id}"
+}
+
+priv fn allowed(current: Snapshot, job: Job) -> bool {
+    if job.issue is .Some(_) { current.enabled } else { current.manual }
 }
 
 priv fn integer(v: bsqlite.OwnedVal) -> i64 fails { Problem } {
@@ -23,16 +40,19 @@ priv fn integer(v: bsqlite.OwnedVal) -> i64 fails { Problem } {
 priv fn jobs(flow: Flow) -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let db = bsqlite.Database.open(flow.path)?
     defer bsqlite.Database.close(move db)
-    let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.analysis_key,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads,coalesce(u.operation_key,'') FROM workflow f JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (w.state NOT IN ('detached','cleaned') OR f.stopped=0 OR u.kind IS NOT NULL) ORDER BY f.due,coalesce((SELECT observed FROM delivery WHERE work_id=w.id),0),w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project)])?
+    let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.analysis_key,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads,coalesce(u.operation_key,''),coalesce(i.manual,'') FROM workflow f JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (w.state NOT IN ('detached','cleaned') OR f.stopped=0 OR u.kind IS NOT NULL) ORDER BY f.due,coalesce((SELECT observed FROM delivery WHERE work_id=w.id),0),w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project)])?
     let list: Vec<Job> = []
     for row in rows.rows {
         let v = row.vals
         let tree: Option<Work> = std.json.decode(field(v[16])?) catch { _ => fail wire_error("STORAGE") }
         let mentions: Vec<str> = std.json.decode(field(v[5])?) catch { _ => fail wire_error("STORAGE") }
-        list.push(Job { pending_key: field(v[21])?, id: field(v[0])?, project: flow.project.clone(), issue: IssueRef { id: field(v[1])?, number: integer(v[2])? },
+        let manual = field(v[22])?
+        let issue: Option<IssueRef> = if manual.is_empty() { .Some(IssueRef { id: field(v[1])?, number: integer(v[2])? }) } else { .None }
+        let enabled = if manual.is_empty() { flow.scanning } else { flow.manual }
+        list.push(Job { pending_key: field(v[21])?, id: field(v[0])?, project: flow.project.clone(), issue, manual,
             state: field(v[3])?, previous: field(v[4])?, mentions, plan: field(v[6])?, fingerprint: field(v[7])?, analysis: field(v[8])?,
             failures: integer(v[9])?, preparations: integer(v[10])?, due: integer(v[11])?, command: field(v[12])?,
-            stopped: integer(v[13])? == 1, session: field(v[14])?, uncertain: field(v[15])?, tree, deferrals: integer(v[19])?, git_reads: integer(v[20])?, reason: field(v[18])?, current: integer(v[17])? == 1 })
+            stopped: integer(v[13])? == 1, session: field(v[14])?, uncertain: field(v[15])?, tree, deferrals: integer(v[19])?, git_reads: integer(v[20])?, reason: field(v[18])?, current: enabled && integer(v[17])? == 1 })
     }
     list
 }
@@ -41,7 +61,7 @@ priv fn authorize(mut db: bsqlite.Database, flow: Flow, job: Job) needs { std.os
     if !connected() || std.sync.wait_clock_ns() >= flow.opts.until || common_dir(flow.opts.project, flow.opts.until)? != flow.common ||
         digest("${flow.binding}:${identity(flow.common)?}") != flow.binding_full { fail wire_error("STALE") }
     let current = automation_snapshot(mut db, flow.opts, flow.project, flow.binding_full)?
-    if !current.enabled || current.revision != flow.revision || !job.current || !current.replay.is_empty() ||
+    if !allowed(current,job) || current.revision != flow.revision || !job.current || !current.replay.is_empty() ||
         db.query_params("SELECT id FROM work_items WHERE id=? AND state=? AND project_id=? AND (reserved=1 OR state IN ('queued','attention','publishing','monitoring','fix_queued','ready'))", [value(job.id),value(job.state),value(flow.project)])?.is_empty() { fail wire_error("STALE") }
 }
 
@@ -80,8 +100,8 @@ priv fn workflow(mut ch: Channel, opts: Options, a: Automation) -> str needs { s
         if before.config == "null" { fail wire_error("DISABLED") }
         let config: Config = std.json.decode(before.config) catch { _ => fail wire_error("STORAGE") }
         let flow = Flow { path: path.clone(), lock: "${opts.state}/writer.lock", project: project.clone(), common: common.clone(),
-            binding: a.binding.clone(), binding_full: binding.clone(), opts: scoped.clone(), config, revision: before.revision }
-        drive(mut ch, flow, before.enabled)?
+            binding: a.binding.clone(), binding_full: binding.clone(), opts: scoped.clone(), config, scanning: before.enabled, manual: before.manual, revision: before.revision }
+        drive(mut ch, flow, before.enabled || before.manual)?
     })?
 }
 
@@ -124,21 +144,26 @@ priv fn resume_work(mut ch: Channel, flow: Flow, job: Job) -> str needs { std.os
     })?
 }
 
-// Fetch only the admitted issue. A transient read leaves the prior step intact.
+// Manual text is immutable. Fetch only the admitted issue for GitHub work. A transient read leaves the prior step intact.
 priv fn evidence_for(flow: Flow, job: Job) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let .Some(a) = flow.opts.automation else { fail invalid() }
     let evidence = Evidence { read_text: true }
     let end = std.sync.wait_clock_ns() + 10_000_000_000
     if end > flow.opts.until { end = flow.opts.until }
     let reason = try {
-        bindings(flow.config, a.env, end)?
-        recheck_issue(flow.config, a.env, end, job.issue, mut evidence)?
+        bindings(flow.config, a.env, end, !job.manual.is_empty())?
+        if job.issue is .Some(issue) {
+            recheck_issue(flow.config, a.env, end, issue, mut evidence)?
+        } else {
+            evidence.text = job.manual.clone()
+            "eligible"
+        }
     } catch { Problem { message, .. } => message.clone() }
     if reason == "review_mention" {
         reason = "eligible"
         for id in evidence.mentions { if !job.mentions.contains(id) { reason = "review_mention" } }
     }
-    let usable = reason == "eligible" && evidence.text.len() <= 32768 && (job.plan.is_empty() || digest(evidence.text) == job.fingerprint)
+    let usable = reason == "eligible" && (!job.manual.is_empty() || evidence.text.len() <= 32768) && (job.plan.is_empty() || digest(evidence.text) == job.fingerprint)
     if usable && !one_of(job.reason, "incomplete_evidence legacy_id") { return evidence.text.clone() }
     std.sys.Fs.with_lock(flow.lock, .ExclusiveNonBlocking, || -> () {
         let db = bsqlite.Database.open_rw(flow.path)?
@@ -196,7 +221,7 @@ priv fn prepare_tree(flow: Flow, job: Job, sample: Sample, pinned: str) needs { 
         }
         if !gate(sample, std.sys.Clock.wall().ns, flow.config.thresholds).is_empty() { return }
         let opts = Options { id: job.id.clone(), command: "create", state: flow.opts.state.clone(),
-            branch: issue_branch(job.issue.number), target: "refs/heads/${flow.config.target}", task: "Issue #${job.issue.number}" }
+            branch: work_branch(job), target: "refs/heads/${flow.config.target}", task: work_title(job) }
         try {
             let rules = project_rules(opts, flow.common, .Some(flow.config.clone()), pinned)?
             let primary = branch_of(registrations(flow.common)?[0])
@@ -224,7 +249,7 @@ priv fn reserve_planned(flow: Flow, job: Job, sample: Sample) -> bool needs { st
         let now = std.sys.Clock.wall().ns
         if !gate(sample, now, flow.config.thresholds).is_empty() || !can_resume(mut db, job.id)? { return false }
         let _ = db.exec("BEGIN")?
-        let id = reserve(mut db, now, flow.project)?
+        let id = reserve(mut db, now, flow.project, flow.manual)?
         let _ = db.exec("COMMIT")?
         !id.is_empty()
     })?
@@ -234,7 +259,7 @@ priv fn still_enabled(flow: Flow) -> bool needs { std.sys.Fs } fails { Problem, 
     let db = bsqlite.Database.open(flow.path)?
     defer bsqlite.Database.close(move db)
     let current = automation_snapshot(mut db, flow.opts, flow.project, flow.binding_full)?
-    current.enabled && current.revision == flow.revision
+    (current.enabled || current.manual) && current.revision == flow.revision
 }
 
 priv fn refresh_bindings(flow: Flow) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
@@ -242,7 +267,7 @@ priv fn refresh_bindings(flow: Flow) needs { std.os.Libc, std.sys.Fs, std.sys.Pr
         let db = bsqlite.Database.open_rw(flow.path)?
         defer bsqlite.Database.close(move db)
         let current = automation_snapshot(mut db, flow.opts, flow.project, flow.binding_full)?
-        if current.revision != flow.revision && current.enabled { return }
+        if current.revision != flow.revision && (current.enabled || current.manual) { return }
         // Recover interrupted local effects before applying the revision table.
         let absent: Vec<Work> = []
         for job in jobs(flow)? {
@@ -250,7 +275,7 @@ priv fn refresh_bindings(flow: Flow) needs { std.os.Libc, std.sys.Fs, std.sys.Pr
             if job.tree is .Some(existing) && one_of(existing.phase, "creating removing incomplete") {
                 let item = existing.clone()
                 recover(mut db, mut item)?
-                if item.phase == "creating" && job.state == "preparing" && (!job.current || !current.enabled || job.deferrals >= 2) &&
+                if item.phase == "creating" && job.state == "preparing" && (!job.current || !allowed(current,job) || job.deferrals >= 2) &&
                     !(std.sys.Fs.exists(item.path) ?? true) {
                     let (plan, _) = absent_plan(item) catch { Problem { .. } => continue, std.sys.IoError { .. } => continue }
                     if !plan.branch_retained { absent.push(move item) }
@@ -265,7 +290,7 @@ priv fn refresh_bindings(flow: Flow) needs { std.os.Libc, std.sys.Fs, std.sys.Pr
                 let _ = db.exec_params("DELETE FROM worktrees WHERE id=?", [value(item.id)])?
             }
         }
-        bind_issues(mut db, flow.project, flow.revision, flow.config, current.enabled, flow.opts.id)?
+        bind_issues(mut db, flow.project, flow.revision, flow.config, current.enabled, current.manual, flow.opts.id)?
         let _ = db.exec("COMMIT")?
     })?
 }
@@ -279,7 +304,11 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
         if !enabled { fail wire_error("DISABLED") }
         if !(flow.opts.automation is .Some(a) && a.expected == flow.revision) { fail wire_error("STALE") }
         refresh_bindings(flow)?
-        for job in jobs(flow)? { if job.id == flow.opts.id { return resume_work(mut ch, flow, job)? } }
+        for job in jobs(flow)? {
+            if job.id != flow.opts.id { continue }
+            if !job.current { fail wire_error("DISABLED") }
+            return resume_work(mut ch, flow, job)?
+        }
         fail wire_error("NOT_FOUND")
     }
     let prior = jobs(flow)?
@@ -387,18 +416,20 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
         if finalized {
             if initial_states.contains("${job.id}:${job.state}") { continue }
         }
+        let issueId: Option<str> = if job.issue is .Some(issue) { .Some(issue.id.clone()) } else { .None }
+        let number: Option<i64> = if job.issue is .Some(issue) { .Some(issue.number) } else { .None }
         if active && job.current && one_of(job.state,"monitoring fix_queued") && d.summary.reviewers > 0 &&
             d.due > 0 && d.due <= std.sys.Clock.wall().ns && d.notified == 0 && holds.len() < 64 {
             notices.push(job.id.clone())
-            holds.push(HeldWork { issueId: job.issue.id.clone(), number: job.issue.number, workId: job.id.clone(), reason: "review_timeout", detail: "expected_reviewer_missing" })
+            holds.push(HeldWork { issueId: issueId.clone(), number, workId: job.id.clone(), reason: "review_timeout", detail: "expected_reviewer_missing" })
         }
         if (one_of(job.state,"publishing monitoring ready fix_queued fixing closed merged") || job.reason == "fetch_target") && job.deferrals == 0 && job.git_reads == 0 && holds.len() < 64 {
-            holds.push(HeldWork { issueId: job.issue.id.clone(), number: job.issue.number, workId: job.id.clone(), reason: if job.reason == "fetch_target" { "publishing" } else { job.state.clone() }, detail: job.reason.clone() })
+            holds.push(HeldWork { issueId: issueId.clone(), number, workId: job.id.clone(), reason: if job.reason == "fetch_target" { "publishing" } else { job.state.clone() }, detail: job.reason.clone() })
         }
         if job.state == "attention" || job.deferrals > 0 || job.git_reads > 0 {
             blocked += 1
             if holds.len() < 64 {
-                holds.push(HeldWork { issueId: job.issue.id.clone(), number: job.issue.number, workId: job.id.clone(), reason: if job.state == "attention" { "attention" } else { "deferred" }, detail: job.reason.clone() })
+                holds.push(HeldWork { issueId: issueId.clone(), number, workId: job.id.clone(), reason: if job.state == "attention" { "attention" } else { "deferred" }, detail: job.reason.clone() })
             } else { partial = true }
         }
         if !job.stopped || one_of(job.state,"working fixing") || (job.state != "attention" && (!job.uncertain.is_empty() || !d.kind.is_empty() || (active && job.current && !one_of(job.state,"closed merged")))) {

@@ -20,11 +20,11 @@ priv fn delivery_step(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery, sa
         }
         else {
             let .Some(a) = flow.opts.automation else { fail invalid() }
-            let target = target_info(flow.config,a.env,flow.opts.until)?
+            let target = target_info(flow.config,a.env,flow.opts.until,job)?
             if target.base != d.target || (commit(flow.common,d.target,flow.opts.until) ?? "") != target.base {
                 fetch_base(flow,job,mut d,target)?
             } else {
-                let refs = remote_refs(flow,flow.config,issue_branch(job.issue.number))?
+                let refs = remote_refs(flow,flow.config,work_branch(job))?
                 if refs.target != target.base { fail refused("target_moved") }
                 if !refs.head.is_empty() { fail refused("remote_head_changed") }
                 let .Some(reading) = sample else { fail invalid() }
@@ -81,7 +81,7 @@ priv fn resume_publication(flow: Flow, job: Job) -> str needs { std.os.Libc, std
 
 priv fn accept_decision(flow: Flow, job: Job, d: Delivery, tree: Work) -> str needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let .Some(a) = flow.opts.automation else { fail invalid() }
-    let target = target_info(flow.config,a.env,flow.opts.until)?
+    let target = target_info(flow.config,a.env,flow.opts.until,job)?
     let issue = publication_issue(flow,job,d.pr)?
     let head = if job.previous == "publishing" { checked_head(tree,flow.opts.until)? } else { d.published.clone() }
     let observed = decision(flow,job,head,issue,target)

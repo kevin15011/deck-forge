@@ -23,6 +23,8 @@ def validate(value, rule):
     elif rule.startswith("?"):
         if value is not None:
             validate(value, rule[1:])
+    elif rule == "WorktreeReceipt|QueuedReceipt":
+        validate(value, "QueuedReceipt" if value["state"] == "queued" else "WorktreeReceipt")
     elif rule == "Summary|Analysis":
         validate(value, "Summary" if set(value) == {"summary"} else "Analysis")
     elif rule == "inode":

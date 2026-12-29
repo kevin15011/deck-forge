@@ -94,10 +94,13 @@ class Deck:
                               evidenceIds=[item["id"] for item in feedback["findings"]])
                 output.update(d.get("feedback", {}))
             if a["purpose"] == "planning":
-                issue = json.loads(a["input"])["untrustedIssue"]
+                data = json.loads(a["input"])
+                issue = data.get("untrustedIssue") or data["untrustedTask"]
+                if "untrustedTask" in data:
+                    assert issue["body"] == "Build this\nCloses #77" and issue["title"] == "--help"
                 assert "\x1b" not in issue["body"]
                 output.update(decision="proceed", instructions=["implement"], acceptance=["test"], priority=2,
-                              dependencies=[], likelyPaths=[], evidenceIds=[issue["issueId"]], needsUser=False, reason="")
+                              dependencies=[], likelyPaths=[], evidenceIds=[issue.get("issueId") or issue["workId"]], needsUser=False, reason="")
                 output.update(d.get("proposal", {}))
             result = dict(analysisId="a1", output=output)
         elif op == "session.create":

@@ -1,5 +1,7 @@
 namespace deck_forge
 
+priv const WORKFLOW_TABLE: str = "CREATE TABLE workflow(work_id TEXT PRIMARY KEY REFERENCES issues(work_id), mentions TEXT NOT NULL DEFAULT '[]', plan TEXT NOT NULL DEFAULT '', fingerprint TEXT NOT NULL DEFAULT '', analysis_key TEXT NOT NULL DEFAULT '', failures INTEGER NOT NULL DEFAULT 0, preparations INTEGER NOT NULL DEFAULT 0, deferrals INTEGER NOT NULL DEFAULT 0, git_reads INTEGER NOT NULL DEFAULT 0, known_work TEXT NOT NULL DEFAULT '[]', due INTEGER NOT NULL DEFAULT 0, command TEXT NOT NULL DEFAULT '', stopped INTEGER NOT NULL DEFAULT 1)"
+
 // Preserve the v1 JSON shape, including the cleanup intent and copy manifest.
 @derive(std.Json)
 priv struct Work {
@@ -68,12 +70,18 @@ priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fa
     }
     if version < 5 {
         let _ = db.exec("BEGIN")?
-        let _ = db.exec("CREATE TABLE workflow(work_id TEXT PRIMARY KEY REFERENCES issues(work_id), mentions TEXT NOT NULL DEFAULT '[]', plan TEXT NOT NULL DEFAULT '', fingerprint TEXT NOT NULL DEFAULT '', analysis_key TEXT NOT NULL DEFAULT '', failures INTEGER NOT NULL DEFAULT 0, preparations INTEGER NOT NULL DEFAULT 0, deferrals INTEGER NOT NULL DEFAULT 0, git_reads INTEGER NOT NULL DEFAULT 0, known_work TEXT NOT NULL DEFAULT '[]', due INTEGER NOT NULL DEFAULT 0, command TEXT NOT NULL DEFAULT '', stopped INTEGER NOT NULL DEFAULT 1)")?
+        let _ = db.exec(WORKFLOW_TABLE)?
         let _ = db.exec("INSERT INTO workflow(work_id) SELECT work_id FROM issues")?
         let _ = db.exec("PRAGMA user_version=5; COMMIT")?
     }
     if version < 6 {
         let _ = db.exec("BEGIN; UPDATE automation SET enabled=0")?
+        // Rebuild both sides of the foreign key in the schema 6 transaction.
+        let _ = db.exec("ALTER TABLE workflow RENAME TO old_workflow; ALTER TABLE issues RENAME TO old_issues")?
+        let _ = db.exec("CREATE TABLE issues(repository TEXT NOT NULL, issue TEXT, number INTEGER, work_id TEXT PRIMARY KEY NOT NULL REFERENCES work_items(id), revision INTEGER NOT NULL, config TEXT NOT NULL, manual TEXT, UNIQUE(repository,issue), CHECK((issue IS NULL)=(number IS NULL) AND (issue IS NULL)=(manual IS NOT NULL)))")?
+        let _ = db.exec("INSERT INTO issues(repository,issue,number,work_id,revision,config) SELECT repository,issue,number,work_id,revision,config FROM old_issues")?
+        let _ = db.exec(WORKFLOW_TABLE)?
+        let _ = db.exec("INSERT INTO workflow SELECT * FROM old_workflow; DROP TABLE old_workflow; DROP TABLE old_issues")?
         for table in ["automation","issues"] {
             for row in db.query("SELECT DISTINCT config FROM $table")?.rows {
                 let raw = field(row.vals[0])?

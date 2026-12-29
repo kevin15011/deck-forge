@@ -20,8 +20,8 @@ priv const CREATE_PULL: str = "mutation ForgeCreate($$input:CreatePullRequestInp
 
 priv struct Target { base: str, actor: str, primary: str }
 
-priv fn target_info(c: Config, env: Vec<str>, until: u64) -> Target needs { std.sys.Process } fails { Problem } {
-    let repo = graphql(c,env,until,TARGET_QUERY,["-f","ref=refs/heads/${c.target}"])?
+priv fn target_info(c: Config, env: Vec<str>, until: u64, job: Job) -> Target needs { std.sys.Process } fails { Problem } {
+    let repo = graphql(c,env,until,TARGET_QUERY,["-f","ref=refs/heads/${c.target}"],!job.manual.is_empty())?
     let .Some(ref) = repo.ref else { fail refused("missing_target") }
     let .Some(branch) = repo.defaultBranchRef else { fail incomplete() }
     require_node(repo.actor)?
@@ -30,15 +30,15 @@ priv fn target_info(c: Config, env: Vec<str>, until: u64) -> Target needs { std.
 }
 
 priv fn lookup(c: Config, env: Vec<str>, until: u64, branch: str, id: str = "") -> Option<Pull> needs { std.sys.Process } fails { Problem } {
-    let root = "repository(owner:$$owner,name:$$name){id owner{kind:__typename id} label(name:$$label){id}"
+    let root = "repository(owner:$$owner,name:$$name){id owner{kind:__typename id}"
     if !id.is_empty() {
-        let query = "query ForgePull($$owner:String!,$$name:String!,$$label:String!,$$id:ID!){$root} node(id:$$id){... on PullRequest{id number url state headRefName baseRefName headRefOid baseRepository{id}}}}"
+        let query = "query ForgePull($$owner:String!,$$name:String!,$$id:ID!){$root} node(id:$$id){... on PullRequest{id number url state headRefName baseRefName headRefOid baseRepository{id}}}}"
         let repo = graphql(c,env,until,query,["-f","id=$id"])?
         let .Some(pr) = repo.known else { fail incomplete() }
         if pr.id != id { fail refused("pr_conflict") }
         return .Some(pr.clone())
     }
-    let query = "query ForgePulls($$owner:String!,$$name:String!,$$label:String!,$$branch:String!,$$after:String){$root matches:pullRequests(headRefName:$$branch,states:[OPEN,CLOSED,MERGED],first:100,after:$$after){totalCount pageInfo{hasNextPage endCursor} nodes{$PULL_FIELDS}}}}"
+    let query = "query ForgePulls($$owner:String!,$$name:String!,$$branch:String!,$$after:String){$root matches:pullRequests(headRefName:$$branch,states:[OPEN,CLOSED,MERGED],first:100,after:$$after){totalCount pageInfo{hasNextPage endCursor} nodes{$PULL_FIELDS}}}}"
     let pages = Pages { seen: Set.new<str>() }
     let found: Option<Pull> = .None
     let count: u64 = 0

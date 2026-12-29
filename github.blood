@@ -27,7 +27,7 @@ priv struct Issue {
 }
 @derive(std.Json)
 priv struct Repository {
-    id: str, owner: Entity, label: Option<Entity>, issues: Option<IssueList> = .None,
+    id: str, owner: Entity, label: Option<Entity> = .None, issues: Option<IssueList> = .None,
     ref: Option<TargetRef> = .None, defaultBranchRef: Option<BranchName> = .None,
     matches: Option<PullPage> = .None, actor: str = "", known: Option<Pull> = .None,
     issue: Option<Issue> = .None, pullRequests: Option<Links> = .None
@@ -71,8 +71,9 @@ priv fn graph_source(c: Config, env: Vec<str>, until: u64, query: str, extra: Ve
     src.clone()
 }
 
-priv fn graphql(c: Config, env: Vec<str>, until: u64, query: str, extra: Vec<str>) -> Repository needs { std.sys.Process } fails { Problem } {
-    let src = graph_source(c,env,until,query,extra)?
+priv fn graphql(c: Config, env: Vec<str>, until: u64, query: str, extra: Vec<str>, manual: bool = false) -> Repository needs { std.sys.Process } fails { Problem } {
+    let request = if manual { query.replace("$$label:String!,","").replace(" label(name:$$label){id}","") } else { query.clone() }
+    let src = graph_source(c,env,until,request,extra)?
     let reply: GraphResponse = std.json.decode(src) catch { _ => fail incomplete() }
     if !reply.errors.is_empty() { fail incomplete() }
     let repo = reply.data.repository
@@ -83,9 +84,11 @@ priv fn graphql(c: Config, env: Vec<str>, until: u64, query: str, extra: Vec<str
     if reply.data.viewer is .Some(viewer) { repo.actor = viewer.id.clone() }
     repo.known = reply.data.node.clone()
     if query.contains("ForgePull") { return repo }
-    let .Some(label) = repo.label else { fail refused("label_changed") }
-    require_node(label.id)?
-    if label.id != c.labelId { fail refused("label_changed") }
+    if !manual {
+        let .Some(label) = repo.label else { fail refused("label_changed") }
+        require_node(label.id)?
+        if label.id != c.labelId { fail refused("label_changed") }
+    }
     if query == BIND_QUERY {
         let .Some(users) = reply.data.users else { fail incomplete() }
         if users.len() != c.allowedUserIds.len()+c.reviewers.len() { fail incomplete() }
@@ -101,7 +104,9 @@ priv fn graphql(c: Config, env: Vec<str>, until: u64, query: str, extra: Vec<str
     repo.clone()
 }
 
-priv fn bindings(c: Config, env: Vec<str>, until: u64) needs { std.sys.Process } fails { Problem } {
+priv fn bindings(config: Config, env: Vec<str>, until: u64, manual: bool = false) needs { std.sys.Process } fails { Problem } {
+    let c = config.clone()
+    if manual { c.allowedUserIds = [] }
     let args: Vec<str> = []
     for id in c.allowedUserIds {
         args.push("-f")
@@ -111,7 +116,7 @@ priv fn bindings(c: Config, env: Vec<str>, until: u64) needs { std.sys.Process }
         args.push("-f")
         args.push("users[]=$id")
     }
-    let _ = graphql(c, env, until, BIND_QUERY, args)?
+    let _ = graphql(c, env, until, BIND_QUERY, args, manual)?
 }
 
 priv struct Pages { seen: Set<str>, cursor: str = "", total: u64 = 0 }

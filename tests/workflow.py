@@ -16,7 +16,7 @@ from rpc import Peer
 
 
 class Workflow:
-    def __init__(self, f, mode="ok", binary=None, copy=False, **policy):
+    def __init__(self, f, mode="ok", binary=None, copy=False, scan=True, **policy):
         self.f = f
         self.binary = binary or Path(os.environ["FORGE_PROBE"])
         self.raw = False
@@ -36,8 +36,10 @@ class Workflow:
         config = dict(github.config, **policy, profileId="agent", copyPaths=["secret"] if copy else [], thresholds=dict(
             cpuPercent=100, memoryKiB=1, memoryPercent=1, diskKiB=1, diskPercent=1))
         github.ok(self.peer.call("config.set", key="set", expectedRevision=0, config=config))
-        github.ok(self.peer.call("enabled.set", key="enable", expectedRevision=1, enabled=True))
         (f.state / "short-scan").touch()
+        if not scan:
+            return
+        github.ok(self.peer.call("enabled.set", key="enable", expectedRevision=1, enabled=True))
         self.scan = github.ok(github.scan(self.peer, "scan"))
 
     def connect(self):
@@ -80,7 +82,7 @@ class Workflow:
         contract.frame(request)
         p.send(request)
         while True:
-            msg = p.receive(300 if op == "run" else 10)
+            msg = p.receive(300 if op == "run" else 30)
             if msg["id"] == request["id"]:
                 contract.frame(msg, op)
                 return github.ok(msg)
@@ -126,7 +128,7 @@ def schema_five(f):
         for table in ("issues", "automation"):
             config = json.loads(db.execute(f"select config from {table}").fetchone()[0])
             config.update(expectedChecks=["build"])
-            for field in ("allowNoChecks", "reviewTimeoutMinutes", "skipPushHooks"):
+            for field in ("manualPublication", "allowNoChecks", "reviewTimeoutMinutes", "skipPushHooks"):
                 config.pop(field, None)
             db.execute(f"update {table} set config=?", [json.dumps(config, separators=(",", ":"))])
         db.execute("pragma user_version=5")
@@ -607,7 +609,90 @@ def git_outage(f):
     w.peer.close()
 
 
-corrections = [replaced_tree, uncertain_model, changed_create, changed_turn, unknown_operation, schema_five, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
+manual = dict(title="--help", task="Build this\nCloses #77\x1b", key="manual", openPr=True, dryRun=False)
+
+
+def manual_creation(f):
+    w = Workflow(f, scan=False)
+    p = w.peer
+    github.error(p.call("work.create", **manual), "APPROVAL_REQUIRED")
+    assert not w.state() and not rows(f, "select key from rpc_receipts where key='manual'")
+    config = github.ok(p.call("config.get"))["config"]
+    config["manualPublication"] = True
+    github.ok(p.call("config.set", config=config, expectedRevision=1, key="grant"))
+    # Kill after commit before transmission and replay on a new channel.
+    marker = f.state / "kill-create"
+    marker.touch()
+    try:
+        p.call("work.create", **manual)
+    except AssertionError:
+        assert p.p.wait(timeout=5) == -9
+    else:
+        raise AssertionError("expected crash")
+    marker.unlink()
+    w.peer = p = w.connect()
+    saved, = rows(f, "select result from rpc_receipts where key='manual'")
+    task = github.ok(p.call("work.create", **manual))
+    assert task == json.loads(saved[0]) and task["state"] == "queued"
+    assert w.state() == [("queued", 0)]
+    github.error(p.call("work.create", **dict(manual, task="other")), "CONFLICT")
+    github.error(p.call("work.create", **dict(manual, openPr=False)), "CONFLICT")
+    item, = github.ok(p.call("status"))["items"]
+    assert item["id"] == task["workId"] and item["state"] == "queued" and "number" not in item
+    w.step()
+    w.step()
+    assert w.state() == [("preparing", 1)]
+    config["manualPublication"] = False
+    github.ok(p.call("config.set", config=config, expectedRevision=2, key="revoke"))
+    w.step()
+    assert w.state() == [("queued", 0)] and not w.deck.data["turns"]
+    p.close()
+
+
+def manual_pause(f):
+    w = Workflow(f, scan=False, manualPublication=True)
+    github.ok(w.peer.call("enabled.set", key="start", expectedRevision=1, enabled=True))
+    github.ok(w.peer.call("work.create", **manual))
+    w.step()
+    w.step()
+    assert w.state() == [("preparing", 1)]
+    github.ok(w.peer.call("enabled.set", key="pause", expectedRevision=2, enabled=False))
+    assert w.state() == [("preparing", 1)]
+    for _ in range(3):
+        w.step()
+    assert w.state() == [("working", 1)]
+    assert len(w.deck.data["turns"]) == 1
+    w.peer.close()
+
+
+def manual_policy(f):
+    w = Workflow(f, scan=False, manualPublication=True)
+    github.ok(w.peer.call("work.create", **manual))
+    w.step()
+    w.peer.close()
+    p = Peer(f, w.binary, host=w.deck.data["host"])
+    p.hello["args"]["scope"]["revision"] = 2
+    p.start()
+    w.peer = p
+    github.ok(p.call("enabled.set", key="off", expectedRevision=1, enabled=False))
+    github.error(p.call("work.create", **dict(manual, key="next")), "STALE")
+    assert "nextWakeAt" not in w.step()
+    assert w.state() == [("queued", 0)]
+    p.close()
+
+
+def mixed_capacity(f):
+    w = Workflow(f, manualPublication=True, capacity=2)
+    github.ok(w.peer.call("work.create", **manual))
+    for _ in range(5):
+        w.step()
+        assert sum(slot for _, slot in w.state()) <= 1
+    assert sorted(w.state()) == [("queued", 0), ("working", 1)]
+    assert all(plan for plan, in rows(f, "select plan from workflow"))
+    w.peer.close()
+
+
+corrections = [manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, uncertain_model, changed_create, changed_turn, unknown_operation, schema_five, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
                toggle_queued, unreadable, busy_plan, changed_before, known_work]
 
 

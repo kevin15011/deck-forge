@@ -29,7 +29,9 @@ class Peer:
         self.p.stdin.write(json.dumps(frame).encode() + b"\n")
         self.p.stdin.flush()
 
-    def receive(self, timeout=10):
+    # Forge enforces the real deadlines. This limit only catches a hang, and
+    # another build can hold a disk flush for several seconds.
+    def receive(self, timeout=30):
         if not select.select([self.p.stdout], [], [], timeout)[0]:
             os.killpg(self.p.pid, signal.SIGKILL)
             self.p.wait()
@@ -112,7 +114,8 @@ def operations(f):
     golden = [json.loads(s) for s in (contract.root / "protocol-v1.jsonl").read_text().splitlines()]
     assert peer.call("work.inspect", workId="w") == golden[4]
     assert peer.call("other")["error"]["code"] == "UNSUPPORTED"
-    assert peer.call("work.create", **{**create, "openPr": True})["error"]["code"] == "UNSUPPORTED"
+    assert peer.call("work.create", **{**create, "openPr": True})["error"]["code"] == "NOT_FOUND"
+    assert not (f.state / "forge.db").exists()
     assert peer.call("work.create", **create, extra=True)["error"]["code"] == "INVALID"
     work = peer.call("work.create", **create)["result"]
     work_id = work["workId"]

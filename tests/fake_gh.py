@@ -17,7 +17,9 @@ if "--input" in sys.argv:
     payload = request["variables"]["input"]
     assert payload["repositoryId"] == payload["headRepositoryId"] == "R_repo"
     assert payload["maintainerCanModify"] is payload["draft"] is False
-    assert "SYNTHETIC_VALUE" not in payload["body"] and "Closes #1" in payload["body"]
+    assert "SYNTHETIC_VALUE" not in payload["body"]
+    if not payload["headRefName"].startswith("deck/task-"):
+        assert "Closes #1" in payload["body"]
     kill = (home / "kill").read_text() if (home / "kill").exists() else ""
     if kill == "pr-intent":
         os.kill(os.getppid(), signal.SIGKILL)
@@ -44,6 +46,8 @@ assert fields["label"] == "--help"
 query = fields["query"]
 assert "$owner" in query and "mutation" not in query
 mode = (home / "mode").read_text()
+if (home / "typed").exists():
+    assert "ForgeIssue" not in query and "label(name:" not in query and "users[]=U_allowed" not in sys.argv
 repo = dict(id="R_replaced" if mode == "replaced" else "R_repo",
             owner=dict(id="U_owner", kind="Organization" if mode == "org" else "User"),
             label=dict(id="LA_other" if mode == "recreated" else "LA_label"))

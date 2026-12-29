@@ -29,7 +29,8 @@ priv fn proposal(mut db: bsqlite.Database, job: Job, raw: str, feedback: bool = 
         if lines.len() > 16 { fail invalid() }
         for line in lines { if !printable(line) || line.trim().is_empty() || line.len() > 1024 { fail invalid() } }
     }
-    for id in p.evidenceIds { if !feedback && id != job.issue.id { fail invalid() } }
+    let source = if job.issue is .Some(issue) { issue.id.clone() } else { job.id.clone() }
+    for id in p.evidenceIds { if !feedback && id != source { fail invalid() } }
     validate_paths(p.likelyPaths)?
     for path in p.likelyPaths { if path.len() > 512 || path.starts_with("-") { fail invalid() } }
     let seen = Set.new<str>()
@@ -61,7 +62,7 @@ priv fn postpone(mut db: bsqlite.Database, job: Job, planning: bool, reason: str
 }
 
 @derive(std.Json)
-priv struct KnownWork { workId: str, number: i64 }
+priv struct KnownWork { workId: str, number: Option<i64> }
 
 priv fn plan_issue(mut ch: Channel, flow: Flow, job: Job, text: str) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let fingerprint = digest(text)
@@ -77,16 +78,17 @@ priv fn plan_issue(mut ch: Channel, flow: Flow, job: Job, text: str) needs { std
         }
         let items: Vec<KnownWork> = []
         for row in db.query_params("SELECT w.id,i.number FROM work_items w JOIN issues i ON i.work_id=w.id WHERE w.project_id=? AND w.id!=? AND w.state NOT IN ('closed','merged','excluded','detached','cleaned') ORDER BY w.rowid DESC LIMIT 32", [value(job.project),value(job.id)])?.rows {
-            items.push(KnownWork { workId: field(row.vals[0])?, number: integer(row.vals[1])? })
+            items.push(KnownWork { workId: field(row.vals[0])?, number: if row.vals[1] is .Int(n) { .Some(n) } else { .None } })
         }
         let data = std.json.encode(items)
         let _ = db.exec_params("UPDATE workflow SET fingerprint=?,analysis_key=?,known_work=? WHERE work_id=?", [value(fingerprint),value(key),value(data),value(job.id)])?
         data
     })?
     let reason = "Analysis unavailable"
-    let safe = safe_issue(text)?
+    let safe = safe_source(job,text)?
+    let key_name = if job.manual.is_empty() { "untrustedIssue" } else { "untrustedTask" }
     let request = Analyze { key, projectId: ch.project.clone(), profileId: flow.config.profileId.clone(),
-        profileRevision: flow.config.profileRevision, purpose: "planning", input: "{\"untrustedIssue\":$safe,\"knownWork\":$known}" }
+        profileRevision: flow.config.profileRevision, purpose: "planning", input: "{\"$key_name\":$safe,\"knownWork\":$known}" }
     let raw = try { model_analyze(mut ch, request)?.output.clone() } catch {
         Problem { code: 6, .. } => fail invalid(),
         Problem { message, .. } => {
@@ -133,7 +135,13 @@ priv fn strip_controls(s: str) -> str {
     result
 }
 
-priv fn safe_issue(raw: str) -> str fails { Problem } {
+priv fn safe_source(job: Job, raw: str) -> str fails { Problem } {
+    if !job.manual.is_empty() {
+        let task: ManualText = std.json.decode(raw) catch { _ => fail invalid() }
+        task.title = strip_controls(task.title)
+        task.body = strip_controls(task.body)
+        return std.json.encode(task)
+    }
     let text: IssueText = std.json.decode(raw) catch { _ => fail invalid() }
     text.title = strip_controls(text.title)
     text.body = strip_controls(text.body)

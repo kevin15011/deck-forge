@@ -121,6 +121,10 @@ sys.exit(code)
     source.write_text(source.read_text().replace("enqueue(mut db, Request", """
                     if !std.sys.Fs.exists("${opts.state}/short-scan")? { let _ = git(common, ["boundary"])? }
                     enqueue(mut db, Request"""))
+    source.write_text(source.read_text().replace("        result\n    })?", """
+        if opts.rpc == "work.create" && std.sys.Fs.exists("${opts.state}/kill-create")? { let _ = git(common, ["boundary"])? }
+        result
+    })?"""))
     # Advance the observation clock to its deadline after two issue reads. Start past the normal ten seconds.
     source.write_text(source.read_text()
                       .replace("let start: u64 = 0", "let fetched: u64 = 0\n    let start: u64 = 0")

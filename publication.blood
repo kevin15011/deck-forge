@@ -9,8 +9,9 @@ priv fn production_changed(old: Config, c: Config) -> bool {
 priv fn publication_issue(flow: Flow, job: Job, own: str) -> str needs { std.sys.Process } fails { Problem } {
     let .Some(a) = flow.opts.automation else { fail invalid() }
     let evidence = Evidence { read_text: true, own: own.clone() }
-    bindings(flow.config,a.env,flow.opts.until)?
-    let reason = recheck_issue(flow.config,a.env,flow.opts.until,job.issue,mut evidence)?
+    bindings(flow.config,a.env,flow.opts.until,!job.manual.is_empty())?
+    let .Some(source) = job.issue else { return digest(job.manual) }
+    let reason = recheck_issue(flow.config,a.env,flow.opts.until,source,mut evidence)?
     if reason == "review_mention" {
         for id in evidence.mentions { if !job.mentions.contains(id) { fail refused(reason) } }
     } else if reason != "eligible" { fail refused(reason) }
@@ -65,7 +66,7 @@ priv fn creation_match(c: Config, env: Vec<str>, until: u64, intent: Intent, rec
     let .Some(repo) = pr.headRepository else { fail refused("pr_conflict") }
     if repo.id != intent.repository || pr.baseRepository.id != intent.repository || pr.headRefName != intent.branch ||
         pr.baseRefName != intent.target || author.id != intent.actor || pr.number <= 0 ||
-        !one_of(pr.state,"OPEN CLOSED MERGED") || !pr.body.contains(intent.reference) ||
+        !one_of(pr.state,"OPEN CLOSED MERGED") || (!intent.reference.is_empty() && !pr.body.contains(intent.reference)) ||
         !pr.body.contains("<!-- deck-forge:v1:${intent.marker} -->") || pr.body.split("deck-forge:v1:").len() != 2 { fail refused("pr_conflict") }
     if pr.headRefOid != intent.head { fail refused("remote_head_changed") }
     .Some(pr.clone())
@@ -111,7 +112,7 @@ priv fn monitor(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
     observe_pull(mut d,pr)
     if d.state == "OPEN" {
         let issue = publication_issue(flow,job,d.pr)?
-        let target = target_info(flow.config,a.env,flow.opts.until)?
+        let target = target_info(flow.config,a.env,flow.opts.until,job)?
         d.target = if pr.baseRefName == flow.config.target { target.base.clone() } else { "" }
         d.decision = decision(flow,job,d.published,issue,target)
         let old: Config = std.json.decode(d.production) catch { _ => fail wire_error("STORAGE") }
@@ -161,7 +162,7 @@ priv fn monitor(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
 }
 
 priv fn check_head(flow: Flow, job: Job, d: Delivery, pr: Pull) fails { Problem } {
-    if pr.headRefOid != d.published || pr.headRefName != issue_branch(job.issue.number) ||
+    if pr.headRefOid != d.published || pr.headRefName != work_branch(job) ||
         !(pr.headRepository is .Some(repo) && repo.id == flow.config.repositoryId) { fail refused("remote_head_changed") }
     if pr.baseRefName != flow.config.target { fail refused("target_changed") }
 }
@@ -176,10 +177,10 @@ priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
     let limit = std.sync.wait_clock_ns()+30_000_000_000
     let until = if limit < flow.opts.until { limit } else { flow.opts.until }
     let head = checked_head(tree,until)?
-    let branch = issue_branch(job.issue.number)
+    let branch = work_branch(job)
     if tree.branch != branch || branch == c.target { fail refused("protected_branch") }
     let url = transport(flow.common,c,until)?
-    let target = target_info(c,a.env,until)?
+    let target = target_info(c,a.env,until,job)?
     if target.primary == branch { fail refused("protected_branch") }
     let refs = remote_refs(flow,c,branch)?
     if refs.target != target.base { fail refused("target_moved") }
@@ -221,11 +222,10 @@ priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
     let input = pull_input(job,c,rules,d.marker,closing,mut candidate,head)?
     if !candidate.finding.is_empty() && d.accepted != content_decision(head,c) { fail refused(candidate.finding) }
     if head != d.published && !manual && !c.skipPushHooks && hook_required(tree,a.env,until)? { fail refused("hook_required") }
-    let keyword = if closing { "Closes" } else { "Refs" }
     let intent = Intent { repository: c.repositoryId.clone(), branch: branch.clone(), target: c.target.clone(), base: d.target.clone(),
         actor: target.actor.clone(), head: head.clone(), prior: d.published.clone(), marker: d.marker.clone(),
-        reference: "$keyword #${job.issue.number}", authorization: d.decision.clone(), payload: digest(std.json.encode(input)) }
-    let latest = target_info(c,a.env,until)?
+        reference: issue_reference(job,closing), authorization: d.decision.clone(), payload: digest(std.json.encode(input)) }
+    let latest = target_info(c,a.env,until,job)?
     if latest.actor != target.actor || latest.base != target.base || latest.primary != target.primary ||
         publication_issue(flow,job,d.pr)? != issue { fail refused("authorization_changed") }
     let remote = remote_refs(flow,c,branch)?

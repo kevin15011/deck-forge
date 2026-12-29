@@ -78,7 +78,7 @@ priv fn finish_step(flow: Flow, job: Job, d: Delivery, detail: str, outcome: str
         }
         if job.state == "preparing" && !d.kind.is_empty() && !outcome.is_empty() {
             let current = automation_snapshot(mut db,flow.opts,flow.project,flow.binding_full)?
-            if !current.enabled {
+            if !allowed(current,job) {
                 requeue(mut db,job.id,job.plan,"Automation paused")?
                 let _ = db.exec("COMMIT")?
                 return
@@ -119,7 +119,7 @@ priv fn finish_step(flow: Flow, job: Job, d: Delivery, detail: str, outcome: str
 priv fn fetch_base(flow: Flow, job: Job, mut d: Delivery, target: Target) needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let .Some(a) = flow.opts.automation else { fail invalid() }
     let c = flow.config
-    let branch = issue_branch(job.issue.number)
+    let branch = work_branch(job)
     if branch == c.target || branch == target.primary { fail refused("protected_branch") }
     let refs = remote_refs(flow,c,branch)?
     if refs.target != target.base { fail refused("target_moved") }

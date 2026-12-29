@@ -7,7 +7,7 @@ import sys
 import cli
 import github
 from ledger import rows
-from workflow import Workflow
+from workflow import Workflow, manual
 
 
 def run_case(f, case):
@@ -33,7 +33,13 @@ def run_case(f, case):
               "evidence-free": dict(allowNoChecks=True), "evidence-review": dict(reviewers=["BOT_1"])}
     if case in ("evidence-long", "evidence-tied", "evidence-limit", "evidence-count", "evidence-ci"):
         policy[case] = policy["evidence-review"]
-    w = Workflow(f, copy=True, **policy.get(case, {}))
+    if case == "typed":
+        (home / "typed").touch()
+        w = Workflow(f, mode="recreated", scan=False, manualPublication=True, copy=True)
+        github.ok(w.peer.call("work.create", **manual))
+        assert not github.ok(w.peer.call("config.get"))["enabled"]
+    else:
+        w = Workflow(f, copy=True, **policy.get(case, {}))
     if case == "evidence-lower":
         w.deck.data["revision"] = 2
     w.step()
@@ -102,7 +108,8 @@ def run_case(f, case):
         (path / "a").write_text("change")
         f.git("add", "a", cwd=path)
     if case not in ("dirty", "none"):
-        subject = "feat: [parser] <T> & @team" if case == "title" else "feat: change"
+        # Manual work may mention an issue or a color. Only closing references are refused.
+        subject = dict(title="feat: [parser] <T> & @team", typed="feat: use #333 (#12)").get(case, "feat: change")
         f.git("commit", "--allow-empty", "-qm", subject, cwd=path)
     if case == "mixed":
         (path / "other").touch()
@@ -277,6 +284,12 @@ def run_case(f, case):
         assert title.startswith("feat: [parser] <T> & ") and "@team" not in title and "team" in title
     if case == "compatible":
         assert json.loads((home / "input").read_text())["title"] == "Issue 1"
+    if case == "typed":
+        payload = json.loads((home / "input").read_text())
+        assert "<!-- deck-forge:v1:" in payload["body"]
+        assert "Closes" not in payload["body"] and "Refs #" not in payload["body"]
+        assert not github.ok(w.peer.call("config.get"))["enabled"]
+        case = "evidence-fix"
     if case.startswith("evidence"):
         from readiness import exercise_pr
         exercise_pr(case, f, w, tick, update_pr, path, work, target)
@@ -356,6 +369,6 @@ def exercise(case):
 
 
 if __name__ == "__main__":
-    cases = "evidence evidence-revoke evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-policy evidence-input evidence-replay evidence-crash evidence-settled evidence-host evidence-model evidence-lower evidence-fix evidence-user evidence-head evidence-free evidence-review evidence-repeat evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
+    cases = "typed evidence evidence-revoke evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-policy evidence-input evidence-replay evidence-crash evidence-settled evidence-host evidence-model evidence-lower evidence-fix evidence-user evidence-head evidence-free evidence-review evidence-repeat evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         list(pool.map(exercise, sys.argv[1:] or cases.split()))

@@ -6,6 +6,22 @@ branches after cleanup. Ignored-file copying is opt-in.
 For the private Deck child, launch arguments, operation support and crash
 recovery rules, see [protocol v1](protocol-v1.md).
 
+## Manual tasks in Deck
+
+Use `work.create` with `openPr: false` for a local worktree only.
+
+To request a PR, save the project configuration with `manualPublication: true`
+after the user approves branch creation, publication and up to three corrections
+with the selected profile. This setting defaults to false. Send `work.create`
+with `openPr: true`, a title, task, unique key and `dryRun: false`. The receipt
+contains the queued work ID. Retry a lost reply with the same key and arguments.
+
+Schedule `run` with trigger `reconcile` even when issue scanning is off. The
+task shares the issue queue, execution limits and checks. Its PR carries the
+Forge marker without an issue link. To withdraw permission, save the settings
+with `manualPublication: false`. Forge keeps observing outstanding operations
+and stops starting new effects for these tasks.
+
 ## GitHub issue queue
 
 The private RPC child can preview and queue issues on GitHub.com. Give the
@@ -21,7 +37,7 @@ repositories require explicit human users.
 Manual and scheduled runs report a decision per issue and share one durable
 queue. Deck schedules separate `reconcile` runs with fresh keys. Each call
 observes existing sessions, advances reserved work, selects planned work and
-can plan one queued issue. A checkout and an analysis require separate calls.
+can plan one queued item. A checkout and an analysis require separate calls.
 Follow `nextWakeAt` until work settles. Only automation `copyPaths` authorizes
 unattended copying.
 

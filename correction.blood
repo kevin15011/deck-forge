@@ -122,7 +122,7 @@ priv fn send_correction(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery, 
     if instructions.len() > 65536 || instructions.contains(ch.cap) { fail refused("unsafe_feedback") }
     let sample = correction_sample(flow)
     if publication_issue(flow,job,d.pr)? != d.issue { fail refused("production_changed") }
-    let refs = remote_refs(flow,flow.config,issue_branch(job.issue.number))?
+    let refs = remote_refs(flow,flow.config,work_branch(job))?
     if refs.head != d.published { fail refused("remote_head_changed") }
     if refs.target != d.target { fail refused("target_moved") }
     precedence(mut ch,job)?
