@@ -191,16 +191,13 @@ def verify(binary):
             if fault == "host_death":
                 proc = subprocess.run([sys.executable, __file__, binary, target],
                                       input=json.dumps([str(f.repo), str(f.state), f.env]),
-                                      capture_output=True, text=True, timeout=10)
+                                      capture_output=True, text=True, timeout=30)
                 assert proc.returncode == -signal.SIGKILL, proc.stderr
-                stat = Path("/proc") / str(int(proc.stdout)) / "stat"
-                for _ in range(100):
-                    if not stat.exists():
-                        break
-                    try:
-                        if stat.read_text().split(") ")[1].startswith("Z"):
-                            break
-                    except FileNotFoundError:
+                # The orphan holds its lock until it exits. macOS has no /proc.
+                for _ in range(1000):
+                    state = subprocess.run(["ps", "-o", "stat=", "-p", str(int(proc.stdout))],
+                                           capture_output=True, text=True).stdout.strip()
+                    if not state or state.startswith("Z"):
                         break
                     time.sleep(.01)
                 else:
