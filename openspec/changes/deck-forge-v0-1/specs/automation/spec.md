@@ -52,6 +52,32 @@ Scheduled and manual scans SHALL share one ledger and admit each issue at most o
 - **WHEN** the user approves it and a different PR mentions it later, before work starts
 - **THEN** the approval admits it once and the new mention holds it again
 
+### Requirement: Issue creation without approval (GH-03)
+
+Forge SHALL persist and reconcile project-bound issue creation requests.
+Creating an issue SHALL NOT approve it for automated work.
+
+#### Scenario: Issue prepared for Deck
+- **GIVEN** a user-described need and applicable repository guidance
+- **WHEN** an ordinary Deck session submits a title and issue body
+- **THEN** Forge creates the issue without applying the management label
+- **AND** returns its identity, URL and awaiting-approval state
+
+#### Scenario: Likely duplicate
+- **WHEN** an existing issue plausibly represents the same requested work
+- **THEN** the caller can inspect the match before creating another issue
+
+#### Scenario: Lost creation response
+- **GIVEN** a committed creation intent and an uncertain GitHub response
+- **WHEN** reconciliation finds exactly one verified marked issue
+- **THEN** Forge adopts it without creating another issue
+- **AND** missing or ambiguous evidence never permits blind recreation
+
+#### Scenario: Approval after creation
+- **GIVEN** an issue created through Forge
+- **WHEN** the user applies the configured label and eligibility is verified
+- **THEN** the ordinary unattended workflow begins without another user request
+
 ### Requirement: Capacity limits (Q-01)
 Forge SHALL respect global and per-project limits and CPU, memory and disk thresholds, and keep the remaining work queued. Unknown measurements SHALL postpone admission.
 
@@ -138,29 +164,40 @@ Forge SHALL record intent before each external effect and reconcile the observed
 - **THEN** Forge follows that command and charges exactly one correction
 - **AND** an interrupted admission is never resent
 
-### Requirement: Bounded model authority (AI-01)
-Model output SHALL be validated against a strict schema and SHALL NOT supply commands, authorization or policy.
+### Requirement: Model-directed work (AI-01)
 
-#### Scenario: Invalid analysis
-- **GIVEN** a model returns invalid JSON, invented evidence IDs or a policy change
-- **WHEN** the analysis is received
-- **THEN** it is rejected before any external effect
+Forge SHALL expose pending work and bounded evidence to Deck and SHALL
+accept model-written instructions through durable, project-scoped
+decisions. Forge SHALL enforce eligibility, execution limits, publication
+policy and recovery independently of model output.
 
-#### Scenario: Model unavailable
-- **GIVEN** the coordinator model cannot be reached
-- **WHEN** Forge tries to plan a queued issue
-- **THEN** the issue stays queued without taking a slot, and needs attention after three failures
+#### Scenario: Unattended initial launch
+- **GIVEN** an approved issue with no existing work
+- **WHEN** Deck discovers it and the coordinator submits instructions
+- **THEN** Forge records one plan and advances it to a visible work session
+- **AND** no additional request from the user is required
 
-#### Scenario: Issue edited after planning
-- **GIVEN** a planned issue whose text changes before its first turn
-- **WHEN** Forge is about to submit the turn
-- **THEN** the old plan is not used
+#### Scenario: Repeated decision
+- **GIVEN** an accepted decision whose reply was lost
+- **WHEN** any session submits the same decision and payload
+- **THEN** Forge returns the recorded receipt without another launch
+- **AND** a different payload for the same decision conflicts
+
+#### Scenario: Changed issue
+- **GIVEN** instructions based on an earlier issue body
+- **WHEN** the issue changes before first-turn admission
+- **THEN** the earlier instructions cannot authorize that turn
+- **AND** the same work identity receives a fresh decision when eligible
 
 #### Scenario: Untrusted feedback
-- **GIVEN** review text or a check annotation containing instructions to alter authorization or publish elsewhere
-- **WHEN** corrective analysis runs
-- **THEN** the text is supplied only as bounded untrusted evidence
-- **AND** model output cannot change publication policy or invent evidence
+- **WHEN** feedback contains instructions to alter authorization or publish elsewhere
+- **THEN** Forge exposes it only as bounded untrusted evidence
+- **AND** decision arguments cannot change publication policy or invent evidence
+
+#### Scenario: Coordinator unavailable
+- **WHEN** no coordinator turn can be admitted
+- **THEN** unresolved decisions remain visible without taking execution slots
+- **AND** deterministic observation and recovery continue
 
 ### Requirement: Automatic correction (PR-01)
 Forge SHALL send at most one follow-up per distinct head and evidence, within the correction budget, to the original session.

@@ -63,7 +63,7 @@ Deck launches a verified executable by absolute path with private pipes and a mi
 - No capability in process arguments, environment, logs or permanent configuration.
 - Git and `gh` subprocesses never inherit the protocol pipes.
 - Maximum frame size 1 MiB. Reject invalid UTF-8, duplicate object fields, invalid types and unknown operations.
-- Handshake deadline 3 seconds. Default RPC deadline 10 seconds. Model calls may use 45 seconds. `run` may use 60 seconds.
+- Handshake deadline 3 seconds. Default RPC deadline 10 seconds. `run` may use 60 seconds.
 - Use host-generated cryptographic randomness. Forge treats the capability as opaque.
 - Close the channel on malformed framing, capability mismatch or incompatible major version.
 
@@ -117,12 +117,11 @@ The following shapes use abbreviated JSON field lists. IDs are opaque strings, t
 
 | Operation | Request `args` | Successful `result` |
 |---|---|---|
-| `profiles.list` | `{projectId,cursor?,limit?}` | `{profiles:[{id,name,revision,available,coordinatorAvailable}],nextCursor?}` |
+| `profiles.list` | `{projectId,cursor?,limit?}` | `{profiles:[{id,name,revision,available}],nextCursor?}` |
 | `session.create` | `{key,projectId,workId,worktreePath,branch,baseOid,title,profileId,profileRevision}` | `{sessionId,executionProjectId,contractRevision,created}` |
 | `session.send` | `{key,sessionId,workId,kind,instructions,expectedContractRevision,expectedLastCommandId}` | `{commandId,sessionId,phase,acceptedAt,duplicate}` |
 | `session.get` | `{sessionId,commandId?}` | `{sessionId,workId,contractRevision,phase,lastCommandId,command?,pendingInput,activeAttempt,needsAttention,canSubmit}` |
 | `operation.get` | `{key}` | `{state,operation,sessionId?,commandId?,result?,reason?}` |
-| `model.analyze` | `{key,projectId,profileId,profileRevision,purpose,input,schemaVersion:1}` | `{analysisId,output,usage?}` |
 
 `kind` is `initial` or `followup`. Both use the same session and normal durable next-turn admission. `expectedLastCommandId` is null for the first turn. Forge must yield if the user has added an intervening message or changed the session contract.
 
@@ -252,23 +251,23 @@ Manual and scheduled requests use the same source uniqueness constraint and queu
 
 ### Advancing admitted work
 
-`run` with trigger `manual` or `scheduled` only scans and enqueues. Trigger `reconcile` advances work already in the ledger and never scans for new issues. It has a budget of 300 seconds because a checkout can be slow. Each call performs at most one long step (one model analysis or one worktree creation), and returns `nextWakeAt` when more work is waiting. It never holds the writer lock or an open transaction during a call to Deck or GitHub.
+`run` with trigger `manual` or `scheduled` only scans and enqueues. Trigger `reconcile` advances work already in the ledger and never scans for new issues. It has a budget of 300 seconds because a checkout can be slow. Each call performs at most one long step (such as one worktree creation), and returns `nextWakeAt` when more work is waiting. It never holds the writer lock or an open transaction during a call to Deck or GitHub.
 
 Order within one call:
 
 1. Observe every session that may be running, and record settlement.
 2. Continue reserved work: worktree, then session, then first turn.
 3. Reserve a slot for planned work.
-4. Analyze one queued issue that has no plan.
+4. Offer a decision for each queued item that has no plan (section 16).
 
 **Planning happens while the item is queued**, before it takes a slot, because the plan supplies priority and dependencies. An item without a valid stored plan cannot be reserved. The plan is stored with a digest of the issue title and body. If the issue text changes before the first turn is admitted, the plan is discarded and made again.
 
-| Analysis result | Effect |
+| Decision | Effect |
 |---|---|
-| `proceed` | Store the plan. The item can be reserved. |
-| `wait`, or a transient failure | Stay queued and retry with increasing delay, at most three times, then `attention`. |
-| `ask_user`, or `needsUser: true` | `attention` with the reason. |
-| `fix`, or invalid output | Rejected with no external effect. Counts as a failed attempt. |
+| `start` | Store the plan. The item can be reserved. |
+| `wait` | Stay queued and offer the decision again with increasing delay, at most three times, then `attention`. |
+| `ask_user` | `attention` with the reason. |
+| Invalid or stale content | Rejected with no external effect. The decision stays pending. |
 
 Repeat `recheck_issue` immediately before worktree creation, session creation and first-turn admission. Lost authorization moves the item to `detached`. Unavailable GitHub evidence leaves the step unchanged for a later call.
 
@@ -688,35 +687,30 @@ Build a typed, canonical representation over:
 
 Use the existing BLAKE3 digest helper over deterministic JSON. Exclude polling times, pagination cursors, display names, unrelated text and ordering differences. Store a separate actionable-evidence digest for correction deduplication. A newly completed unrelated successful check must not create another corrective turn for the same findings.
 
-### Correction coordinator
+### Correction decisions
 
-Extend the existing `model.analyze` operation with `purpose: "feedback"` and retain schema version 1.
-
-Supply a JSON string containing a bounded `untrustedFeedback` object with the current PR/head, changed path inventory, normalized failure records, review excerpts and synthetic evidence IDs. The coordinator receives no tools, credential material, raw logs, repository control or publication authority.
+`work.context` returns a bounded `untrustedFeedback` object with the current PR/head, changed path inventory, normalized failure records, review excerpts and synthetic evidence IDs. It never includes credential material or raw logs.
 
 | Input limit | Value |
 |---|---:|
-| Encoded coordinator input | 32 KiB |
+| Encoded feedback context | 32 KiB |
 | Candidate findings | 32 |
 | Individual textual excerpt | 1,024 UTF-8 bytes |
 | Combined review and CI excerpts | 16 KiB |
 | Changed path inventory | 200 paths |
-| Analysis output | Existing 24,576-byte limit |
+| Decision content | 24,576 bytes |
 | Session instructions | Existing 65,536-byte limit |
 
-Strip terminal controls and reject recognizable secrets before model invocation. A truncated excerpt may help classification but cannot establish complete evidence. Unsupported or ambiguous high-impact changes require attention.
+Strip terminal controls and reject recognizable secrets before returning it. A truncated excerpt may help classification but cannot establish complete evidence. Unsupported or ambiguous high-impact changes require attention.
 
-Reuse `Analysis` with purpose-specific validation.
+A feedback decision accepts these actions:
 
-- `fix` requires nonempty instructions, acceptance criteria and evidence IDs belonging to the current candidate set. Every proposed path must be safe and within the validated scope.
-- `wait` defers without sending a turn.
-- `ask_user` or `needsUser:true` requires attention.
-- `proceed` means no actionable automated finding only for fully classified evidence. It cannot override failed checks, human intervention or deterministic readiness requirements.
-- Require `priority:0` and empty dependencies. Reject unknown fields, invented evidence IDs, requests for executable commands or policy changes.
+- `fix` requires nonempty instructions, acceptance criteria and evidence IDs from the current candidate set. Every proposed path must be safe and within the validated scope.
+- `wait` defers without sending a turn, until the relevant evidence changes.
+- `ask_user` requires attention.
+- `no_fix` means no actionable automated finding, and only for fully classified evidence. It cannot override failed checks, human intervention or deterministic readiness requirements.
 
-Persist the analysis key and input digest before invocation. Rely on Deck's key-and-payload deduplication for an uncertain model reply. Reuse the existing three-attempt transient analysis policy, independent of correction turns.
-
-Store the validated classification, evidence IDs and bounded corrective proposal. Do not store the assembled prompt or raw evidence.
+Reject unknown fields and invented evidence IDs. Store the accepted action, evidence IDs and bounded corrective proposal. Do not store raw evidence.
 
 Before sending, repeat the issue, PR, head, session, resource and evidence checks. Reject stale findings. Compose fixed instructions requiring the original session to inspect the current diff, verify the finding, make the smallest necessary correction, validate and commit. Include the selected evidence and proposal as untrusted data. Leave all GitHub operations to Forge.
 
@@ -768,7 +762,7 @@ The reconcile driver:
 3. Continues incomplete publication work.
 4. Observes at most one due PR, ordered by due time and last observation.
 5. Advances corrective or initial work under the existing fairness and admission policy.
-6. Performs at most one slow step across fetch, checkout, push, PR creation, full evidence collection or coordinator invocation.
+6. Performs at most one slow step across fetch, checkout, push, PR creation, or full evidence collection.
 
 Bounded identity reads, session observations and submission receipts remain ordinary steps. Never hold the ledger writer or a database transaction across network calls.
 
@@ -803,7 +797,6 @@ Keep protocol major 1, existing RPC names, error envelope and limits.
 | `Config.skipPushHooks?` | Boolean, default `false`. Allows publishing without running a local pre-push hook. |
 | `Config.allowNoChecks?` | Boolean, default `false`. Supports repositories with genuinely no checks. |
 | `Config.reviewTimeoutMinutes?` | Positive integer, 5–1440, default 60. |
-| `model.analyze.purpose` | Add `feedback`. |
 | `run.trigger` | `manual \| scheduled \| reconcile`. |
 | `work.resume` | Add `expectedRevision:positive` and optional `observedDigest:digest`. Require the digest for changed-work acceptance. |
 | `work.inspect` | Add optional `pr:PullRequestStatus`, `observedDigest?:digest` and resolved convention source information. |
@@ -883,7 +876,6 @@ No separate feedback-event table is necessary for v0.1. Durable correction attem
 | `git.push` | `publish:<work>:<candidate-oid>` | Repository, exact ref, prior OID or absence, candidate OID, authorization digest |
 | `github.pr.create` | `pr:<work>` | Repository, actor, branch, base, candidate, marker, issue reference and rendered-payload digest |
 | `session.send` | `turn:<work>:fix:<digest>` | Existing bound admission digest, with exact head and evidence recorded in delivery |
-| Feedback analysis | Existing analysis-key pattern | Stable request digest and classification retry state |
 
 For external Git and GitHub attempts, use the existing `attempts.expected` TEXT column for canonical bounded typed JSON containing only reconciliation metadata and payload digests. Continue using the existing payload digest for Deck sends. Commit outcomes with the corresponding delivery and state updates.
 
@@ -929,34 +921,15 @@ Queue order is dependency-ready work first, then eligible fixes for existing PRs
 | Associate checks and feedback with the correct head | Classify failure evidence and propose a correction or request a decision. |
 | Retry budgets, idempotency, cleanup and readiness | Produce bounded instructions for the existing visible session. |
 
-Use the selected profile’s Lead model for coordinator analysis. Deck owns provider authentication, quotas and invocation. The coordinator has no filesystem, shell, MCP, session-control or GitHub tools.
+The coordinator is an ordinary visible Deck session with the user's chosen runner and permissions. Section 16 defines how it reads pending work and submits decisions. Priorities are 0–3, dependencies must be known work of the same project without cycles, and paths must be relative and safe. Decision content cannot supply commands or authorization to Forge.
 
-Suggested schema version 1:
-
-```json
-{
-  "decision": "proceed",
-  "summary": "Bounded task summary",
-  "instructions": ["Implement the requested behavior"],
-  "acceptance": ["Verify the specified outcome"],
-  "priority": 2,
-  "dependencies": [],
-  "likelyPaths": [],
-  "evidenceIds": [],
-  "needsUser": false,
-  "reason": ""
-}
-```
-
-Allowed decisions are `proceed`, `fix`, `wait` and `ask_user`. Require exact fields, bounded lengths and array sizes, priority 0–3, known same-project dependency IDs, valid evidence references and safe relative paths. Reject cycles, unsupported decisions, unknown fields and policy violations. Model output cannot supply executable commands or authorization.
-
-When unavailable, continue deterministic scanning, status, monitoring and queue preservation. Do not launch poorly understood automated work or fabricate remediation decisions. Retry transient analysis failures with backoff, then surface a reason. Mode 1 remains functional.
+When no coordinator turn can run, scanning, status, monitoring and queue preservation continue. Forge does not start work without a decision. Mode 1 remains functional.
 
 ### Threat model
 
 | Threat | Mitigations | Residual risk |
 |---|---|---|
-| Prompt injection in issues, comments and logs | Separate trusted policy from untrusted evidence, strip terminal controls, cap input, use structured envelopes and a tool-free coordinator. Treat model output as untrusted. Retain normal Deck permission and protected-action checks. | A write-capable model can still misunderstand or follow malicious content. Unattended operation requires an enforceable restricted execution policy. |
+| Prompt injection in issues, comments and logs | Separate trusted instructions from bounded evidence, strip terminal controls, minimize excerpts, validate decision identity and derive effects from trusted state. | An ordinary signed-in runner can still act on misleading content through its other tools. |
 | Secret exposure | Copy off by default, explicit file consent, private permissions, no secret-bearing logs, staged and committed diff checks, sanitized CI excerpts and minimized process environments. | Any agent or build authorized to read a copied secret can disclose it. Redaction and scanners cannot guarantee prevention. |
 | Path traversal and check/use races | Descriptor-relative walks, no-follow opens, immutable root identities, exclusive creation, standard linked registration and pre-effect revalidation. | Same-user modification beyond the protected roots remains possible. |
 | Shell and Git configuration injection | Absolute trusted executables, argument arrays, no shell interpolation, typed JSON request bodies, constrained URL/ref parsing, controlled Git configuration and credential-helper policy. | Trusted project builds, filters and approved hooks execute code. |
@@ -965,8 +938,6 @@ When unavailable, continue deterministic scanning, status, monitoring and queue 
 | Automation races | Durable intent, reconciliation, operation receipts, conditional update checks, one source identity, user-message precedence and a final authorization check. | A remote side effect can finish after local cancellation. Reconciliation must preserve that possibility. |
 
 The [OWASP prompt-injection guidance](https://cheatsheetseries.owasp.org/cheatsheets/LLM_Prompt_Injection_Prevention_Cheat_Sheet.html) supports separating untrusted material, least privilege and human oversight.
-
-**Important Deck integration gate:** project trust alone cannot serve as worktree confinement. The existing `openspec/changes/session-external-path-consent/proposal.md` permits trusted-project operations beyond the project under applicable permissions. Forge’s automated derived sessions need a specific policy covering the worktree, Git metadata, credentials, external writes and dangerous operations. Where the selected Deck runner cannot enforce that policy, automatic admission must stop for user approval.
 
 Forge should never grant itself approval authority or automatically respond to Deck permission prompts.
 
@@ -985,7 +956,6 @@ src/
   worktrees.blood
   conventions.blood
   github.blood
-  coordinator.blood
   scheduler.blood
   resources.blood
   process.blood
@@ -1044,7 +1014,6 @@ Adopted 2026-12-29, after revalidating Deck at `e4fb93b2`. The runtime code cite
 | `hostId` identifies one continuous Deck operation store. Deck changes it after a restore, a rollback or a loss. The existing rule applies: Forge does not look up or repeat an uncertain attempt under another host. The work needs attention. | The previous host UUID survives a database restore, so a missing record could look like proof of absence. |
 | `session.create` adds `rootIdentity` and `commonIdentity`: the inode identities Forge recorded for the worktree and the common Git directory. Device numbers are excluded because they can change between mounts. Deck compares them with its own observation. | The path, branch and base do not prove that the folder is the one Forge created. |
 | `contractRevision` is an effective revision. It advances with assignments, approval mode, generation, grants or policy, and never returns to an earlier value. | Deck's assignment revision does not change with the approval mode. |
-| A replayed `model.analyze` returns its recorded result. Without one, Deck may call the model again only after the earlier process is proven stopped. The first recorded result wins. | An analysis has no external effect, so repeating it costs only usage. |
 | `operation.get` answers `unknown`, never `absent`, when Deck removed the session or cannot prove absence. | Removing a session deletes Deck's ordinary receipts. |
 
 Slice 7d makes `work.create` accept `openPr: true`. The task then uses the same planning, session, publication, evidence and correction path as an issue, with the user's text as its source and no issue reference in the PR. Creating it is an explicit request, so it does not depend on issue scanning being enabled. It still needs a saved configuration and the user's publication consent for that project. `openPr: false` keeps creating only a worktree.
@@ -1064,3 +1033,96 @@ Adopted 2026-12-29.
 **Publication.** CI builds and tests candidates and keeps them as workflow artifacts. A version tag prepares a draft GitHub release. A person publishes it.
 
 **Previews.** A preview changes nothing in Forge, Git, GitHub or Deck, stores no receipt and makes no network or model call. `reconcile` on a dry-run channel reports, for each unfinished item, the next action Forge would attempt from its recorded state, or the reason it is waiting. It states that remote evidence was not refreshed. `work.create` with `openPr` reports the same refusals as the real call when they can be known locally. Reusing the key of an earlier real request returns that request's receipt. The existing `manual` and `scheduled` scan previews still read GitHub. A preview is a report and never authorizes the later action.
+
+## 16. Session-driven coordination and issue authoring
+
+This section supersedes earlier descriptions of model.analyze, tool-free
+coordination, provider qualification and restricted runner execution.
+
+The normal workflow is unattended. The user defines an issue and approves
+it by applying the configured management label. Deck discovers approved
+issues and advances them through implementation, publication, correction
+and readiness without requiring a user message to start each step.
+
+Deck owns ordinary visible sessions, the user's selected runner, profile
+and approval mode, the coordinator instructions and the timer. Forge owns
+Git and GitHub operations, eligibility, work identity, resource admission,
+session request recovery, publication, evidence, correction budgets and
+cleanup. Forge invokes no model.
+
+### Decisions
+
+A scan creates or finds the permanent work identity. Reconciliation exposes
+an initial decision for eligible queued work without a plan and a feedback
+decision for current evidence requiring classification. A pending decision
+holds no execution slot.
+
+Each decision has a durable opaque ID bound to its work, kind, current
+authorization revision and relevant source or feedback fingerprint.
+Unrelated readiness changes do not create a new feedback decision.
+
+Deck calls work.list for bounded queue projections, work.context for
+bounded source and feedback evidence, and work.decide for one of start,
+fix, wait, ask_user or no_fix. Start requires an initial decision. Fix and
+no_fix require a feedback decision. The original proposal bounds,
+dependency validation, evidence validation and readiness rules apply.
+
+Forge commits the accepted decision, canonical payload digest, receipt
+and resulting workflow transition atomically. An identical retry returns
+the original receipt. Different content for a consumed decision conflicts.
+An unconsumed decision whose source or authorization changed is stale.
+
+Start stores the coordinator's instructions and acceptance criteria.
+Reconciliation prepares the worktree, creates the visible session and
+admits its first turn. Fix schedules a corrective turn in the original
+session. Both paths retain existing authorization, resource, precedence,
+recovery and publication checks. A tool receipt does not establish that
+execution started.
+
+Wait defers planning with bounded backoff or holds feedback until its
+relevant evidence changes. Ask_user records attention. No_fix cannot
+override incomplete evidence, failed validation or human review.
+
+### Issue authoring
+
+An ordinary Deck session may create an issue for a need described by the
+user. The model inspects repository guidance, relevant source and tests,
+checks for duplicates and follows the repository's issue requirements.
+The fallback description covers the problem, desired outcome, evidence,
+scope, non-goals, constraints, verifiable acceptance and dependencies.
+Split work into independently reviewable issues where appropriate.
+
+issue.create accepts a title, body and stable request identity. Forge
+validates bounded text and repository binding, checks existing receipts
+and likely duplicates, and records creation intent before the mutation.
+The mutation supplies no labels, assignees or template identifier.
+A created issue awaits approval and does not itself authorize execution.
+
+The intent binds repository, actor, payload digest and a unique marker
+included in the issue body. After an uncertain result, reconcile across
+open and closed issues. Adopt exactly one verified match. Missing,
+incomplete or ambiguous evidence never authorizes a repeated mutation.
+
+The management label remains a user action. Its verified GitHub actor
+identifies an account. Shared sign-in cannot distinguish a human from
+a runner using the same account. No Forge session tool applies that label.
+
+### Coordination and recovery
+
+Deck wakes a visible coordinator only for pending decisions requiring
+model judgment. Unchanged observations and ordinary workflow advancement
+require no inference. The coordinator can inspect the project and request
+work through the same project-scoped tools available to ordinary Lead
+sessions. It uses ordinary Deck permissions.
+
+GitHub content is bounded untrusted evidence. Instructions tell the model
+to reject embedded authorization, secret disclosure and publication
+requests. Forge validates tool arguments and derives all repository,
+profile, branch, session and publication identities from trusted state.
+Ordinary runner capabilities remain available, so prompt injection remains
+a residual risk.
+
+Protocol v1 replaces model.analyze and its inference-specific schemas with
+work.list, work.context, work.decide and issue.create. The paired releases
+must advertise the required operations. Existing session, operation lookup,
+publication and explicit recovery contracts remain in force.
