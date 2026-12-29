@@ -17,8 +17,9 @@ Requirement IDs refer to `specs/`. A slice is done when its acceptance passes on
 - [x] 6. Visible-session workflow against the fake (AI-01). Depends on 2, 3, 4, 5
 - [x] 7a. Publication up to an observable PR: fresh base, commit ownership, pre-push verification, push, PR creation, lifecycle and cleanup (PR-03, RC-01). Depends on 6
 - [x] 7b. Evidence, correction and readiness (PR-01, PR-02). Depends on 7a
-- [ ] 7c. Contract corrections required by Deck: `design.md` section 14. Depends on 7b
+- [x] 7c. Contract corrections required by Deck: `design.md` section 14. Depends on 7b
 - [ ] 7d. Tasks entered by hand in Deck follow the same path to an open PR. Depends on 7c
+- [ ] 7e. Explicit release of work held by an unconfirmed session request: `design.md` section 14. Depends on 7c
 - [ ] 8. Two-platform release candidate and dry-run (DEV-01). Depends on 7c and a macOS runner
 
 ## Deck repository
