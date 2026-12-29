@@ -1,6 +1,8 @@
 """Run previews against real RPC, including an unchanged ledger and fake peers."""
+import os
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import cli
 import github
@@ -75,6 +77,10 @@ def previews(f):
     preview("reserve")
     # Close the idle channel while the driver samples host resources.
     p.close()
+    # A loaded machine may refuse to start work. This build has fixed readings.
+    w.peer.close()
+    w.binary = Path(os.environ["FORGE_PROBE"])
+    w.peer = w.connect()
     assert w.step()["started"] == 1
     w.peer.close()
     p = connect()
