@@ -1,6 +1,6 @@
 {"v":1,"id":"d1","op":"hello","args":{"min":1,"max":1,"nonce":"n1","cap":"00000000000000000000000000000000","scope":{"project":"p1","mode":"work","revision":1},"hostId":"h1","dryRun":false}}
 {"v":1,"id":"d1","ok":true,"result":{"protocol":1,"version":"0.1.0","nonce":"n1","features":["config.get","config.set","enabled.set","run","status","work.inspect","work.create","cleanup.plan","cleanup.apply","issue.approve","work.resume"]}}
-{"v":1,"id":"f1","cap":"00000000000000000000000000000000","op":"operation.get","args":{"key":"turn:w:initial"}}
+{"v":1,"id":"f1","cap":"00000000000000000000000000000000","op":"operation.get","args":{"key":"turn:w:initial","operation":"session.send"}}
 {"v":1,"id":"d2","cap":"00000000000000000000000000000000","op":"work.inspect","args":{"projectId":"p1","workId":"w"}}
 {"v":1,"id":"d2","ok":false,"error":{"code":"NOT_FOUND","message":"NOT_FOUND","outcome":"not_applied","retryable":false}}
 {"v":1,"id":"f1","ok":true,"result":{"state":"accepted","operation":"session.send","sessionId":"s1","commandId":"c1","result":{"commandId":"c1","sessionId":"s1","phase":"queued","acceptedAt":1000,"duplicate":false}}}

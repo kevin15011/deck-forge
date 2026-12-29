@@ -93,7 +93,7 @@ priv fn model_analyze(mut ch: Channel, request: Analyze) -> Analysis needs { std
 
 @derive(std.Json)
 priv struct CreateSession {
-    key: str, projectId: str, workId: str, worktreePath: str, branch: str, baseOid: str,
+    key: str, projectId: str, workId: str, worktreePath: str, rootIdentity: str, commonIdentity: str, branch: str, baseOid: str,
     title: str, profileId: str, profileRevision: i64
 }
 @derive(std.Json)
@@ -115,7 +115,7 @@ priv struct Operation {
 }
 
 priv fn operation_get(mut ch: Channel, key: str, kind: str) -> Operation needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
-    let raw = ask(mut ch, "operation.get", "{\"key\":${std.json.encode(key)}}")?
+    let raw = ask(mut ch, "operation.get", "{\"key\":${std.json.encode(key)},\"operation\":${std.json.encode(kind)}}")?
     let o: Operation = std.json.decode(raw) catch { _ => fail invalid() }
     if o.operation != kind || !one_of(o.state, "absent accepted completed interrupted unknown") || o.reason.len() > 1024 { fail invalid() }
     if o.state == "unknown" { fail refused("UNKNOWN_OUTCOME") }

@@ -52,7 +52,8 @@ priv fn postpone(mut db: bsqlite.Database, job: Job, planning: bool, reason: str
     clear_deferral(mut db, job.id)?
     let n = if planning { job.failures + 1 } else { job.preparations + 1 }
     let due = std.sys.Clock.wall().ns + n * 30_000_000_000
-    let statement = if planning { "UPDATE workflow SET failures=?,due=?,analysis_key='' WHERE work_id=?" }
+    let statement = if planning && reason == "UNKNOWN_OUTCOME" { "UPDATE workflow SET failures=?,due=? WHERE work_id=?" }
+        else if planning { "UPDATE workflow SET failures=?,due=?,analysis_key='' WHERE work_id=?" }
         else { "UPDATE workflow SET preparations=?,due=? WHERE work_id=?" }
     let _ = db.exec_params(statement, [.Int(n),.Int(due),value(job.id)])?
     if n >= 3 || immediate { advance(mut db, job.id, .Attention, reason)? }
@@ -89,7 +90,7 @@ priv fn plan_issue(mut ch: Channel, flow: Flow, job: Job, text: str) needs { std
     let raw = try { model_analyze(mut ch, request)?.output.clone() } catch {
         Problem { code: 6, .. } => fail invalid(),
         Problem { message, .. } => {
-            if one_of(message, "APPROVAL_REQUIRED BUSY RATE_LIMITED") { reason = message.clone() }
+            if one_of(message, "APPROVAL_REQUIRED BUSY RATE_LIMITED UNKNOWN_OUTCOME") { reason = message.clone() }
             ""
         },
         _ => fail invalid(),

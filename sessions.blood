@@ -39,6 +39,14 @@ priv fn recover_session(mut ch: Channel, flow: Flow, job: Job) needs { std.os.Li
     let key = job.pending_key.clone()
     let record = operation_get(mut ch, key, job.uncertain) catch {
         Problem { code: 6, .. } => fail invalid(),
+        Problem { message: "UNKNOWN_OUTCOME", .. } => {
+            std.sys.Fs.with_lock(flow.lock, .ExclusiveNonBlocking, || -> () {
+                let db = bsqlite.Database.open_rw(flow.path)?
+                defer bsqlite.Database.close(move db)
+                advance(mut db, job.id, .Attention, "operation_unknown")?
+            })?
+            return
+        },
         Problem { wire, .. } => return defer_read(flow, job, wire)?,
         _ => fail invalid(),
     }
@@ -158,7 +166,8 @@ priv fn start_session(mut ch: Channel, flow: Flow, job: Job, text: str) needs { 
     try {
         if job.state == "workspace_ready" {
             let _ = session_create(mut ch, CreateSession { key: key.clone(), projectId: ch.project.clone(), workId: job.id.clone(),
-                worktreePath: tree.path.clone(), branch: tree.branch.clone(), baseOid: tree.base.clone(), title: "Issue #${job.issue.number}",
+                worktreePath: tree.path.clone(), rootIdentity: tree.registration.split("/")[0].clone(), commonIdentity: tree.repository.clone(),
+                branch: tree.branch.clone(), baseOid: tree.base.clone(), title: "Issue #${job.issue.number}",
                 profileId: flow.config.profileId.clone(), profileRevision: flow.config.profileRevision })?
         } else {
             let session = session_of(job)?

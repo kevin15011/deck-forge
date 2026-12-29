@@ -58,7 +58,7 @@ priv fn classify(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs {
     let raw = try { model_analyze(mut ch,request)?.output.clone() } catch {
         Problem { code: 6, .. } => fail invalid(),
         Problem { message, .. } => {
-            if one_of(message,"BUSY RATE_LIMITED APPROVAL_REQUIRED") { reason = message.clone() }
+            if one_of(message,"BUSY RATE_LIMITED APPROVAL_REQUIRED UNKNOWN_OUTCOME") { reason = message.clone() }
             ""
         },
         _ => fail invalid(),
@@ -93,7 +93,7 @@ priv fn classify(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs {
             d.failures += 1
             d.delay *= d.failures
             if d.failures >= 3 || reason == "APPROVAL_REQUIRED" { d.next = "attention"; d.findings = "" }
-            else { d.analysis = "analysis:${nonce()?}" }
+            else if reason != "UNKNOWN_OUTCOME" { d.analysis = "analysis:${nonce()?}" }
         }
     }
     finish_step(flow,job,d,"evaluated")?

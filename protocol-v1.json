@@ -1,5 +1,12 @@
 {
   "deadlinesMs": {"hello":3000,"default":10000,"run":60000,"reconcile":300000,"model.analyze":45000},
+  "rules": {
+    "hostId": "One continuous Deck operation store. Rotate on loss, rollback or restore. On change Forge holds uncertain work in attention (deck_host_changed) without lookup or retry.",
+    "session.create": "rootIdentity and commonIdentity are the recorded worktree root and common Git directory inode numbers. Each is a canonical ASCII decimal JSON string in 1..18446744073709551615 without leading zeros, sign or device number. Forge and Deck refuse filesystem mismatches.",
+    "contractRevision": "Effective revision. Advance on changes to assignments, approval mode, generation, grants or policy. Never revert or reuse. Any difference stops follow-ups.",
+    "model.analyze": "Replay the first recorded result for the same key and payload. Without a result, call again only after proving the earlier process stopped.",
+    "operation.get": "Echo the requested operation. A mismatch is invalid. Only proven absence permits retry. For removed sessions or unproven absence return unknown. Forge stops in attention (operation_unknown) without replay or further polling."
+  },
   "types": {
     "Hello": {"min":"positive","max":"positive","nonce":"id","cap":"cap","hostId":"id","scope":{"project":"id","mode":"read|work","revision":"positive"},"dryRun":"bool"},
     "Request": {"id":"id","v":1,"op":"id","cap":"cap","args":"object"},
@@ -44,10 +51,10 @@
   },
   "deck": {
     "profiles.list":[{"projectId":"id","cursor?":"id","limit?":"limit"},{"profiles":[{"id":"id","name":"title","revision":"positive","available":"bool","coordinatorAvailable":"bool"}],"nextCursor?":"id"}],
-    "session.create":[{"key":"id","projectId":"id","workId":"id","worktreePath":"text","branch":"text","baseOid":"oid","title":"title","profileId":"id","profileRevision":"positive"},"Session"],
+    "session.create":[{"key":"id","projectId":"id","workId":"id","worktreePath":"text","rootIdentity":"inode","commonIdentity":"inode","branch":"text","baseOid":"oid","title":"title","profileId":"id","profileRevision":"positive"},"Session"],
     "session.send":[{"key":"id","sessionId":"id","workId":"id","kind":"initial|followup","instructions":"text","expectedContractRevision":"positive","expectedLastCommandId":"?id"},"Turn"],
     "session.get":[{"sessionId":"id","commandId?":"id"},{"sessionId":"id","workId":"id","contractRevision":"positive","phase":"Phase","lastCommandId":"?id","command?":"?Command","pendingInput":"bool","activeAttempt":"?Active","needsAttention":"bool","canSubmit":"bool"}],
-    "operation.get":[{"key":"id"},{"state":"absent|accepted|completed|interrupted|unknown","operation":"session.create|session.send","sessionId?":"id","commandId?":"id","reason?":"text","result?":"object"}],
+    "operation.get":[{"key":"id","operation":"session.create|session.send"},{"state":"absent|accepted|completed|interrupted|unknown","operation":"session.create|session.send","sessionId?":"id","commandId?":"id","reason?":"text","result?":"object"}],
     "model.analyze":[{"key":"id","projectId":"id","profileId":"id","profileRevision":"positive","purpose":"summary|planning|feedback","input":"text","schemaVersion":1},{"analysisId":"id","output":"AnalysisOutput"}]
   }
 }

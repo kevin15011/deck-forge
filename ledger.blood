@@ -61,7 +61,7 @@ priv fn field(v: bsqlite.OwnedVal) -> str fails { Problem } {
 // Caller holds the writer lock. Settlement is independent of management
 // state because an execution can finish after authorization was withdrawn.
 priv fn settle(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec_params("UPDATE work_items SET reserved=0 WHERE id=? AND reserved=1", [value(id)])?
+    let _ = db.exec_params("UPDATE work_items SET reserved=0 WHERE id=? AND reserved=1 AND NOT EXISTS(SELECT 1 FROM attempts WHERE work_id=? AND kind LIKE 'session.%' AND outcome='unknown')", [value(id),value(id)])?
 }
 
 priv fn can_resume(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { Problem, bsqlite.Error } {

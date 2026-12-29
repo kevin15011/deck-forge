@@ -14,7 +14,8 @@ priv fn probe_client(mut ch: Channel) needs { std.os.Libc, std.sys.Stdio, std.sy
     let _ = model_analyze(mut ch, Analyze { key: "analysis:${item.id}", projectId: ch.project.clone(),
         profileId: p.id.clone(), profileRevision: p.revision, purpose: "summary", input: "fixture" })?
     let session = session_create(mut ch, CreateSession { key: "session:${item.id}", projectId: ch.project.clone(),
-        workId: item.id.clone(), worktreePath: item.path.clone(), branch: item.branch.clone(), baseOid: item.base.clone(),
+        workId: item.id.clone(), worktreePath: item.path.clone(), rootIdentity: item.registration.split("/")[0].clone(), commonIdentity: item.repository.clone(),
+        branch: item.branch.clone(), baseOid: item.base.clone(),
         title: "fixture", profileId: p.id.clone(), profileRevision: p.revision })?
     let turn = session_send(mut ch, SendTurn { key: "turn:${item.id}:initial", workId: item.id.clone(),
         sessionId: session.sessionId.clone(), instructions: "fixture", kind: "initial",

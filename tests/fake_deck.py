@@ -61,8 +61,12 @@ class Deck:
         key = a["key"]
         saved = d["receipts"].get(key)
         if op == "operation.get":
+            kind = "session.send" if key.startswith("turn:") else "session.create"
+            if a.get("operation") != kind:
+                raise ValueError("INVALID")
+            if d.get("lookup"):
+                return d["lookup"]
             if not saved:
-                kind = "session.send" if key.startswith("turn:") else "session.create"
                 return dict(state="absent", operation=kind)
             result = saved["result"]
             record = dict(operation=saved["op"], state="accepted", result=result,
@@ -100,6 +104,8 @@ class Deck:
             path = Path(a["worktreePath"])
             admin = self.f.repo / ".git/worktrees" / a["workId"]
             if (path.resolve() != path or self.f.state / "worktrees" not in path.parents
+                    or a.get("rootIdentity") != str(path.stat().st_ino)
+                    or a.get("commonIdentity") != str((self.f.repo / ".git").stat().st_ino)
                     or path.name != a["workId"] or admin.is_symlink()
                     or (path / ".git").read_text() != f"gitdir: {admin}\n"
                     or (admin / "gitdir").read_text() != f"{path}/.git\n"
@@ -108,7 +114,7 @@ class Deck:
                     or a["profileId"] != "agent" or a["profileRevision"] != 1):
                 raise ValueError("UNAUTHORIZED")
             d["sessions"].append(a["workId"])
-            result = dict(sessionId="s1", executionProjectId="e1", contractRevision=1, created=True)
+            result = dict(sessionId="s1", executionProjectId="e1", contractRevision=d["revision"], created=True)
         elif op == "session.send":
             if (a["sessionId"] != "s1" or a["workId"] not in d["sessions"]
                     or a["expectedContractRevision"] != d["revision"]

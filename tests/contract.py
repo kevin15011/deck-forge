@@ -25,6 +25,8 @@ def validate(value, rule):
             validate(value, rule[1:])
     elif rule == "Summary|Analysis":
         validate(value, "Summary" if set(value) == {"summary"} else "Analysis")
+    elif rule == "inode":
+        assert type(value) is str and re.fullmatch("[1-9][0-9]{0,19}", value) and int(value) < 2**64
     elif rule == "priority":
         assert type(value) is int and 0 <= value <= 3
     elif rule in schema["types"]:

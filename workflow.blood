@@ -48,7 +48,8 @@ priv fn authorize(mut db: bsqlite.Database, flow: Flow, job: Job) needs { std.os
 priv fn workflow(mut ch: Channel, opts: Options, a: Automation) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let common = project_root(opts)?
     let project = digest(common)
-    let binding = digest("${a.binding}:${identity(common)?}")
+    let inode = identity(common)?
+    let binding = digest("${a.binding}:$inode")
     let scoped = opts.clone()
     scoped.payload = digest("$project:$binding:${opts.payload}")
     let path = "${opts.state}/forge.db"
@@ -61,6 +62,18 @@ priv fn workflow(mut ch: Channel, opts: Options, a: Automation) -> str needs { s
             let db = bsqlite.Database.open_rw(path)?
             defer bsqlite.Database.close(move db)
             prepare(mut db, false)?
+            // An epoch change also invalidates the automation binding. Check the
+            // original binding before marking work, without authorizing the new host.
+            if opts.rpc == "run" {
+                let pending = db.query_params("SELECT w.id,d.session_host,c.binding FROM attempts a JOIN work_items w ON w.id=a.work_id JOIN delivery d ON d.work_id=w.id JOIN automation c ON c.project=w.project_id WHERE w.project_id=? AND a.kind LIKE 'session.%' AND a.outcome='unknown' AND w.state!='attention' AND d.session_host!='' AND d.session_host!=?", [value(project),value(digest(ch.host))])?
+                for row in pending.rows {
+                    let original = digest("${field(row.vals[1])?}:${digest(ch.project)}")
+                    let saved = field(row.vals[2])?
+                    if saved == binding || saved == digest("$original:$inode") {
+                        advance(mut db,field(row.vals[0])?,.Attention,"deck_host_changed")?
+                    }
+                }
+            }
             automation_snapshot(mut db, scoped, project, binding)?
         })?
         if !before.replay.is_empty() { return before.replay.clone() }
@@ -274,7 +287,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
     let initial_states = Set.new<str>()
     for job in prior {
         let _ = initial_states.insert("${job.id}:${job.state}")
-        if !job.uncertain.is_empty() && job.due <= std.sys.Clock.wall().ns { recover_session(mut ch, flow, job)? }
+        if job.state != "attention" && !job.uncertain.is_empty() && job.due <= std.sys.Clock.wall().ns { recover_session(mut ch, flow, job)? }
     }
     for job in jobs(flow)? {
         if !job.session.is_empty() && (!job.stopped || one_of(job.state,"working fixing waiting_user")) && job.due <= std.sys.Clock.wall().ns {
@@ -388,7 +401,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
                 holds.push(HeldWork { issueId: job.issue.id.clone(), number: job.issue.number, workId: job.id.clone(), reason: if job.state == "attention" { "attention" } else { "deferred" }, detail: job.reason.clone() })
             } else { partial = true }
         }
-        if !job.stopped || one_of(job.state,"working fixing") || !job.uncertain.is_empty() || (job.state != "attention" && (!d.kind.is_empty() || (active && job.current && !one_of(job.state,"closed merged")))) {
+        if !job.stopped || one_of(job.state,"working fixing") || (job.state != "attention" && (!job.uncertain.is_empty() || !d.kind.is_empty() || (active && job.current && !one_of(job.state,"closed merged")))) {
             let due = if job.due/1000000 > earliest { job.due/1000000 } else { earliest }
             if next == 0 || due < next { next = due }
         }

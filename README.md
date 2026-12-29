@@ -25,6 +25,11 @@ can plan one queued issue. A checkout and an analysis require separate calls.
 Follow `nextWakeAt` until work settles. Only automation `copyPaths` authorizes
 unattended copying.
 
+If Deck changes operation stores or cannot establish what happened to a
+session request, Forge holds the work in attention with `deck_host_changed`
+or `operation_unknown`. Inspect the session in Deck before intervening.
+Forge keeps the slot reserved and does not repeat the request.
+
 **Enabling automation authorizes Forge to create and update its own GitHub
 branches, open pull requests and run up to three correction turns per PR with
 the selected profile.** Schema 6 disables previously enabled projects for

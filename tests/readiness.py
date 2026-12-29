@@ -158,6 +158,13 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         name = ["build", "lint", "test", "format"][index] if case == "evidence-budget" else "build"
         failure = dict(check="FAILURE", name=name, text="assertion failed")
         observe("monitoring", **failure)
+        if case == "evidence-model":
+            w.deck.data["uncertain"] = True
+            observe("monitoring", **failure)
+            keys = set(w.deck.data["receipts"])
+            observe("fix_queued", **failure)
+            assert set(w.deck.data["receipts"]) == keys
+            return
         observe("fix_queued", **failure)
         if case in ("evidence-crash", "evidence-settled"):
             for point in (["before-followup", "before-charge"] if case == "evidence-crash" else ["after-charge"]):
@@ -180,6 +187,16 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             assert w.state() == [("attention", 0)] and rows(f, "select reason from work_items") == [("no_progress",)]
             assert rows(f, "select corrections from delivery") == [(1,)]
             assert w.deck.calls.count("session.send") == 2
+            return
+        if case == "evidence-host":
+            w.step(lose="session.send")
+            w.changed_host()
+            assert rows(f, "select corrections from delivery") == [(0,)]
+            return
+        if case == "evidence-lower":
+            w.deck.data["revision"] = 1
+            observe("attention", **failure)
+            assert w.deck.calls.count("session.send") == 1
             return
         if case == "evidence-user":
             w.deck.data["queued"].append("user")

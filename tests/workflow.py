@@ -45,6 +45,16 @@ class Workflow:
         p.start()
         return p
 
+    def changed_host(self):
+        self.peer.close()
+        self.deck.data["host"] = "replacement"
+        self.peer = self.connect()
+        calls = self.deck.calls.copy()
+        github.error(self.peer.call("run", key="replacement", trigger="reconcile", dryRun=False), "UNAUTHORIZED")
+        assert self.deck.calls == calls
+        assert self.state() == [("attention", 1)], self.state()
+        assert rows(self.f, "select reason from work_items") == [("deck_host_changed",)]
+
     def state(self):
         return rows(self.f, "select state,reserved from work_items order by rowid")
 
@@ -94,6 +104,10 @@ class Workflow:
             result = self.deck.handle(name, msg["args"])
             if hook:
                 hook(name, msg["args"])
+            if name == "model.analyze" and self.deck.data.pop("uncertain", False):
+                p.send(dict(v=1, id=msg["id"], ok=False, error=dict(code="UNKNOWN_OUTCOME",
+                       message="lost", retryable=True, outcome="unknown")))
+                continue
             if lose == name:
                 p.p.kill()
                 p.p.communicate()
@@ -176,6 +190,82 @@ def publish(f):
                           confirmation=plan["risks"][0]["discard"]))
     assert w.state() == [("detached", 0)]
     assert github.ok(github.scan(w.peer, "scan-again"))["queued"] == 0
+    w.peer.close()
+
+
+def uncertain_model(f):
+    w = Workflow(f)
+    w.step(lose="model.analyze")
+    # With the first process stopped and no durable result, Deck can recompute.
+    key, = w.deck.data["receipts"]
+    w.deck.data["receipts"].clear()
+    w.deck.commit()
+    w.deck.data["uncertain"] = True
+    w.step()
+    w.change("update workflow set due=0")
+    w.deck.data["proposal"] = dict(decision="wait")
+    w.step()
+    assert w.deck.calls == ["model.analyze"] * 3 and list(w.deck.data["receipts"]) == [key]
+    assert rows(f, "select plan from workflow")[0][0]
+    w.peer.close()
+
+
+def replaced_tree(f):
+    w = Workflow(f)
+    w.step()
+    w.step()
+    w.deck.data["reject"] = {"session.create": "BUSY"}
+    w.step()
+    path = Path(f.cli("list")[0]["path"])
+    saved = path.rename(path.with_suffix(".saved"))
+    path.mkdir()
+    (path / ".git").write_bytes((saved / ".git").read_bytes())
+    w.change("update workflow set due=0")
+    w.deck.data["reject"] = {}
+    w.step()
+    assert w.state() == [("attention", 0)] and w.deck.calls.count("session.create") == 1
+    w.peer.close()
+
+
+def changed_create(f):
+    w = Workflow(f)
+    w.step()
+    w.step()
+    w.step(lose="session.create")
+    w.changed_host()
+    w.peer.close()
+
+
+def changed_turn(f):
+    w = Workflow(f)
+    w.step()
+    w.step()
+    w.step(lose="session.send")
+    w.changed_host()
+    w.peer.close()
+
+
+def unknown_operation(f):
+    w = Workflow(f)
+    w.step()
+    w.step()
+    w.step(lose="session.create")
+    w.deck.data["lookup"] = dict(state="absent", operation="session.send")
+    try:
+        w.step()
+    except AssertionError:
+        assert w.peer.p.wait(timeout=5) != 0
+    else:
+        raise AssertionError("accepted absent for another operation")
+    assert rows(f, "select kind from attempts where outcome='unknown'") == [("session.create",)]
+    w.peer = w.connect()
+    w.deck.data["lookup"] = dict(state="unknown", operation="session.create")
+    result = w.step()
+    assert "nextWakeAt" not in result and result["actions"][0]["detail"] == "operation_unknown"
+    assert w.state() == [("attention", 1)], w.state()
+    assert rows(f, "select reason from work_items") == [("operation_unknown",)]
+    w.step()
+    assert w.deck.calls.count("operation.get") == 2 and w.deck.calls.count("session.create") == 1
     w.peer.close()
 
 
@@ -517,7 +607,7 @@ def git_outage(f):
     w.peer.close()
 
 
-corrections = [schema_five, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
+corrections = [replaced_tree, uncertain_model, changed_create, changed_turn, unknown_operation, schema_five, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
                toggle_queued, unreadable, busy_plan, changed_before, known_work]
 
 
