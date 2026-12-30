@@ -15,7 +15,12 @@ os.environ["FORGE_TEST_BIN"] = str(Path.cwd() / "deck-forge")
 import recovery
 
 
-with tempfile.TemporaryDirectory() as directory, concurrent.futures.ThreadPoolExecutor(7) as pool:
+# The product's ten-second deadlines are real during tests. Starting more
+# suites than the machine has cores makes ordinary calls miss them.
+cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 2
+suites = min(7, max(2, cores))
+
+with tempfile.TemporaryDirectory() as directory, concurrent.futures.ThreadPoolExecutor(suites) as pool:
     probe = pool.submit(recovery.instrument, Path(directory))
     subprocess.run(["blood", "build", "--release", "-o", os.environ["FORGE_TEST_BIN"]], check=True)
     # Only the probe build can still be compiling alongside blood test.
