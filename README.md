@@ -136,7 +136,7 @@ and issue association.
 
 ## Build and test
 
-Use Blood 0.0.25 (tested with store vintage `e480e909`), Clang 18 and system
+Use Blood 0.0.25 (tested with store vintage `e480e909`), Clang 18 on Linux or Xcode Clang on macOS, and system
 Git with `check-attr --source` (tested with 2.43.0 on Linux). The lockfile pins bsqlite 0.1.0 from the
 same Blood release. Make Blood and Clang available on PATH, then run
 
@@ -152,13 +152,64 @@ Python 3 with SQLite for temporary Git repositories and crash tests.
 The crash probe builds a temporary copy whose Git wrapper kills only the
 probe at selected recovery boundaries. The instrumented build routes network Git to a temporary bare repository and uses fake GitHub and Deck peers.
 
+### Apple silicon Mac
+
+Install Xcode Command Line Tools with `xcode-select --install` if needed.
+Use Python 3 with SQLite and a system Git supporting `check-attr --source`.
+From the checkout, install the pinned Blood toolchain for this shell.
+Keep the extracted notices alongside the compiler.
+
+```sh
+xcrun --find clang
+python3 -c 'import sqlite3'
+/usr/bin/git check-attr --source=HEAD -a -- README.md
+tools=$(mktemp -d)
+archive=blood-0.0.25-macos-arm64.tar.gz
+(
+  set -e
+  cd "$tools"
+  curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.25/$archive"
+  echo "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  $archive" | shasum -a 256 -c -
+  tar -xzf "$archive"
+) && export PATH="$tools:$PATH"
+```
+
+To run only the suite without accessing a release, run
+
+```sh
+blood pkg fetch
+./tests/run
+```
+
 ## Release candidates
 
-CI runs the suite once per platform and packs the same executable. After
-`./tests/run`, run `python3 scripts/candidate.py pack ./deck-forge linux-x64 parts`
-on Linux or substitute `darwin-arm64` on Apple silicon. Collect both pairs
-of archives and JSON records from the same commit into one directory and
-run `python3 scripts/candidate.py combine parts`. The manifest records sizes,
+GitHub Actions runs on Ubuntu 24.04 for PRs, main and version tags.
+A matching `v<version>` tag prepares a draft with the tested Linux archive,
+`manifest.json` and `SHA256SUMS`. A person publishes it. macOS is optional.
+
+On an Apple silicon Mac with the tools above, install GitHub CLI (`gh`),
+authenticate with release write access, and use a clean checkout of the
+existing tag. For example, for v0.1.0 run
+
+```sh
+gh auth status
+git fetch origin tag v0.1.0
+git switch --detach v0.1.0
+python3 scripts/release_macos.py v0.1.0 --dry-run
+python3 scripts/release_macos.py v0.1.0
+```
+
+Both commands fetch dependencies, check, lint, run the suite and verify
+the candidate against the draft or published release. Only the second
+uploads. Run one publisher at a time. After interruption rerun the same
+command. Leave any temporary `forge-linux-manifest.json` in place for
+recovery. Different existing Mac bytes stop publication. The command
+leaves Linux, tags, publication state and latest selection unchanged.
+
+To assemble locally after `./tests/run`, run
+`python3 scripts/candidate.py pack ./deck-forge linux-x64 parts` on Linux.
+Optionally add the pair packed with `darwin-arm64` on the Mac at the same
+commit, then run `python3 scripts/candidate.py combine parts`. The manifest records sizes,
 digests, Linux library and symbol requirements and the macOS deployment
 target from the binaries. These are observations, not compatibility tests.
 The Linux build made on Ubuntu 24.04 needs glibc 2.38 or newer, so it does not
@@ -167,7 +218,7 @@ start on Ubuntu 22.04 or Debian 12.
 From the candidate directory, run `shasum -a 256 -c SHA256SUMS`. This detects
 damage. Anyone replacing the archive could also replace its checksum.
 Deck must pin each approved size and digest independently in its signed
-release. A matching `v<version>` tag prepares a draft for human publication.
+release.
 
 deck-forge is under the [MIT license](LICENSE), which the archive includes. It
 also carries Blood 0.0.25's MIT license, third-party notices and Unicode

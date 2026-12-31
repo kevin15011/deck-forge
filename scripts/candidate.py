@@ -1,4 +1,4 @@
-"""Package native tested binaries, then join the two independently produced records."""
+"""Package native tested binaries, then join the independently produced records."""
 import argparse
 import gzip
 import hashlib
@@ -77,7 +77,7 @@ def pack(binary, platform, out):
                 info.size = len(content)
                 archive.addfile(info, io.BytesIO(content))
     record = inspect_archive(path, platform)
-    record.update(runtime=requirements, commit=output("git", "rev-parse", "HEAD"), blood=BLOOD)
+    record.update(version=VERSION, runtime=requirements, commit=output("git", "rev-parse", "HEAD"), blood=BLOOD)
     (out / (platform + ".json")).write_text(json.dumps(record) + "\n")
     return path
 
@@ -108,10 +108,14 @@ def combine(out, tag):
     checksums = []
     for platform in PLATFORMS:
         path = out / filename(platform)
-        record = json.loads((out / (platform + ".json")).read_text())
+        part = out / (platform + ".json")
+        if platform == "darwin-arm64" and not path.exists() and not part.exists():
+            continue
+        record = json.loads(part.read_text())
         verify(path, record)
         requirements = record.pop("runtime")
-        if record.pop("commit") != commit or record.pop("blood") != BLOOD or record != inspect_archive(path, platform):
+        if (record.pop("version") != VERSION or record.pop("commit") != commit
+                or record.pop("blood") != BLOOD or record != inspect_archive(path, platform)):
             raise ValueError("candidate mismatch for " + platform)
         platforms[platform] = dict(record, runtime=requirements)
         checksums.append(f'{record["archive"]["sha256"]}  {path.name}\n')

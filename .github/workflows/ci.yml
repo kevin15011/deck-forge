@@ -15,28 +15,15 @@ concurrency:
 
 jobs:
   verify:
-    name: ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
+    name: linux-x86_64
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: linux-x86_64
-            platform: linux-x64
-            sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
-          - runner: macos-26
-            target: macos-arm64
-            platform: darwin-arm64
-            sha256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
       - name: Install Clang 18
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-18
@@ -45,11 +32,6 @@ jobs:
       - name: Verify host tools and system Git
         run: |
           uname -sm
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            sw_vers
-            xcode-select -p
-            xcrun --find clang
-          fi
           clang --version
           python3 --version
           /usr/bin/git --version
@@ -58,10 +40,10 @@ jobs:
       - name: Install Blood 0.0.25
         run: |
           cd "$(mktemp -d "$RUNNER_TEMP/blood.XXXXXXXX")"
-          archive=blood-0.0.25-${{ matrix.target }}.tar.gz
+          archive=blood-0.0.25-linux-x86_64.tar.gz
           curl -fsSL --retry 3 -o "$archive" \
             "https://github.com/anomalyco/blood/releases/download/v0.0.25/$archive"
-          echo "${{ matrix.sha256 }}  $archive" | shasum -a 256 -c -
+          echo "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  $archive" | shasum -a 256 -c -
           tar -xzf "$archive"
           echo "$PWD" >> "$GITHUB_PATH"
 
@@ -73,10 +55,10 @@ jobs:
           export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
           ./tests/run
       - name: Pack the tested release binary
-        run: python3 scripts/candidate.py pack ./deck-forge ${{ matrix.platform }} parts
+        run: python3 scripts/candidate.py pack ./deck-forge linux-x64 parts
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: part-${{ matrix.platform }}
+          name: part-linux-x64
           path: parts/
           if-no-files-found: error
           compression-level: 0
@@ -93,7 +75,7 @@ jobs:
           pattern: part-*
           merge-multiple: true
           path: parts
-      - name: Verify both archives and write the manifest
+      - name: Verify Linux archive and write the manifest
         run: |
           args=()
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
