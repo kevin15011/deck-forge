@@ -1,6 +1,6 @@
 # Tasks: deck-forge v0.1
 
-Requirement IDs refer to `specs/`. A slice is done when its acceptance passes on Linux; macOS stays pending until a macOS CI runner exists.
+Requirement IDs refer to `specs/`. A slice is done when its acceptance passes on Linux; macOS is checked from an Apple silicon Mac when one is available and never blocks a slice.
 
 ## 0. Foundation
 
