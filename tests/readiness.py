@@ -179,7 +179,8 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         observe("monitoring", human=True, **review)
         assert not w.pending()["items"]
         observe("monitoring", human=True, push=True, **review)
-        assert len(w.pending()["items"]) == 1
+        item, = w.pending()["items"]
+        assert len(correction(item)["evidenceIds"]) == 1
         assert len(w.deck.data["turns"]) == 1
         return
     if case == "evidence-long":
@@ -188,8 +189,8 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         observe("monitoring", **review)
         observe("fix_queued", **review)
         item, = w.deck.feedback
-        assert item["truncated"] and item["excerpt"] == "a"*1023
-        review["body"] = prefix+"second"
+        assert not item["truncated"] and item["excerpt"] == review["body"]
+        review["body"] = "a"*16383 + "ésecond"
         observe("monitoring", **review)
         observe("monitoring", **review)
         pending, = w.pending()["items"]
@@ -198,12 +199,34 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
                                  action="no_fix", reason="not actionable",
                                  dispositions=[dict(id=i, action="already_fixed", reason="guarded") for i in args["evidenceIds"]]), "INVALID")
         assert item["fullDigest"] != w.deck.feedback[0]["fullDigest"]
+        assert w.deck.feedback[0]["truncated"] and w.deck.feedback[0]["excerpt"] == "a"*16383
+        w.decide(dict(workId=work, decisionId=args["decisionId"], action="no_fix", reason="chatter",
+                      dispositions=[dict(id=i, action="irrelevant", reason="chatter") for i in args["evidenceIds"]]))
+        clean(**review)
         return
     if case in ("evidence-limit", "evidence-count"):
         size, count = (1021, 17) if case == "evidence-limit" else (1, 33)
         tied = [("COMMENTED", "a"*size+str(i)) for i in range(count)]
-        _, info = observe("attention", check="SUCCESS", review="APPROVED", tied=tied)
-        assert info["detail"] == "feedback_limit"
+        data = dict(check="SUCCESS", review="APPROVED", tied=tied)
+        if case == "evidence-count":
+            data = dict(comments=[[dict(id="U_writer", kind="User", login="writer"), text] for _, text in tied])
+        seen = set()
+        for _ in range(2):
+            observe("monitoring", **data)
+            pending, = w.pending()["items"]
+            ids = correction(pending)["evidenceIds"]
+            assert seen.isdisjoint(ids)
+            seen.update(ids)
+            w.decide(dict(workId=work, decisionId=pending["decisionId"], action="no_fix", reason="chatter",
+                          dispositions=[dict(id=i, action="irrelevant", reason="chatter") for i in ids]))
+        assert len(seen) == count
+        clean(**data)
+        if case == "evidence-count":
+            data["comments"][0][1] = "edited"
+            data["comments"].append([data["comments"][0][0], "new"])
+            observe("monitoring", **data)
+            correction(w.pending()["items"][0])
+            assert {item["excerpt"] for item in w.deck.feedback} == {"edited", "new"}
         return
     if case == "evidence-tied":
         review = dict(check="SUCCESS", review="COMMENTED", body="first",
@@ -218,7 +241,7 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         observe("monitoring", **failure)
         observe("fix_queued", **failure)
         item, = w.deck.feedback
-        assert item["truncated"] and "assertion failed" in item["excerpt"] and "deprecated" not in item["excerpt"]
+        assert not item["truncated"] and "assertion failed" in item["excerpt"] and "deprecated" not in item["excerpt"]
         for reason in ("BUSY", "RATE_LIMITED"):
             w.deck.data["reject"] = {"session.send": reason}
             _, info = observe("fix_queued", **failure)

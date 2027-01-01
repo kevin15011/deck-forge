@@ -24,7 +24,8 @@ priv fn validate_feedback(mut db: bsqlite.Database, job: Job, data: Feedback, ra
             if choice.id != item.id { continue }
             found = true
             if one_of(choice.action,"already_fixed false_positive irrelevant") &&
-                (item.truncated || one_of(item.category,"check status")) { fail invalid() }
+                (one_of(item.category,"check status") || (item.truncated &&
+                    !(choice.action == "irrelevant" && item.threadId.is_empty() && one_of(item.category,"comment review")))) { fail invalid() }
         }
         if !found { fail invalid() }
         if choice.action == "fix" {

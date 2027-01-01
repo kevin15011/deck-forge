@@ -15,7 +15,8 @@ priv struct Assessment {
     summary: EvidenceSummary = EvidenceSummary {}, facts: Vec<str> = [], candidates: Vec<str> = [],
     observed: Vec<ObservedCheck> = [], requirements: Vec<Requirement> = [], apps: Vec<i64> = [],
     comments: Vec<Record> = [], checks: Vec<Record> = [], check_detail: str = "", merge_checks: bool = false,
-    permissions_incomplete: bool = false, hold: str = "", blocked: bool = false, bytes: u64 = 0
+    permissions_incomplete: bool = false, hold: str = "", blocked: bool = false,
+    authors: Vec<str> = [], permissions: Vec<bool> = []
 }
 
 @derive(std.Json)
@@ -26,8 +27,8 @@ priv fn candidate_finding(node: Record, category: str, source: str, mut e: Asses
     if text.is_empty() { e.blocked = true; return }
     if secret(body) || secret(text) || secret(source) || secret(path) { fail refused("secret_detected") }
     let end = text.len()
-    if end > 1024 {
-        end = 1024
+    if end > 16384 {
+        end = 16384
         while text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
     }
     let normalized = source.clone()
@@ -53,9 +54,6 @@ priv fn candidate_finding(node: Record, category: str, source: str, mut e: Asses
     record.id = digest(std.json.encode(record))
     let entry = std.json.encode(record)
     if e.candidates.contains(entry) { return }
-    e.bytes += end
-    if e.bytes > 16384 || e.candidates.len() >= 32 { fail refused("feedback_limit") }
-    if record.truncated { e.summary.truncated = true }
     e.candidates.push(entry)
 }
 
@@ -298,9 +296,7 @@ priv fn can_push(flow: Flow, mut obs: Poll, author: Entity) -> bool needs { std.
     let c = flow.config
     if !locator_part(c.owner) || !locator_part(c.repository) || !locator_part(author.login) { fail incomplete() }
     let left = obs.until.saturating_sub(std.sync.wait_clock_ns())
-    // Reserve the last call for the closing PR snapshot.
-    if left == 0 || obs.calls >= 29 { fail incomplete() }
-    obs.calls += 1
+    if left == 0 { fail incomplete() }
     let cmd = std.sys.command("gh")
     cmd.cwd = "/"
     cmd.env = .Some(a.env.clone())
@@ -310,15 +306,14 @@ priv fn can_push(flow: Flow, mut obs: Poll, author: Entity) -> bool needs { std.
     let result = std.sys.run_bytes(cmd,65536) catch { _ => fail incomplete() }
     if result.truncated || result.timed_out || !(result.status is .Code { code: 0 }) { fail incomplete() }
     let raw = result.stdout.to_str() catch { _ => fail incomplete() }
-    obs.size += raw.len()
     let parser = std.json.Pull.new(raw)
-    if obs.size > 16777216 || !(unique_fields(mut parser,0) ?? false) || !parser.at_end() { fail incomplete() }
+    if !(unique_fields(mut parser,0) ?? false) || !parser.at_end() { fail incomplete() }
     let access: Access = std.json.decode(raw) catch { _ => fail incomplete() }
     if access.user.node_id != author.id || !one_of(access.permission,"none read triage write maintain admin") { fail incomplete() }
     one_of(access.permission,"write maintain admin")
 }
 
-priv fn trusted_message(flow: Flow, mut obs: Poll, note: Record, author: Entity) -> bool needs { std.sys.Process } fails { Problem } {
+priv fn trusted_message(flow: Flow, mut obs: Poll, note: Record, author: Entity, mut e: Assessment) -> bool needs { std.sys.Process } fails { Problem } {
     require_node(author.id)?
     if note.editor.is_empty() || note.lastEditedAt.is_empty() { fail incomplete() }
     if note.editor != "null" {
@@ -332,7 +327,17 @@ priv fn trusted_message(flow: Flow, mut obs: Poll, note: Record, author: Entity)
         let .Some(push) = note.authorCanPushToRepository else { fail incomplete() }
         return push
     }
-    can_push(flow,mut obs,author)?
+    // Cache failures too. A login alone is not a stable identity.
+    for i in 0..e.authors.len() {
+        if e.authors[i] == author.id { return e.permissions[i] }
+    }
+    if e.authors.len() >= 64 { fail incomplete() }
+    let allowed = can_push(flow,mut obs,author) catch {
+        Problem { .. } => { e.permissions_incomplete = true; false },
+    }
+    e.authors.push(author.id.clone())
+    e.permissions.push(allowed)
+    allowed
 }
 
 priv const AUTHOR: str = "author{kind:__typename login ... on Node{id}} editor{kind:__typename ... on Node{id}} lastEditedAt"
@@ -370,7 +375,7 @@ priv fn reviews(flow: Flow, mut obs: Poll, d: Delivery, mut e: Assessment) needs
     for note in e.comments {
         let .Some(author) = note.author else { continue }
         if (note.body ?? "").trim().is_empty() { continue }
-        let trusted = trusted_message(flow,mut obs,note,author) catch {
+        let trusted = trusted_message(flow,mut obs,note,author,mut e) catch {
             Problem { .. } => { e.permissions_incomplete = true; false },
         }
         if !trusted { continue }

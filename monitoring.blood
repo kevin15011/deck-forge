@@ -44,7 +44,7 @@ priv fn apply_observation(mut db: bsqlite.Database, job: Job, d: Delivery, now: 
     fail invalid()
 }
 
-priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Problem, bsqlite.Error } {
     let limit = std.sync.wait_clock_ns()+60_000_000_000
     let obs = Poll { until: if limit < flow.opts.until { limit } else { flow.opts.until } }
     d.summary.state = "collecting"
@@ -95,16 +95,36 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
         e.summary.state = "incomplete"
         e.summary.detail = "permissions_incomplete"
     }
-    e.summary.acceptable = !e.blocked && e.hold.is_empty() && e.summary.failed == 0 &&
-        e.summary.pending == 0 && e.candidates.is_empty()
     e.facts.sort()
     e.candidates.sort()
     // A successful sibling check changes readiness evidence, but not
     // the feedback the coordinator already classified on this head.
     e.summary.feedback = digest("${p.id}:${p.headRefOid}:${d.target}:${std.json.encode(e.candidates)}")
-    let key = digest("${std.json.encode(e.facts)}:${e.summary.feedback}")
+    if !e.candidates.is_empty() {
+        let db = bsqlite.Database.open(flow.path)?
+        defer bsqlite.Database.close(move db)
+        let settled = Set.new<str>()
+        for row in db.query_params("SELECT source_revision FROM dispositions WHERE work_id=? AND disposition IN ('already_fixed','false_positive','irrelevant')",[value(job.id)])?.rows {
+            let _ = settled.insert(field(row.vals[0])?)
+        }
+        let checks: Vec<str> = []
+        let messages: Vec<str> = []
+        for raw in e.candidates {
+            let item: Finding = std.json.decode(raw) catch { _ => fail incomplete() }
+            if one_of(item.category,"check status") { checks.push(raw.clone()) }
+            else if !settled.contains(item.sourceRevision) { messages.push(raw.clone()) }
+        }
+        // A failed check may never be waived by a no_fix batch.
+        for raw in messages { checks.push(raw.clone()) }
+        e.candidates = move checks
+    }
+    e.summary.acceptable = !e.blocked && e.hold.is_empty() && e.summary.failed == 0 &&
+        e.summary.pending == 0 && e.candidates.is_empty()
+    // Rejected revisions can disappear without affecting settlement.
+    let feedback = if e.candidates.is_empty() { "" } else { e.summary.feedback.clone() }
+    let key = digest("${std.json.encode(e.facts)}:$feedback")
     let now = std.sys.Clock.wall().ns
-    if d.due == 0 { d.due = now + 60*60_000_000_000 }
+
     if e.summary.feedback != d.summary.feedback || (d.summary.retry > 0 && now >= d.summary.retry) {
         d.proposal = ""
         d.fix = ""
@@ -130,10 +150,29 @@ priv fn feedback_for(flow: Flow, job: Job, d: Delivery, e: Assessment) -> Feedba
         if !printable(path) || sensitive(path) || secret(path) || path.starts_with("-") { fail refused("unsafe_path") }
     }
     let data = Feedback { pr: d.pr.clone(), head: d.published.clone(), target: d.target.clone(), paths: paths.clone() }
+    let bytes: u64 = 0
+    let encoded = std.json.encode(data).len()+24
     for raw in e.candidates {
         let item: Finding = std.json.decode(raw) catch { _ => fail incomplete() }
         // Outdated threads can refer to a removed file. Expose only current diff paths.
         if !paths.contains(item.path) { item.path = "" }
+        if data.findings.len() == 32 || bytes + item.excerpt.len() > 16384 { break }
+        let size = std.json.encode(item).len()+1
+        if encoded + size > 32768 {
+            if !data.findings.is_empty() { break }
+            // JSON escaping can double the encoded size of a lone excerpt.
+            while encoded + size > 32768 {
+                let excess = encoded + size - 32768
+                let end = item.excerpt.len().saturating_sub(excess)
+                if end == 0 { fail incomplete() }
+                while item.excerpt.byte(end) >= 128 && item.excerpt.byte(end) < 192 { end -= 1 }
+                item.excerpt = item.excerpt[0..end].clone()
+                item.truncated = true
+                size = std.json.encode(item).len()+1
+            }
+        }
+        bytes += item.excerpt.len()
+        encoded += size
         data.findings.push(move item)
     }
     data
