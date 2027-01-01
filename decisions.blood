@@ -20,21 +20,18 @@ priv struct DecisionArgs {
 @std.Json(deny_unknown_fields: true)
 priv struct ReasonArgs { projectId: str, workId: str, decisionId: str, action: str, reason: str, dispositions: Vec<Disposition> = [] }
 
-// Protocol 2 reserves dispositions for feedback. Never silently discard a
-// decision while per-finding authorization and application are unavailable.
 priv fn check_dispositions(items: Vec<Disposition>) fails { Problem } {
     if items.len() > 32 { fail wire_error("INVALID") }
     let seen = Set.new<str>()
     for item in items {
         if !one_of(item.action,"fix already_fixed false_positive irrelevant wait ask_user") ||
             item.id.len() != 64 || !seen.insert(item.id.clone()) || item.reason.trim().is_empty() ||
-            item.reason.len() > 4096 || item.reason.contains("\0") { fail wire_error("INVALID") }
+            item.reason.len() > 4096 || !printable(item.reason) { fail wire_error("INVALID") }
         for i in 0..item.id.len() {
             let b = item.id.byte(i)
             if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { fail wire_error("INVALID") }
         }
     }
-    if !items.is_empty() { fail wire_error("UNSUPPORTED") }
 }
 
 priv fn parse_decision(raw: str) -> DecisionArgs fails { Problem, std.json.Bad } {
@@ -44,7 +41,7 @@ priv fn parse_decision(raw: str) -> DecisionArgs fails { Problem, std.json.Bad }
         check_dispositions(r.dispositions)?
         if !one_of(r.action,"wait ask_user no_fix") || !opaque(r.decisionId) || r.reason.trim().is_empty() || r.reason.len() > 1024 { fail wire_error("INVALID") }
         return DecisionArgs { projectId: r.projectId.clone(), workId: r.workId.clone(), decisionId: r.decisionId.clone(),
-            action: r.action.clone(), summary: r.reason.clone(), instructions: [], acceptance: [], priority: 0, dependencies: [], likelyPaths: [], evidenceIds: [] }
+            action: r.action.clone(), summary: r.reason.clone(), instructions: [], acceptance: [], priority: 0, dependencies: [], likelyPaths: [], evidenceIds: [], dispositions: r.dispositions.clone() }
     }
     let args: DecisionArgs = std.json.decode(raw)?
     check_dispositions(args.dispositions)?
@@ -189,14 +186,19 @@ priv fn consume(mut db: bsqlite.Database, flow: Flow, args: DecisionArgs) -> str
         if feedback {
             if job.state != "monitoring" || d.findings.is_empty() || fingerprint != d.summary.feedback { fail wire_error("STALE") }
         } else if job.state != "queued" || !job.plan.is_empty() || fingerprint != job.fingerprint { fail wire_error("STALE") }
+        if !feedback && !args.dispositions.is_empty() { fail wire_error("INVALID") }
         let raw = std.json.encode(Proposal { decision: args.action.clone(), summary: args.summary.clone(), instructions: args.instructions.clone(),
             acceptance: args.acceptance.clone(), priority: args.priority, dependencies: args.dependencies.clone(), likelyPaths: args.likelyPaths.clone(),
             evidenceIds: args.evidenceIds.clone(), needsUser: false, reason: "" })
         let data: Feedback = if feedback { std.json.decode(d.findings) catch { _ => fail wire_error("STORAGE") } }
             else { Feedback { pr: "", head: "", target: "" } }
         let p = try {
-            if feedback { validate_feedback(mut db,job,data,raw)? } else { proposal(mut db,job,raw)? }
+            if feedback { validate_feedback(mut db,job,data,raw,args.dispositions)? } else { proposal(mut db,job,raw)? }
         } catch { Problem { .. } => fail wire_error("INVALID"), _ => ? }
+        if feedback {
+            if args.action == "no_fix" && d.summary.failed > 0 { fail wire_error("INVALID") }
+            save_dispositions(mut db,job.id,data,args.dispositions)?
+        }
         if args.action == "ask_user" {
             advance(mut db,job.id,.Attention,args.summary)?
         } else if feedback {
@@ -206,8 +208,10 @@ priv fn consume(mut db: bsqlite.Database, flow: Flow, args: DecisionArgs) -> str
             if args.action == "fix" {
                 queue_correction(mut d,data,p)
             } else if args.action == "no_fix" {
-                if d.summary.truncated || d.summary.failed > 0 { fail wire_error("INVALID") }
                 d.summary.detail = "verify_evidence"
+            } else {
+                d.delay = 60_000_000_000
+                d.summary.retry = std.sys.Clock.wall().ns + d.delay
             }
             d.findings = ""
             save_evidence(mut db,flow,job,d,"evaluated",std.sys.Clock.wall().ns)?

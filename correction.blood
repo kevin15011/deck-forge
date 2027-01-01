@@ -7,17 +7,35 @@ priv fn feedback_input(data: Feedback) -> str fails { Problem } {
     input
 }
 
-priv fn validate_feedback(mut db: bsqlite.Database, job: Job, data: Feedback, raw: str) -> Proposal needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+priv fn validate_feedback(mut db: bsqlite.Database, job: Job, data: Feedback, raw: str, choices: Vec<Disposition>) -> Proposal needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let p = proposal(mut db,job,raw,true)?
     if p.priority != 0 || !p.dependencies.is_empty() || secret(std.json.encode(p)) ||
         (p.decision == "fix" && p.evidenceIds.is_empty()) { fail invalid() }
     for path in p.likelyPaths { if !data.paths.contains(path) { fail invalid() } }
-    for id in p.evidenceIds {
-        let valid = false
-        for item in data.findings { if id == item.id { valid = true } }
-        if !valid { fail invalid() }
-    }
+    // IDs are unique on both sides. Require a decision for every offered revision,
+    // with exactly the fixes selected for the single worker turn.
+    if choices.is_empty() || choices.len() != data.findings.len() { fail invalid() }
     let lines = p.instructions.clone()
+    let action = "no_fix"
+    let fixes: u64 = 0
+    for choice in choices {
+        let found = false
+        for item in data.findings {
+            if choice.id != item.id { continue }
+            found = true
+            if one_of(choice.action,"already_fixed false_positive irrelevant") &&
+                (item.truncated || one_of(item.category,"check status")) { fail invalid() }
+        }
+        if !found { fail invalid() }
+        if choice.action == "fix" {
+            if !p.evidenceIds.contains(choice.id) { fail invalid() }
+            fixes += 1
+            action = "fix"
+        } else if choice.action == "ask_user" && action != "fix" { action = "ask_user" }
+        else if choice.action == "wait" && action == "no_fix" { action = "wait" }
+        lines.push(choice.reason.clone())
+    }
+    if p.decision != action || fixes != p.evidenceIds.len() || secret(std.json.encode(choices)) { fail invalid() }
     lines.push(p.summary.clone())
     lines.push(p.reason.clone())
     for item in p.acceptance { lines.push(item.clone()) }
@@ -28,6 +46,16 @@ priv fn validate_feedback(mut db: bsqlite.Database, job: Job, data: Feedback, ra
         }
     }
     p
+}
+
+priv fn save_dispositions(mut db: bsqlite.Database, work: str, data: Feedback, choices: Vec<Disposition>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for item in data.findings {
+        for choice in choices {
+            if item.id != choice.id { continue }
+            let _ = db.exec_params("INSERT INTO dispositions(work_id,finding_id,native_id,object_type,thread_id,source_revision,disposition,reason) VALUES(?,?,?,?,nullif(?,''),?,?,?) ON CONFLICT(work_id,finding_id,source_revision) DO UPDATE SET disposition=excluded.disposition,reason=excluded.reason",
+                [value(work),value(item.id),value(item.nativeId),value(item.objectType),value(item.threadId),value(item.sourceRevision),value(choice.action),value(choice.reason)])?
+        }
+    }
 }
 
 priv fn queue_correction(mut d: Delivery, data: Feedback, p: Proposal) {
