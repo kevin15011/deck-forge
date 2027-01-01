@@ -68,6 +68,36 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
                               signed=[True, True], deployments=["SUCCESS"])
         assert verified["evidenceState"] == "incomplete"
         return
+    if case == "evidence-threads":
+        found = set()
+        for _ in range(2):
+            _, info = observe("monitoring", threads=40)
+            assert info["evidenceState"] != "incomplete", info
+            pending, = w.pending()["items"]
+            ids = correction(pending)["evidenceIds"]
+            for item in w.deck.feedback:
+                key = item["threadId"], item["excerpt"]
+                assert key not in found
+                found.add(key)
+            w.decide(dict(workId=work, decisionId=pending["decisionId"], action="no_fix", reason="guarded",
+                          dispositions=[dict(id=i, action="false_positive", reason="already guarded") for i in ids]))
+        assert found == {(f"TH_busy{i}", f"note {j}") for i in range(40) for j in range(21 if i == 0 else 1)}
+        clean(threads=40)
+        for fault in ("duplicate", "missing", "total", "cursor"):
+            _, info = observe("monitoring", threads=1, fault=fault)
+            assert info["evidenceState"] == "incomplete" and not w.pending()["items"], fault
+        return
+    if case == "evidence-annotations":
+        _, info = observe("monitoring", check="FAILURE", runs=40)
+        assert info["failedChecks"] == 40, info
+        pending, = w.pending()["items"]
+        correction(pending)
+        assert len(w.deck.feedback) == 32
+        assert all("failure 0" in item["excerpt"] for item in w.deck.feedback)
+        assert any("failure 20" in item["excerpt"] for item in w.deck.feedback)
+        _, info = observe("monitoring", check="FAILURE", runs=1, fault="total")
+        assert info["evidenceState"] == "incomplete" and not w.pending()["items"]
+        return
     if case == "evidence-trust":
         def actor(login):
             return dict(kind="User", id="U_" + login, login=login)

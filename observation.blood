@@ -69,6 +69,7 @@ priv struct SignedCommit { oid: str, signature: Option<Signature> }
 priv struct DeploymentStatus { state: str }
 @derive(std.Json)
 priv struct Record {
+    @std.Json(raw: true) nested: str = "",
     signed: Option<SignedCommit> = .None, environment: str = "", latestStatus: Option<DeploymentStatus> = .None,
     id: str = "", kind: str = "", @std.Json(raw: true) parameters: str = "",
     context: str = "", status: str = "", conclusion: Option<str> = .None, state: str = "",
@@ -129,7 +130,14 @@ priv fn read_snapshot(flow: Flow, mut obs: Poll, d: Delivery) -> EvidenceRepo ne
 // All connections, including thread comments and failure annotations, share
 // cursor, cardinality and aggregate budgets. Annotations have no node ID.
 priv struct Connection { owner: str, name: str, fields: str, pr: str = "" }
-priv fn records(flow: Flow, mut obs: Poll, id: str, connection: Connection) -> Vec<Record> needs { std.sys.Process } fails { Problem } {
+// 100 parents with 20 children each. Read additional pages only for
+// relevant parents, using the same cursor and identity checks throughout.
+priv const CHILD_PAGE: u64 = 20
+priv fn nested_field(child: Connection) -> str {
+    "nested:${child.name}(first:$CHILD_PAGE){totalCount pageInfo{hasNextPage endCursor} nodes{${child.fields}}}"
+}
+
+priv fn records(flow: Flow, mut obs: Poll, id: str, connection: Connection, first: Option<str> = .None) -> Vec<Record> needs { std.sys.Process } fails { Problem } {
     let owner = connection.owner
     let field_name = connection.name
     let fields = connection.fields
@@ -142,13 +150,22 @@ priv fn records(flow: Flow, mut obs: Poll, id: str, connection: Connection) -> V
     let result: Vec<Record> = []
     require_node(id)?
     loop {
-        let args: Vec<str> = ["-f","id=$id"]
-        if !pr.is_empty() { args.push("-f"); args.push("pr=$pr") }
-        if !pages.cursor.is_empty() { args.push("-f"); args.push("after=${pages.cursor}") }
-        let raw = evidence_read(flow,mut obs,query,args)?
-        let data: GraphPage = std.json.decode(raw) catch { _ => fail incomplete() }
-        let page = data.node.page
-        if data.repository.id != flow.config.repositoryId || data.node.id != id || page.totalCount > 1000 { fail incomplete() }
+        let page = if pages.cursor.is_empty() && first is .Some(raw) {
+            let nested: EvidencePage = std.json.decode(raw) catch { _ => fail incomplete() }
+            if nested.nodes.len() > CHILD_PAGE { fail incomplete() }
+            nested
+        } else {
+            // Reserve the last evidence call for the closing PR snapshot.
+            if obs.calls >= 29 { fail incomplete() }
+            let args: Vec<str> = ["-f","id=$id"]
+            if !pr.is_empty() { args.push("-f"); args.push("pr=$pr") }
+            if !pages.cursor.is_empty() { args.push("-f"); args.push("after=${pages.cursor}") }
+            let raw = evidence_read(flow,mut obs,query,args)?
+            let data: GraphPage = std.json.decode(raw) catch { _ => fail incomplete() }
+            if data.repository.id != flow.config.repositoryId || data.node.id != id { fail incomplete() }
+            data.node.page.clone()
+        }
+        if page.totalCount > 1000 { fail incomplete() }
         for node in page.nodes {
             // A linter can repeat the same annotation on several lines.
             if field_name != "annotations" && (!opaque(node.id) || !ids.insert(node.id.clone())) { fail incomplete() }

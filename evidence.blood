@@ -98,7 +98,8 @@ priv fn current_checks(flow: Flow, mut obs: Poll, list: Vec<Record>) -> Vec<Reco
 priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit, is_test: bool, mut e: Assessment) needs { std.sys.Process } fails { Problem } {
     if !oid(commit_data.oid) { fail incomplete() }
     let .Some(rollup) = commit_data.statusCheckRollup else { return }
-    let fields = "kind:__typename ... on CheckRun{id context:name isRequired(pullRequestId:$$pr) status conclusion startedAt completedAt title summary text checkSuite{id workflowRun{id databaseId runAttempt workflow{id}} app{id databaseId} commit{oid}}} ... on StatusContext{id context isRequired(pullRequestId:$$pr) state createdAt updatedAt author:creator{kind:__typename ... on Node{id}} commit{oid} summary:description}"
+    let annotations = Connection { owner: "CheckRun", name: "annotations", fields: "path message title annotationLevel" }
+    let fields = "kind:__typename ... on CheckRun{id ${nested_field(annotations)} context:name isRequired(pullRequestId:$$pr) status conclusion startedAt completedAt title summary text checkSuite{id workflowRun{id databaseId runAttempt workflow{id}} app{id databaseId} commit{oid}}} ... on StatusContext{id context isRequired(pullRequestId:$$pr) state createdAt updatedAt author:creator{kind:__typename ... on Node{id}} commit{oid} summary:description}"
     let list = records(flow,mut obs,rollup.id,Connection { owner: "StatusCheckRollup", name: "contexts", fields, pr: d.pr.clone() })?
     if is_test && !list.is_empty() {
         e.merge_checks = true
@@ -168,7 +169,7 @@ priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit
             let details = node.text ?? ""
             text = "$title\n$text\n$details"
             let failures: Vec<str> = []
-            for note in records(flow,mut obs,node.id,Connection { owner: "CheckRun", name: "annotations", fields: "path message title annotationLevel" })? {
+            for note in records(flow,mut obs,node.id,annotations,.Some(node.nested.clone()))? {
                 if !one_of(note.annotationLevel,"FAILURE WARNING NOTICE") { fail incomplete() }
                 if note.annotationLevel != "FAILURE" { continue }
                 let label = note.title ?? ""
@@ -407,7 +408,8 @@ priv fn reviews(flow: Flow, mut obs: Poll, d: Delivery, mut e: Assessment) needs
         if (review.submittedAt ?? "").is_empty() { fail incomplete() }
         e.comments.push(review.clone())
     }
-    for thread in records(flow,mut obs,d.pr,Connection { owner: "PullRequest", name: "reviewThreads", fields: "id isResolved isOutdated path line" })? {
+    let comments = Connection { owner: "PullRequestReviewThread", name: "comments", fields: "id kind:__typename $AUTHOR body createdAt updatedAt commit{oid} pullRequestReview{id}" }
+    for thread in records(flow,mut obs,d.pr,Connection { owner: "PullRequest", name: "reviewThreads", fields: "id isResolved isOutdated path line ${nested_field(comments)}" })? {
         let .Some(resolved) = thread.isResolved else { fail incomplete() }
         if !(thread.isOutdated is .Some(_)) || thread.path.is_empty() { fail incomplete() }
         if resolved { continue }
@@ -415,7 +417,7 @@ priv fn reviews(flow: Flow, mut obs: Poll, d: Delivery, mut e: Assessment) needs
             e.summary.unresolved += 1
             e.facts.push(digest(thread.id))
         }
-        for note in records(flow,mut obs,thread.id,Connection { owner: "PullRequestReviewThread", name: "comments", fields: "id kind:__typename $AUTHOR body createdAt updatedAt commit{oid} pullRequestReview{id}" })? {
+        for note in records(flow,mut obs,thread.id,comments,.Some(thread.nested.clone()))? {
             if note.kind != "PullRequestReviewComment" { fail incomplete() }
             let comment = note.clone()
             comment.thread = thread.id.clone()

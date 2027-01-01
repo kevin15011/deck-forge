@@ -22,6 +22,8 @@ if "ForgeEvidence(" in query:
                 pr["headRefOid"] = "d"*40
         marker.touch()
 elif "ForgePage(" in query:
+    if spec.get("runs") and key.startswith("SC_"):
+        nodes.extend(dict(run, id=f"CR_{i}", context=f"build {i}") for i in range(2, spec["runs"]+1))
     if key.startswith("SC_"):
         for item in nodes:
             if item["kind"] == "StatusContext":
@@ -72,5 +74,45 @@ elif "ForgePage(" in query:
         nodes[0].update(kind="PullRequestReviewComment", editor=None, lastEditedAt=None,
                         author=dict(kind="User", login=login, id="U_"+login),
                         body="trusted" if login == "writer" else "excluded https://example.test")
+
+    # Serve nested pages and ordinary continuation requests from the same data.
+    import re
+
+    def children(parent, start=0, limit=100):
+        if parent.startswith("TH_busy"):
+            count = 21 if parent == "TH_busy0" else 1
+            items = [dict(id=f"RC_{parent}_{i}", kind="PullRequestReviewComment", body=f"note {i}",
+                          author=dict(kind="Bot", id="BOT_1"), editor=None, lastEditedAt=None,
+                          updatedAt="now", commit=dict(oid=head)) for i in range(count)]
+        elif parent == "TH_1":
+            login = "writer" if spec.get("trusted") else "stranger"
+            items = [dict(id="RC_1", kind="PullRequestReviewComment", editor=None, lastEditedAt=None,
+                          author=dict(kind="User", login=login, id="U_"+login), updatedAt="now",
+                          body="trusted" if login == "writer" else "excluded https://example.test")]
+            return page(items, 2, "more")
+        else:
+            notes = spec.get("notes", []) if parent == "CR_1" else []
+            if spec.get("runs"):
+                notes = [("FAILURE", f"failure {i}") for i in range(21 if parent == "CR_1" else 1)]
+            items = [dict(path="a", message=message, title=None, annotationLevel=level) for level, message in notes]
+        chunk = items[start:start+limit]
+        cursor = str(start+limit) if start+limit < len(items) else None
+        fault = spec.get("fault")
+        if start and fault == "duplicate":
+            chunk[0] = items[0]
+        if fault == "cursor" and not start:
+            return page(chunk, len(items), None)
+        return page(chunk, len(items) + int(bool(start) and fault == "total"), cursor)
+
+    if "page:reviewThreads(" in query:
+        nodes.extend(dict(id=f"TH_busy{i}", isResolved=False, isOutdated=False, path="a", line=1)
+                     for i in range(spec.get("threads", 0)))
+    nested = re.search(r"nested:(comments|annotations)\(first:(\d+)", query)
+    if nested and spec.get("fault") != "missing":
+        for item in nodes:
+            if item.get("kind") != "StatusContext":
+                item["nested"] = children(item["id"], limit=int(nested[2]))
     if key != "TH_1" and mode != "missing":
         data["node"]["page"] = page(nodes)
+    if key.startswith("TH_busy") or (key.startswith("CR_") and spec.get("runs")):
+        data["node"]["page"] = children(key, int(after or 0))
