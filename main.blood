@@ -207,7 +207,7 @@ priv fn run(options_in: Options, measured: Option<Sample> = .None) -> str needs 
             let probe = bsqlite.Database.open(path)?
             defer bsqlite.Database.close(move probe)
             let version = scalar(probe.query("PRAGMA user_version")?)
-            if version > 8 || version < 0 { fail refused("Unknown schema. Check the Forge version.") }
+            if version > 9 || version < 0 { fail refused("Unknown schema. Check the Forge version.") }
             if reading && version < 6 { return dispatch(mut probe, opts, common, resolved, true)? }
         }
         let db = bsqlite.Database.open_rw(path)?
@@ -236,7 +236,7 @@ priv fn report(problem: Problem, json: bool) -> u8 needs { std.sys.Stdio } fails
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let args = std.os.args()
     if !args.is_empty() && args[0] == "rpc" {
-        protocol(args) catch { _ => { std.sys.Stdio.eprintln("Forge protocol incompatible, invalid or interrupted. Mutation outcome unknown.")
+        protocol(args) catch { _ => { std.sys.Stdio.eprintln("Forge requires protocol 2. For incompatible peers, update Deck. Invalid or interrupted channel. Mutation outcome unknown.")
             return 4 } }
         return 0
     }

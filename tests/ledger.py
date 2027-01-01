@@ -18,11 +18,86 @@ def ledger(f):
     return rows(f, "select state, outcome from work_items join attempts on work_items.id=attempts.work_id")
 
 
+def schema_eight(db):
+    # Undo only the schema additions when exercising historical upgrades.
+    db.execute("drop index claim_effects")
+    db.execute("drop table dispositions")
+    for table, fields in dict(automation="started_label_id",
+        issues="ownership viewer_id claim_host claim_ref claim_base started_label_id started_event_id approval_event_id revocation_reason release_status claim_state revoked_at",
+        delivery="settling_until unresolved_deadline progress_digest last_progress_at").items():
+        for field in fields.split():
+            db.execute(f"alter table {table} drop column {field}")
+    db.execute("pragma user_version=8")
+
+
+def legacy_automation(f):
+    import github
+
+    github.install(f, f.repo.parent)
+    (f.repo.parent / "mode").write_text("ok")
+    peer = github.start(f)
+    saved = github.ok(peer.call("config.set", key="config", expectedRevision=0, config=github.config))
+    github.ok(peer.call("enabled.set", key="enable", expectedRevision=1, enabled=True))
+    old = json.dumps(dict(saved["config"], allowedUserIds=["U_old"], reviewers=["BOT_old"],
+                          expectedChecks=[dict(context="build",kind="check",allowSkipped=True)],
+                          allowNoChecks=True,reviewTimeoutMinutes=90))
+    path = f.state / "forge.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        schema_eight(db)
+        db.execute("update automation set config=?", (old,))
+        project, = db.execute("select project from automation").fetchone()
+        for i, (work,state) in enumerate(dict(queued="queued",planned="queued",running="working",
+                published="ready",foreign_ref="publishing",completed="merged",detached="detached").items(),1):
+            db.execute("insert into work_items(id,project_id,source_key,state) values(?,?,?,?)",
+                       (work,project,work,state))
+            db.execute("insert into issues(repository,issue,number,work_id,revision,config) values('R_demo',?,?,?,2,?)",
+                       (f"I_{i}",i,work,old))
+            db.execute("insert into workflow(work_id,plan,command,stopped) values(?,?,?,?)",
+                       (work,"" if work=="queued" else "saved","cmd" if work=="running" else "",work!="running"))
+            db.execute("insert into delivery(work_id,production_config,evidence_digest,corrections,session_host) values(?,?,'stale',2,'host')",(work,old))
+        db.execute("update delivery set published_oid='head' where work_id in ('foreign_ref','published')")
+        db.execute("update delivery set pr_id='PR_saved',pr_number=4 where work_id='published'")
+        db.execute("insert into attempts values('pr','published','github.pr.create','payload','confirmed','PR_saved',1,2)")
+        db.execute("insert into pending values('queued','q','initial',2,'x','issue','title')")
+        db.execute("insert into pending values('published','p','feedback',2,'x','feedback','title')")
+        # Historical replay must normalize its response without changing storage.
+        db.execute("update rpc_receipts set result=json_set(result,'$.config',json(?)) where key='config'",(old,))
+    receipts = rows(f,"select * from rpc_receipts order by key")
+    attempts = rows(f,"select * from attempts")
+    (f.repo.parent / "gh").unlink()
+    assert github.ok(peer.call("config.get"))["config"] == saved["config"]
+    assert not github.ok(peer.call("work.list",view="pending"))["items"]
+    assert rows(f,"pragma user_version") == [(8,)]
+    # A malformed production snapshot rolls back the entire migration.
+    rows(f,"update delivery set production_config='{' where work_id='published'")
+    f.create(code=3)
+    assert rows(f,"pragma user_version") == [(8,)]
+    assert rows(f,"select config from automation") == [(old,)]
+    rows(f,"update delivery set production_config=(select config from automation)")
+    f.create()
+    assert rows(f,"pragma user_version") == [(9,)]
+    assert github.ok(peer.call("config.set",key="config",expectedRevision=0,config=github.config)) == saved
+    assert not rows(f,"pragma foreign_key_check")
+    assert not rows(f,"select * from pending")
+    assert dict(rows(f,"select work_id,ownership from issues")) == dict(
+        queued="candidate",planned="candidate",running="candidate",published="confirmed",
+        foreign_ref="reconcile",completed="historical",detached="historical")
+    assert rows(f,"select plan from workflow where work_id='planned'") == [("saved",)]
+    assert rows(f,"select command,stopped from workflow where work_id='running'") == [("cmd",0)]
+    assert rows(f,"select state,pr_id,evidence_digest,corrections,session_host from work_items join delivery on work_id=id where id='published'") == [("monitoring","PR_saved","",2,"host")]
+    assert rows(f,"select * from rpc_receipts order by key") == receipts
+    assert rows(f,"select * from attempts where operation_key='pr'") == attempts
+    configs = rows(f,"select config from automation union select config from issues union select production_config from delivery")
+    assert len(configs)==1 and json.loads(configs[0][0]) == saved["config"]
+    peer.close()
+
+
 def migration(f):
     ready, pending, removing = [f.create() for _ in range(3)]
     path = f.state / "forge.db"
     # Recreate the exact v1 schema with real Git registrations on every CI run.
     with closing(sqlite3.connect(path)) as db, db:
+        schema_eight(db)
         for table in ("authored", "pending", "decisions", "delivery", "workflow", "issues", "automation", "rpc_receipts", "queue", "attempts", "runs", "work_items", "projects"):
             db.execute("drop table if exists " + table)
         db.execute("pragma user_version=1")
@@ -47,11 +122,12 @@ def migration(f):
         db.execute("drop table attempts")
     for item in [ready, pending, removing]:
         plan = f.cli("cleanup", item["id"], "--plan")
-        assert rows(f, "pragma user_version") == [(8,)]
+        assert rows(f, "pragma user_version") == [(9,)]
         f.cli("cleanup", item["id"], "--confirm", plan["id"])
     assert not f.cli("list")
     for version in (2, 3, 4, 5):
         with closing(sqlite3.connect(path)) as db, db:
+            schema_eight(db)
             db.execute("drop table authored")
             db.execute("drop table pending")
             db.execute("drop table decisions")
@@ -71,7 +147,7 @@ def migration(f):
             assert not rows(f, "select name from sqlite_master where name='workflow'")
             (f.state / "kill-five").unlink()
         f.create("--branch", f"migrate-{version}")
-        assert rows(f, "pragma user_version") == [(8,)]
+        assert rows(f, "pragma user_version") == [(9,)]
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("pragma user_version=123")
     before = path.read_bytes()
@@ -170,7 +246,7 @@ def run(binary, kill):
     global probe, crash
     probe, crash = binary, kill
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        list(pool.map(cli.run, [migration, admission, transitions, unprovable, after_intent,
+        list(pool.map(cli.run, [migration, legacy_automation, admission, transitions, unprovable, after_intent,
                                 before_commit, failed_manual, unavailable, manual_cleanup,
                                 pending, reservations, repaired, automatic, automatic_effect, history, detached]))
 

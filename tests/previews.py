@@ -96,6 +96,11 @@ def previews(f):
     w.change("update delivery set published_oid=''")
     w.change("update work_items set state='monitoring'")
     w.change("update delivery set findings='feedback'")
+    preview("validation_pending")
+    # Exercise the subsequent steps with the isolated verification fixture.
+    p.close()
+    p = PreviewPeer(f, binary=w.binary, host=w.deck.data["host"], dry=True)
+    p.start()
     preview("feedback")
     w.change("update delivery set findings=''")
     for kind in ("git.fetch", "git.push", "github.pr.create"):

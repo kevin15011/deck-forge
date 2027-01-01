@@ -76,7 +76,20 @@ sys.exit(code)
     source = folder / "pulls.blood"
     assert source.read_text().count("trusted_gh()?") == 1
     source.write_text(source.read_text().replace("trusted_gh()?", '"gh"'))
+    # Model a verified claim and trusted review source in the isolated probe
+    # so downstream workflow and recovery cases still reach their boundaries.
+    source = folder / "github.blood"
+    source.write_text(source.read_text().replace('if reason == "eligible" { "claim_pending" } else { reason }','reason'))
+    source = folder / "evidence.blood"
+    source.write_text(source.read_text()
+        .replace('if review.state == "CHANGES_REQUESTED"', 'if author.kind != "Bot" && review.state == "CHANGES_REQUESTED"')
+        .replace('if review.state == "COMMENTED"', 'if author.kind == "Bot" && one_of(review.state,"COMMENTED CHANGES_REQUESTED")')
+        .replace('            e.blocked = true\n        }\n    }\n    for thread',
+        '            candidate_finding(review,"review",author.id,mut e,"",review.body ?? "")?\n        }\n    }\n    for thread'))
     source = folder / "workflow.blood"
+    code = source.read_text()
+    source.write_text(code[:code.index("priv fn automation_hold")] +
+        'priv fn automation_hold(job: Job) -> str { "" }\n\n' + code[code.index("priv fn preview_action"):])
     source.write_text(source.read_text().replace("measure(flow.opts.state, flow.opts.until, flow.config.thresholds)",
         "Sample { taken: std.sys.Clock.wall().ns, busy: 1, memory: Space { available: 100, total: 100 }, disk: Space { available: 100, total: 100 } }"))
     shutil.copy("tests/probe.txt", folder / "probe.blood")

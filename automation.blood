@@ -11,18 +11,17 @@ priv struct Thresholds {
 priv struct Templates { branch: str = "", commit: str = "", prTitle: str = "", prBody: str = "" }
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-priv struct ExpectedCheck {
-    context: str, kind: str, appId: Option<str> = .None, allowNeutral: bool = false, allowSkipped: bool = false
+priv struct ObservedCheck {
+    context: str, kind: str, appId: Option<str> = .None
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
 priv struct Config {
     owner: str, repository: str, repositoryId: str, ownerId: str, ownerType: str,
-    label: str, labelId: str, allowedUserIds: Vec<str> = [],
+    label: str, labelId: str,
     target: str, profileId: str, profileRevision: i64,
     intervalMinutes: i64 = 30, capacity: i64 = 1, thresholds: Thresholds = Thresholds {},
-    expectedChecks: Vec<ExpectedCheck> = [], reviewers: Vec<str>,
-    allowNoChecks: bool = false, reviewTimeoutMinutes: i64 = 60, templates: Templates = Templates {},
+    templates: Templates = Templates {},
     manualPublication: bool = false, skipPushHooks: bool = false, copyPaths: Vec<str> = []
 }
 
@@ -40,7 +39,6 @@ priv fn validate_config(c: Config) fails { Problem } {
         t.cpuPercent < 1 || t.cpuPercent > 100 || t.memoryPercent < 1 || t.memoryPercent > 100 ||
         t.diskPercent < 1 || t.diskPercent > 100 || t.memoryKiB < 1 || t.diskKiB < 1 ||
         t.memoryKiB > 90000000000000000 || t.diskKiB > 90000000000000000 ||
-        !valid_list(c.allowedUserIds) || c.expectedChecks.len() > 32 || c.reviewTimeoutMinutes < 5 || c.reviewTimeoutMinutes > 1440 || !valid_list(c.reviewers) ||
         std.json.encode(c).len() > 65536 { fail wire_error("INVALID") }
     for s in [c.owner.clone(), c.repository.clone(), c.repositoryId.clone(), c.ownerId.clone(), c.label.clone(), c.labelId.clone(), c.target.clone(), c.profileId.clone()] {
         if !opaque(s) { fail wire_error("INVALID") }
@@ -49,15 +47,6 @@ priv fn validate_config(c: Config) fails { Problem } {
         if s.len() > 4096 || s.contains("\0") { fail wire_error("INVALID") }
     }
     for id in [c.repositoryId.clone(), c.ownerId.clone(), c.labelId.clone()] { require_node(id)? }
-    let checks = Set.new<str>()
-    for e in c.expectedChecks {
-        if !one_of(e.kind,"check status either") || !printable(e.context) || e.context.trim().is_empty() ||
-            e.context.len() > 512 || (e.appId is .Some(_) && e.kind != "check") ||
-            !checks.insert(std.json.encode(ExpectedCheck { context: e.context.clone(), kind: e.kind.clone(), appId: e.appId.clone() })) { fail wire_error("INVALID") }
-        if e.appId is .Some(id) { require_node(id)? }
-    }
-    for id in c.reviewers { require_node(id)? }
-    for id in c.allowedUserIds { require_node(id)? }
     validate_paths(c.copyPaths) catch { _ => fail wire_error("INVALID") }
     validate_name(c.target) catch { _ => fail wire_error("INVALID") }
 }
@@ -92,6 +81,7 @@ priv struct ReleaseWork {
 }
 
 priv struct Automation {
+    viewer: str = "",
     draft: Option<IssueDraft> = .None, decision: str = "", view: str = "",
     release: Option<ReleaseWork> = .None,
     title: str = "", reconcile: bool = false, issue: str = "", number: i64 = 0, mentions: Vec<str> = [],
@@ -216,7 +206,7 @@ priv fn host_binding(host_digest: str, project_id: str, inode: str) -> str {
 
 priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: str, binding: str, inode: str = "") -> Snapshot needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
-    if version < 0 || version > 8 { fail wire_error("STORAGE") }
+    if version < 0 || version > 9 { fail wire_error("STORAGE") }
     if version >= 3 && !opts.key.is_empty() && (!opts.dry || opts.rpc == "work.create") {
         let replay = replay_receipt(mut db, opts)?
         if !replay.is_empty() { return Snapshot { replay } }
@@ -250,7 +240,7 @@ priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: st
     let .Int(revision) = vals[1] else { fail wire_error("STORAGE") }
     let .Int(enabled) = vals[2] else { fail wire_error("STORAGE") }
     let .Int(policy) = vals[4] else { fail wire_error("STORAGE") }
-    let config = field(vals[3])?
+    let config = if version < 9 { normalized_config(field(vals[3])?)? } else { field(vals[3])? }
     let manual = false
     if version >= 6 {
         let saved: Config = std.json.decode(config) catch { _ => fail wire_error("STORAGE") }
@@ -258,11 +248,11 @@ priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: st
     }
     let preview_scan = opts.dry && opts.rpc == "run" && opts.automation is .Some(request) && !request.reconcile
     if one_of(opts.rpc, "run issue.approve work.resume work.create") && !preview_scan && (enabled == 1 || manual) && policy != opts.revision {
-        if opts.automation is .Some(a) && a.reconcile && opts.rpc == "run" { return Snapshot { revision, config: field(vals[3])? } }
+        if opts.automation is .Some(a) && a.reconcile && opts.rpc == "run" { return Snapshot { revision, config: config.clone() } }
         fail wire_error("STALE")
     }
     let .Int(last) = vals[5] else { fail wire_error("STORAGE") }
-    Snapshot { changed, prior, policy, manual, last, revision, enabled: version >= 6 && enabled == 1, config: if version < 6 { upgrade_checks(config)? } else { config.clone() } }
+    Snapshot { changed, prior, policy, manual, last, revision, enabled: version >= 6 && enabled == 1, config: config.clone() }
 }
 
 @derive(std.Json)
@@ -363,7 +353,6 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
     if opts.rpc == "config.set" {
         let _ = git(common, ["check-ref-format", "refs/heads/${c.target}"], opts.until) catch { _ => fail wire_error("INVALID") }
     } else if opts.rpc == "enabled.set" && a.enabled {
-        if c.ownerType == "Organization" && c.allowedUserIds.is_empty() { fail wire_error("APPROVAL_REQUIRED") }
         bindings(c, a.env, until) catch {
             Problem { wire, message, .. } => {
                 if wire == "UNAUTHORIZED" { fail wire_error("UNAUTHORIZED") }
@@ -408,7 +397,7 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
     } else if opts.rpc == "run" {
         let candidates = try {
             bindings(c, a.env, until)?
-            issues(c, a.env, until)?
+            issues(c, a.env, until, mut a)?
         } catch {
             Problem { message, .. } => {
                 a.reason = message.clone()
@@ -485,7 +474,7 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
         if opts.dry { return "{\"state\":\"preview\"}" }
         let text = std.json.encode(ManualText { workId: id.clone(), title: a.title.clone(), body: opts.task.clone() })
         enqueue(mut db, Request { id: id.clone(), project: project.clone(), source: "task:$id" }, std.sys.Clock.wall().ns)?
-        let _ = db.exec_params("INSERT INTO issues(repository,work_id,revision,config,manual) VALUES(?,?,?,?,?)",
+        let _ = db.exec_params("INSERT INTO issues(repository,work_id,revision,config,manual,ownership) VALUES(?,?,?,?,?,'manual')",
             [value(c.repositoryId),value(id),.Int(a.expected),value(a.config),value(text)])?
         let _ = db.exec_params("INSERT INTO workflow(work_id) VALUES(?)",[value(id)])?
         result = "{\"workId\":\"$id\",\"state\":\"queued\"}"
@@ -511,6 +500,7 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
         }
         let records = registrations(common, opts.until)?
         let items = load_items(mut db)?
+        let approved = if a.reason.is_empty() { actions.len() } else { 0 }
         let queued: u64 = 0
         let deferred: u64 = 0
         let decisions: Vec<Action> = []
@@ -520,7 +510,7 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
             if entry.reason == "budget_exhausted" { deferred += 1 }
             else if !a.reason.is_empty() { entry.reason = a.reason.clone() }
             let source = "github:${digest(c.repositoryId)}:${digest(entry.issueId)}"
-            if entry.reason == "eligible" {
+            if one_of(entry.reason,"eligible claim_pending") {
                 let branch = issue_branch(entry.number)
                 for record in records { if branch_of(record) == branch { entry.reason = "existing_worktree" } }
                 for item in items { if item.common == common && item.branch == branch { entry.reason = "existing_worktree" } }
@@ -530,7 +520,7 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
                     entry.reason = "existing_work"
                 }
             }
-            if entry.reason == "eligible" {
+            if one_of(entry.reason,"eligible claim_pending") {
                 queued += 1
                 if !opts.dry {
                     let work = nonce()?
@@ -541,6 +531,7 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
                     let _ = db.exec_params("INSERT INTO workflow(work_id,mentions) VALUES(?,?)", [value(work), value(std.json.encode(a.mentions))])?
                 }
             }
+            if entry.reason == "eligible" { entry.reason = "claim_pending" }
             decisions.push(move entry)
         }
         if !opts.dry && a.last != 0 && a.reason.is_empty() && current.last == a.resume {
@@ -549,14 +540,15 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
         let examined = actions.len()-deferred
         let partial = deferred > 0 || !a.reason.is_empty()
         let reason = if a.reason.is_empty() { "" } else { ",\"reason\":${std.json.encode(a.reason)}" }
-        result = "{\"runId\":\"$id\",\"coalesced\":false,\"partial\":$partial,\"examined\":$examined,\"queued\":$queued,\"started\":0,\"blocked\":${examined-queued},\"actions\":${std.json.encode(decisions)}$reason}"
+        let viewer = if a.viewer.is_empty() { "" } else { ",\"viewerLogin\":${std.json.encode(a.viewer)}" }
+        result = "{\"runId\":\"$id\",\"coalesced\":false,\"partial\":$partial,\"approved\":$approved,\"assignedToViewer\":0,\"examined\":$examined,\"queued\":$queued,\"started\":0,\"blocked\":${examined-queued},\"actions\":${std.json.encode(decisions)}$viewer$reason}"
     } else {
         let revision = a.expected + 1
         ensure_project(mut db, project)?
         let _ = db.exec_params("UPDATE projects SET capacity=? WHERE id=?", [.Int(c.capacity), value(project)])?
         let policy = if opts.rpc == "enabled.set" && !a.enabled && c.manualPublication { current.policy } else { opts.revision }
-        let _ = db.exec_params("INSERT OR REPLACE INTO automation(project,binding,revision,enabled,config,policy) VALUES(?,?,?,?,?,?)", [value(project), value("${a.scope}:${a.binding}"),
-            .Int(revision), .Int(if a.enabled { 1 } else { 0 }), value(a.config), .Int(policy)])?
+        let _ = db.exec_params("INSERT INTO automation(project,binding,revision,enabled,config,policy) VALUES(?,?,?,?,?,?) ON CONFLICT(project) DO UPDATE SET binding=excluded.binding,revision=excluded.revision,enabled=excluded.enabled,config=excluded.config,policy=excluded.policy,last_issue=0,started_label_id=CASE WHEN ? THEN started_label_id ELSE '' END", [value(project), value("${a.scope}:${a.binding}"),
+            .Int(revision), .Int(if a.enabled { 1 } else { 0 }), value(a.config), .Int(policy), .Int(if opts.rpc == "enabled.set" { 1 } else { 0 })])?
         if !a.enabled { bind_issues(mut db, project, revision, c, false, c.manualPublication && policy == opts.revision)? }
         result = if opts.rpc == "config.set" { "{\"revision\":$revision,\"config\":${a.config},\"warnings\":[]}" }
             else { "{\"revision\":$revision,\"enabled\":${a.enabled}}" }

@@ -234,7 +234,7 @@ def database(f):
     with closing(sqlite3.connect(db)) as handle:
         assert handle.execute("pragma integrity_check").fetchone() == ("ok",)
         assert handle.execute("pragma journal_mode").fetchone() == ("wal",)
-        assert handle.execute("pragma user_version").fetchone() == (8,)
+        assert handle.execute("pragma user_version").fetchone() == (9,)
     before = db.read_bytes()
     f.cli("cleanup", i, "--plan", "--dry-run")
     assert before == db.read_bytes()

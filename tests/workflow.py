@@ -12,7 +12,7 @@ import cli
 import contract
 import github
 from fake_deck import Deck
-from ledger import rows
+from ledger import rows, schema_eight
 from rpc import Peer
 
 
@@ -123,7 +123,7 @@ class Workflow:
         p.seq += 1
         if op == "run":
             args.update(trigger="reconcile", dryRun=False)
-        request = dict(v=1, id=f"d{p.seq}", op=op, cap=p.cap,
+        request = dict(v=2, id=f"d{p.seq}", op=op, cap=p.cap,
                        args=dict(projectId="p1", key=f"step-{self.n}", **args))
         contract.frame(request)
         p.send(request)
@@ -151,7 +151,7 @@ class Workflow:
                 assert not any(fd.resolve() == self.db for fd in proc.iterdir())
             error = self.deck.data.get("reject", {}).get(name)
             if error:
-                p.send(dict(v=1, id=msg["id"], ok=False, error=dict(code=error, message=error,
+                p.send(dict(v=2, id=msg["id"], ok=False, error=dict(code=error, message=error,
                        retryable=False, outcome="not_applied")))
                 continue
             result = self.deck.handle(name, msg["args"])
@@ -162,7 +162,7 @@ class Workflow:
                 p.p.communicate()
                 self.peer = self.connect()
                 return
-            reply = dict(v=1, id=msg["id"], ok=True, result=result)
+            reply = dict(v=2, id=msg["id"], ok=True, result=result)
             contract.frame(reply, name)
             p.send(reply)
 
@@ -170,6 +170,7 @@ class Workflow:
 def schema_five(f):
     w = Workflow(f)
     with closing(sqlite3.connect(w.db)) as db, db:
+        schema_eight(db)
         db.execute("drop table authored")
         db.execute("drop table pending")
         db.execute("drop table decisions")
@@ -183,11 +184,10 @@ def schema_five(f):
         db.execute("pragma user_version=5")
     w.raw = True
     w.step()
-    assert rows(f,"pragma user_version") == [(8,)]
+    assert rows(f,"pragma user_version") == [(9,)]
     config = github.ok(w.peer.call("config.get"))
     assert not config["enabled"]
-    check, = config["config"]["expectedChecks"]
-    assert check["context"] == "build" and check["kind"] == "either"
+    assert "expectedChecks" not in config["config"]
     assert w.state() == [("queued", 0)]
     w.peer.close()
 
@@ -197,6 +197,7 @@ def publish(f):
     w = Workflow(f, copy=True)
     # Preserve queued work through both migrations, with explicit re-enablement.
     with closing(sqlite3.connect(w.db)) as db, db:
+        schema_eight(db)
         db.execute("drop table authored")
         db.execute("drop table pending")
         db.execute("drop table decisions")
@@ -259,6 +260,7 @@ def schema_six(f):
     w.step()
     assert len(w.deck.data["turns"]) == 1
     with closing(sqlite3.connect(w.db)) as db, db:
+        schema_eight(db)
         db.execute("drop table authored")
         db.execute("drop table pending")
         db.execute("drop table decisions")
@@ -267,7 +269,7 @@ def schema_six(f):
     w.step()
     pending, = w.pending()["items"]
     assert pending["number"] == 2 and pending["decisionKind"] == "initial"
-    assert rows(f, "pragma user_version") == [(8,)]
+    assert rows(f, "pragma user_version") == [(9,)]
     assert len(w.deck.data["turns"]) == len(w.deck.data["sessions"]) == 1
     w.peer.close()
 
@@ -296,7 +298,7 @@ def lost_reply(f):
     w.step()
     item, = w.pending()["items"]
     args = w.instructions(item)
-    w.peer.send(dict(v=1, id="d99", op="work.decide", cap=w.peer.cap, args=dict(projectId="p1", **args)))
+    w.peer.send(dict(v=2, id="d99", op="work.decide", cap=w.peer.cap, args=dict(projectId="p1", **args)))
     assert select.select([w.peer.p.stdout], [], [], 15)[0]
     w.peer.p.stdin.close()
     w.peer.p.wait(timeout=15)
@@ -622,7 +624,7 @@ def denied(f):
 
     def deny(name, args):
         if name == "session.create":
-            w.mode.write_text("denied")
+            w.mode.write_text("closed")
 
     w.step(hook=deny)
     assert w.state() == [("detached", 0)] and not w.deck.data["turns"]

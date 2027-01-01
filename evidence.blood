@@ -2,23 +2,23 @@ namespace deck_forge
 
 @derive(std.Json)
 priv struct EvidenceSummary {
-    state: str = "unknown", pending: i64 = 0, failed: i64 = 0, reviewers: i64 = 0,
+    state: str = "unknown", pending: i64 = 0, failed: i64 = 0, unresolved: i64 = 0,
     feedback: str = "", truncated: bool = false, actionable: i64 = 0, detail: str = "", first: i64 = 0, classes: Vec<str> = []
 }
 @derive(std.Json)
-priv struct Finding { id: str, category: str, source: str, path: str, excerpt: str, truncated: bool, fullDigest: str, failure: str }
+priv struct Finding { nativeId: str, objectType: str, sourceRevision: str, id: str, category: str, source: str, path: str, excerpt: str, truncated: bool, fullDigest: str, failure: str }
 @derive(std.Json)
 priv struct Feedback { pr: str, head: str, target: str, paths: Vec<str> = [], findings: Vec<Finding> = [] }
 priv struct Assessment {
     summary: EvidenceSummary = EvidenceSummary {}, facts: Vec<str> = [], candidates: Vec<str> = [],
-    observed: Vec<ExpectedCheck> = [], requirements: Vec<Requirement> = [], apps: Vec<i64> = [],
-    running: bool = false, hold: str = "", blocked: bool = false, bytes: u64 = 0, comment: bool = false
+    observed: Vec<ObservedCheck> = [], requirements: Vec<Requirement> = [], apps: Vec<i64> = [],
+    running: bool = false, hold: str = "", blocked: bool = false, bytes: u64 = 0
 }
 
 @derive(std.Json)
 priv struct FailureClass { category: str, source: str, path: str }
 
-priv fn candidate_finding(category: str, source: str, mut e: Assessment, path: str, body: str) fails { Problem } {
+priv fn candidate_finding(node: Record, category: str, source: str, mut e: Assessment, path: str, body: str) fails { Problem } {
     let text = strip_controls(body).trim()
     if text.is_empty() { e.blocked = true; return }
     if secret(body) || secret(text) || secret(source) || secret(path) { fail refused("secret_detected") }
@@ -43,7 +43,8 @@ priv fn candidate_finding(category: str, source: str, mut e: Assessment, path: s
         normalized.push(lower[start..source.len()])
     }
     let failure = digest(std.json.encode(FailureClass { category: category.clone(), source: normalized.clone(), path: path.clone() }))
-    let record = Finding { id: "", category: category.clone(), source: source.clone(), path: path.clone(), excerpt: text[0..end].clone(),
+    let object = if category == "check" { "CheckRun" } else if category == "status" { "StatusContext" } else { "PullRequestReview" }
+    let record = Finding { nativeId: node.id.clone(), sourceRevision: digest(std.json.encode(node)), objectType: object, id: "", category: category.clone(), source: source.clone(), path: path.clone(), excerpt: text[0..end].clone(),
         truncated: end < text.len(), fullDigest: digest(body), failure }
     record.id = digest(std.json.encode(record))
     let entry = std.json.encode(record)
@@ -52,11 +53,6 @@ priv fn candidate_finding(category: str, source: str, mut e: Assessment, path: s
     if e.bytes > 16384 || e.candidates.len() >= 32 { fail refused("feedback_limit") }
     if record.truncated { e.summary.truncated = true }
     e.candidates.push(entry)
-}
-
-priv fn check_matches(want: ExpectedCheck, seen: ExpectedCheck) -> bool {
-    want.context == seen.context && (want.kind == "either" || want.kind == seen.kind) &&
-        (want.appId is .None || (want.appId ?? "") == (seen.appId ?? ""))
 }
 
 priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit, mut e: Assessment) needs { std.sys.Process } fails { Problem } {
@@ -84,7 +80,7 @@ priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit
             outcome = node.state.clone()
         }
         require_node(source)?
-        let current = ExpectedCheck { context: node.context.clone(), kind: if check { "check" } else { "status" }, appId: if check { .Some(source.clone()) } else { .None } }
+        let current = ObservedCheck { context: node.context.clone(), kind: if check { "check" } else { "status" }, appId: if check { .Some(source.clone()) } else { .None } }
         e.apps.push(app)
         e.observed.push(current.clone())
         e.facts.push(digest("${commit_data.oid}:${node.id}:${std.json.encode(current)}:$source:$app:$outcome:${std.json.encode(node.isRequired)}"))
@@ -92,11 +88,6 @@ priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit
         // must pass, regardless of the order GitHub returns it in.
         if (check && node.status != "COMPLETED") || (!check && outcome == "PENDING") { e.running = true }
         if outcome == "SUCCESS" { continue }
-        let allowed = false
-        for want in flow.config.expectedChecks {
-            if check && check_matches(want,current) && ((outcome == "NEUTRAL" && want.allowNeutral) || (outcome == "SKIPPED" && want.allowSkipped)) { allowed = true }
-        }
-        if allowed { continue }
         if outcome != "FAILURE" { e.summary.pending += 1; continue }
         e.summary.failed += 1
         let text = (node.summary ?? "").clone()
@@ -116,7 +107,7 @@ priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit
             for failure in failures { text.push(failure) }
         }
         e.facts.push(digest(text))
-        candidate_finding(current.kind,"$source:${node.context}",mut e,"",text)?
+        candidate_finding(node,current.kind,"$source:${node.context}",mut e,"",text)?
     }
 }
 
@@ -138,12 +129,6 @@ priv fn policy(flow: Flow, mut obs: Poll, ref: PolicyRef, mut e: Assessment) nee
         let .Some(list) = p.requiredStatusChecks else { fail incomplete() }
         e.facts.push("strict:$strict")
         for item in list { e.requirements.push(item.clone()) }
-    }
-    for want in flow.config.expectedChecks {
-        e.facts.push(std.json.encode(want))
-        let found = false
-        for item in e.observed { if check_matches(want,item) { found = true } }
-        if !found { e.summary.pending += 1 }
     }
     for want in e.requirements {
         e.facts.push(std.json.encode(want))
@@ -167,47 +152,20 @@ priv fn reviews(flow: Flow, mut obs: Poll, d: Delivery, mut e: Assessment) needs
         let .Some(author) = review.author else { fail incomplete() }
         if !(review.commit is .Some(c) && c.oid == d.published) { continue }
         if !(review.body is .Some(_)) || !one_of(review.state,"APPROVED COMMENTED CHANGES_REQUESTED DISMISSED PENDING") || review.updatedAt.is_empty() { fail incomplete() }
-        if review.state == "CHANGES_REQUESTED" && (author.kind != "Bot" || !flow.config.reviewers.contains(author.id)) { e.hold = "human_feedback" }
-    }
-    for bot in flow.config.reviewers {
-        e.facts.push(bot.clone())
-        let latest = ""
-        let current: Vec<Record> = []
-        for review in list {
-            if !(review.author is .Some(a) && a.kind == "Bot" && a.id == bot) || !(review.commit is .Some(c) && c.oid == d.published) { continue }
-            let stamp = review.submittedAt ?? ""
-            if stamp.is_empty() { e.blocked = true; continue }
-            if stamp > latest { latest = stamp.clone(); current = [] }
-            if stamp == latest { current.push(review.clone()) }
+        if review.state == "CHANGES_REQUESTED" { e.hold = "validation_pending" }
+        if review.state == "COMMENTED" && !(review.body ?? "").trim().is_empty() {
+            // No review text is trusted until author permissions are verified.
+            e.blocked = true
         }
-        let complete = !current.is_empty()
-        for review in current {
-            if !one_of(review.state,"APPROVED COMMENTED") { complete = false }
-            let body = review.body ?? ""
-            if one_of(review.state,"COMMENTED CHANGES_REQUESTED") && !body.trim().is_empty() {
-                candidate_finding("review",bot,mut e,"",body)?
-            }
-        }
-        if !complete { e.summary.reviewers += 1 }
     }
     for thread in records(flow,mut obs,d.pr,Connection { owner: "PullRequest", name: "reviewThreads", fields: "id isResolved isOutdated path line" })? {
         e.facts.push(digest(std.json.encode(thread)))
         let .Some(resolved) = thread.isResolved else { fail incomplete() }
         let .Some(outdated) = thread.isOutdated else { fail incomplete() }
+        if !resolved && !outdated { e.summary.unresolved += 1 }
         for note in records(flow,mut obs,thread.id,Connection { owner: "PullRequestReviewThread", name: "comments", fields: "id $AUTHOR body createdAt updatedAt commit{oid} pullRequestReview{id}" })? {
             e.facts.push(digest(std.json.encode(note)))
-            if resolved || outdated { continue }
-            let .Some(a) = note.author else { fail incomplete() }
-            if a.kind != "Bot" || !flow.config.reviewers.contains(a.id) { e.hold = "human_feedback"; continue }
-            if !(note.commit is .Some(c) && c.oid == d.published) || thread.path.is_empty() { e.blocked = true; continue }
-            let .Some(body) = note.body else { fail incomplete() }
-            candidate_finding("thread",a.id,mut e,thread.path,body)?
-        }
-    }
-    for note in records(flow,mut obs,d.pr,Connection { owner: "PullRequest", name: "comments", fields: "id $AUTHOR body createdAt updatedAt" })? {
-        if note.author is .Some(author) && author.kind == "Bot" && flow.config.reviewers.contains(author.id) {
-            e.facts.push(digest(std.json.encode(note)))
-            e.comment = true
+            if !resolved && !outdated { e.hold = "validation_pending" }
         }
     }
 }

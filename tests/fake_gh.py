@@ -196,8 +196,7 @@ elif "ForgeEvidence(" in query or "ForgePage(" in query:
         if mode == "partial":
             response["errors"] = [{"message":"private"}]
 elif "ForgeBindings(" in query:
-    if "users[]" not in fields and "$users:[ID!]!" in query:
-        sys.exit(1)
+    assert "users[]" not in fields and "users:nodes" not in query
     if mode == "offline":
         sys.exit(1)
     if mode == "bad_token":
@@ -208,8 +207,9 @@ elif "ForgeBindings(" in query:
         for key in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
                     "SSL_CERT_FILE", "SSL_CERT_DIR"):
             assert os.environ[key] == "fixture-" + key
-    data["users"] = [dict(kind="Bot" if "=BOT_" in v else "User", id=v.split("=", 1)[1]) for v in sys.argv if v.startswith("users[]=")]
 elif "ForgeIssues(" in query:
+    assert "viewer{login}" in query
+    data["viewer"] = dict(login="signed-in")
     if mode == "partial":
         response["errors"] = [{"message": "SYNTHETIC_VALUE"}]
     if mode == "auth":

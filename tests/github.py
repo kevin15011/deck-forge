@@ -10,8 +10,8 @@ from ledger import rows
 from rpc import Peer
 
 config = dict(owner="owner", repository="repo", repositoryId="R_repo", ownerId="U_owner", ownerType="User",
-              label="--help", labelId="LA_label", allowedUserIds=["U_allowed"], target="main",
-              profileId="dev", profileRevision=1, reviewers=[])
+              label="--help", labelId="LA_label", target="main",
+              profileId="dev", profileRevision=1)
 
 
 def ok(reply):
@@ -44,7 +44,8 @@ def configure(f):
                     dict(allowedUserIds=["U_allowed"]*33), dict(templates=dict(commit="a"*4097))):
         error(peer.call("config.set", **dict(args, config=dict(config, **changes))), "INVALID")
     assert not f.state.exists()
-    args["config"] = dict(config, expectedChecks=[dict(context="build", kind="either")])
+    for old in (dict(reviewers=[]),dict(allowedUserIds=[]),dict(allowNoChecks=False),dict(expectedChecks=[])):
+        error(peer.call("config.set", **dict(args,config=dict(config,**old))),"INVALID")
     result = ok(peer.call("config.set", **args))
     assert result["config"]["intervalMinutes"] == 30
     assert ok(peer.call("config.set", **args)) == result
@@ -61,9 +62,9 @@ def evidence(f, mode):
     before = (f.state / "forge.db").read_bytes()
     receipts = rows(f, "select * from rpc_receipts order by key")
     peer = start(f, True)
-    cases = dict(old_tie="eligible", old_reverse="eligible", reverse="ambiguous_history",
-                 allowed="eligible", denied="unauthorized_actor", deleted="missing_actor",
-                 bot="nonhuman_actor", tie="ambiguous_history", closed="not_open", long="eligible",
+    cases = dict(old_tie="claim_pending", old_reverse="claim_pending", reverse="ambiguous_history",
+                 allowed="claim_pending", denied="claim_pending", deleted="claim_pending",
+                 bot="claim_pending", tie="ambiguous_history", closed="not_open", long="claim_pending",
                  OPEN="associated_pr", CLOSED="associated_pr", MERGED="associated_pr",
                  mention="review_mention", branch="associated_pr", failed="incomplete_evidence",
                  repeat="incomplete_evidence", truncated="incomplete_evidence", errors="incomplete_evidence",
@@ -72,7 +73,7 @@ def evidence(f, mode):
         mode.write_text(name)
         result = ok(scan(peer, name, dry=True))
         assert result["actions"][0]["reason"] == reason, (name, result)
-        assert result["queued"] == int(reason == "eligible") and result["started"] == 0
+        assert result["queued"] == int(reason == "claim_pending") and result["started"] == 0
     for name, reason in dict(legacy="legacy_id", replaced="repository_changed", recreated="label_changed",
                              partial="incomplete_evidence", list_failed="incomplete_evidence",
                              auth="incomplete_evidence", bad="incomplete_evidence").items():
@@ -89,13 +90,15 @@ def evidence(f, mode):
 def organization(f, mode):
     mode.write_text("org")
     peer = start(f)
-    org = dict(config, ownerType="Organization", allowedUserIds=[])
+    org = dict(config, ownerType="Organization")
     ok(peer.call("config.set", key="org", expectedRevision=1, config=org))
-    error(peer.call("enabled.set", key="org-on", expectedRevision=2, enabled=True), "APPROVAL_REQUIRED")
-    org.update(allowedUserIds=["U_allowed"])
-    ok(peer.call("config.set", key="users", expectedRevision=2, config=org))
-    ok(peer.call("enabled.set", key="org-on", expectedRevision=3, enabled=True))
-    assert ok(scan(peer, "member"))["actions"][0]["reason"] == "unauthorized_actor"
+    ok(peer.call("enabled.set", key="org-first", expectedRevision=2, enabled=True))
+    peer.close()
+    peer = start(f, True)
+    assert ok(scan(peer, "member", dry=True))["actions"][0]["reason"] == "claim_pending"
+    peer.close()
+    peer = start(f)
+    ok(peer.call("enabled.set", key="org-off", expectedRevision=3, enabled=False))
     ok(peer.call("config.set", key="user", expectedRevision=4, config=config))
     assert not ok(peer.call("config.get"))["enabled"]
     mode.write_text("allowed")
@@ -111,7 +114,7 @@ def organization(f, mode):
 
 def paused(f, root, trigger, key):
     peer = start(f)
-    peer.send(dict(v=1, id="d2", op="run", cap=peer.cap,
+    peer.send(dict(v=2, id="d2", op="run", cap=peer.cap,
                    args=dict(projectId="p1", key=key, trigger=trigger, dryRun=False)))
     for _ in range(300):
         if (root / f"waiting-{peer.p.pid}").exists():
@@ -224,7 +227,7 @@ def personal(f):
     bad = peer.call("config.set", config=legacy, **args)
     error(bad, "INVALID")
     assert bad["error"]["message"] == "legacy_id"
-    ok(peer.call("config.set", config=dict(config, allowedUserIds=[]), **args))
+    ok(peer.call("config.set", config=config, **args))
     enable = dict(key="enable", expectedRevision=1, enabled=True)
     for name, code, retry in [("replaced", "STALE", False), ("offline", "GITHUB_UNAVAILABLE", True),
                               ("unauthenticated", "UNAUTHORIZED", False), ("bad_token", "UNAUTHORIZED", False)]:
@@ -235,7 +238,12 @@ def personal(f):
     mode.write_text("proxy")
     ok(peer.call("enabled.set", **enable))
     first = ok(scan(peer, "first"))
-    assert first["queued"] == 1
+    assert first["approved"] == 1 and first["viewerLogin"] == "signed-in"
+    assert first["queued"] == 1 and first["actions"][0]["reason"] == "claim_pending"
+    held = ok(scan(peer, "held", "reconcile"))
+    assert held["started"] == 0 and held["actions"][0]["reason"] == "claim_pending"
+    assert not ok(peer.call("work.list",view="pending"))["items"]
+    assert not rows(f, "select * from attempts")
     rows(f, "insert into rpc_receipts values ('work','p','w','work.create','saved')")
     rows(f, """with recursive n(i) as (values(1) union all select i+1 from n where i<99)
                insert into rpc_receipts select 'r'||i,'p','w','run','saved' from n""")
@@ -280,7 +288,7 @@ def crash_scan(f, probe):
     peer.close()
     child = Peer(f, probe)
     child.start()
-    child.send(dict(v=1, id="d2", op="run", cap=child.cap,
+    child.send(dict(v=2, id="d2", op="run", cap=child.cap,
                     args=dict(projectId="p1", key="crash", trigger="manual", dryRun=False)))
     assert child.p.wait(timeout=8) == -9
     assert not rows(f, "select * from queue")

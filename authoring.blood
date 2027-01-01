@@ -13,7 +13,7 @@ priv struct DraftNode {
 @derive(std.Json)
 priv struct DraftPage { nodes: Vec<DraftNode>, totalCount: u64 = 0, pageInfo: Option<Page> = .None }
 @derive(std.Json)
-priv struct DraftReceipt { number: i64, title: str, url: str, state: str = "awaiting_approval" }
+priv struct DraftReceipt { assignedToViewer: bool = false, number: i64, title: str, url: str, state: str = "awaiting_approval" }
 
 priv const DRAFT_CHECK: str = "query ForgeDraft($$owner:String!,$$name:String!){viewer{id} repository(owner:$$owner,name:$$name){id owner{id kind:__typename} hasIssuesEnabled activeIssues:issues(first:100,states:[OPEN],orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title url state}} closedIssues:issues(first:100,states:[CLOSED],orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title url state}} recent:issues(first:1,orderBy:{field:CREATED_AT,direction:DESC}){nodes{number title url state createdAt}}}}"
 priv const FIND_DRAFT: str = "query ForgeFindDraft($$owner:String!,$$name:String!,$$since:DateTime!,$$after:String){repository(owner:$$owner,name:$$name){id owner{id kind:__typename} recent:issues(first:25,after:$$after,states:[OPEN,CLOSED],filterBy:{since:$$since}){totalCount pageInfo{hasNextPage endCursor} nodes{number title url state body author{... on User{id}} repository{id}}}}}"
@@ -127,8 +127,10 @@ priv fn post_draft(c: Config, env: Vec<str>, until: u64, intent: DraftIntent, d:
 }
 
 priv fn draft_answer(answer: str) -> str fails { Problem } {
+    if answer == DRAFT_UNKNOWN { return answer.clone() }
     if answer == "rejected" { fail wire_error("GITHUB_REJECTED") }
-    answer.clone()
+    let receipt: DraftReceipt = std.json.decode(answer) catch { _ => fail wire_error("STORAGE") }
+    std.json.encode(receipt)
 }
 
 priv fn author_issue(opts: Options, common: str, original: str, a: Automation, c: Config, d: IssueDraft) -> str needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
@@ -144,7 +146,7 @@ priv fn author_issue(opts: Options, common: str, original: str, a: Automation, c
         {
             let db = bsqlite.Database.open(path)?
             defer bsqlite.Database.close(move db)
-            if scalar(db.query("PRAGMA user_version")?) == 8 {
+            if scalar(db.query("PRAGMA user_version")?) >= 8 {
                 let rows = db.query_params("SELECT payload,repository,actor,marker,since,result FROM authored WHERE project=? AND request=?", [value(project),value(d.requestId)])?
                 if !rows.is_empty() {
                     let v = rows.rows[0].vals

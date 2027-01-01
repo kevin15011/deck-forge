@@ -120,7 +120,7 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         review = dict(check="SUCCESS", review="COMMENTED", body="first",
                       tied=[("CHANGES_REQUESTED", "second"), ("APPROVED", "")])
         _, info = observe("monitoring", **review)
-        assert info["pendingReviewers"] == 1
+        assert "pendingReviewers" not in info
         observe("fix_queued", **review)
         assert {item["excerpt"] for item in w.deck.feedback} == {"first", "second"}
         return
@@ -152,27 +152,25 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         return
     if case == "evidence-policy":
         observe("monitoring")
-        observe("monitoring", check="SUCCESS", mode="wrong-app")
+        observe("ready", check="SUCCESS", mode="wrong-app")
         observe("monitoring", check="SUCCESS", mode="status")
-        observe("ready", check="NEUTRAL")
+        observe("monitoring", check="NEUTRAL")
         observe("monitoring", check="PENDING")
-        observe("ready", check="SKIPPED")
+        observe("monitoring", check="SKIPPED")
         observe("attention", check="SUCCESS", mode="thread")
         return
     if case == "evidence-free":
         observe("monitoring")
         observe("monitoring")
         w.change("""update delivery set evidence_summary=json_set(evidence_summary,'$.first',1)""")
-        observe("ready")
+        observe("monitoring")
         observe("monitoring", check="PENDING")
         return
     if case == "evidence-review":
-        observe("monitoring", check="SUCCESS")
-        w.change("update delivery set review_due=1000000")
-        for n in [1, 0]:
-            actions, pr = observe("monitoring", check="SUCCESS")
-            assert sum(a["reason"] == "review_timeout" for a in actions) == n
-            assert pr["pendingReviewers"] == 1 and pr["notifiedAt"]
+        _, pr = observe("ready", check="SUCCESS")
+        assert pr["unresolvedThreads"] == 0
+        assert "pendingReviewers" not in pr and "reviewerDeadlineAt" not in pr
+        observe("monitoring", check="SUCCESS", review="APPROVED")
         observe("ready", check="SUCCESS", review="APPROVED")
         observe("monitoring", check="SUCCESS", review="COMMENTED", body="incorrect result")
         observe("fix_queued", check="SUCCESS", review="COMMENTED", body="incorrect result")

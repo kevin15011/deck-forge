@@ -6,25 +6,48 @@ priv struct WorkList { projectId: str, view: str, cursor: str = "0", limit: u64 
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
+priv struct Disposition { id: str, action: str, reason: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
 priv struct DecisionArgs {
     projectId: str, workId: str, decisionId: str, action: str, summary: str,
     instructions: Vec<str>, acceptance: Vec<str>, priority: i64,
-    dependencies: Vec<str>, likelyPaths: Vec<str>, evidenceIds: Vec<str>
+    dependencies: Vec<str>, likelyPaths: Vec<str>, evidenceIds: Vec<str>, dispositions: Vec<Disposition> = []
 }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-priv struct ReasonArgs { projectId: str, workId: str, decisionId: str, action: str, reason: str }
+priv struct ReasonArgs { projectId: str, workId: str, decisionId: str, action: str, reason: str, dispositions: Vec<Disposition> = [] }
+
+// Protocol 2 reserves dispositions for feedback. Never silently discard a
+// decision while per-finding authorization and application are unavailable.
+priv fn check_dispositions(items: Vec<Disposition>) fails { Problem } {
+    if items.len() > 32 { fail wire_error("INVALID") }
+    let seen = Set.new<str>()
+    for item in items {
+        if !one_of(item.action,"fix already_fixed false_positive irrelevant wait ask_user") ||
+            item.id.len() != 64 || !seen.insert(item.id.clone()) || item.reason.trim().is_empty() ||
+            item.reason.len() > 4096 || item.reason.contains("\0") { fail wire_error("INVALID") }
+        for i in 0..item.id.len() {
+            let b = item.id.byte(i)
+            if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { fail wire_error("INVALID") }
+        }
+    }
+    if !items.is_empty() { fail wire_error("UNSUPPORTED") }
+}
 
 priv fn parse_decision(raw: str) -> DecisionArgs fails { Problem, std.json.Bad } {
     if raw.len() > 24576 { fail wire_error("INVALID") }
     let reason: Option<ReasonArgs> = try { .Some(std.json.decode(raw)?) } catch { std.json.Bad { .. } => .None }
     if reason is .Some(r) {
+        check_dispositions(r.dispositions)?
         if !one_of(r.action,"wait ask_user no_fix") || !opaque(r.decisionId) || r.reason.trim().is_empty() || r.reason.len() > 1024 { fail wire_error("INVALID") }
         return DecisionArgs { projectId: r.projectId.clone(), workId: r.workId.clone(), decisionId: r.decisionId.clone(),
             action: r.action.clone(), summary: r.reason.clone(), instructions: [], acceptance: [], priority: 0, dependencies: [], likelyPaths: [], evidenceIds: [] }
     }
     let args: DecisionArgs = std.json.decode(raw)?
+    check_dispositions(args.dispositions)?
     if !one_of(args.action,"start fix") || !opaque(args.decisionId) { fail wire_error("INVALID") }
     args
 }
@@ -122,8 +145,8 @@ priv fn work_request(opts: Options, a: Automation, project: str, binding: str, c
         defer bsqlite.Database.close(move db)
         let _ = db.exec("BEGIN")?
         let current = automation_snapshot(mut db,opts,project,binding)?
-        if scalar(db.query("PRAGMA user_version")?) < 7 {
-            if current.config == "null" && opts.rpc == "work.list" { return empty_work() }
+        if scalar(db.query("PRAGMA user_version")?) < 9 {
+            if opts.rpc == "work.list" { return empty_work() }
             fail wire_error("STALE")
         }
         return project_work(mut db,opts,project,current,a.view)?

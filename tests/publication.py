@@ -28,18 +28,13 @@ def run_case(f, case):
     fetch.write_text("unchanged")
     refs = f.git("show-ref")
     (f.repo / "secret").write_text("ignored")
-    policy = {"evidence-policy": dict(expectedChecks=[dict(context="build", kind="check", appId="APP_1",
-                                                            allowNeutral=True, allowSkipped=True)]),
-              "evidence-free": dict(allowNoChecks=True), "evidence-review": dict(reviewers=["BOT_1"])}
-    if case in ("evidence-no-fix", "evidence-long", "evidence-tied", "evidence-limit", "evidence-count", "evidence-ci"):
-        policy[case] = policy["evidence-review"]
     if case == "typed":
         (home / "typed").touch()
         w = Workflow(f, mode="recreated", scan=False, manualPublication=True, copy=True)
         github.ok(w.peer.call("work.create", **manual))
         assert not github.ok(w.peer.call("config.get"))["enabled"]
     else:
-        w = Workflow(f, copy=True, **policy.get(case, {}))
+        w = Workflow(f, copy=True)
     if case == "evidence-lower":
         w.deck.data["revision"] = 2
     w.step()
@@ -153,7 +148,7 @@ def run_case(f, case):
     if case == "newer":
         w.deck.data["last"] = "user"
     if case == "unauthorized":
-        w.mode.write_text("denied")
+        w.mode.write_text("closed")
         w.step()
         assert w.state() == [("detached", 0)] and not target.exists()
         return w.peer.close()
@@ -331,7 +326,7 @@ def run_case(f, case):
             assert w.state() == [("attention", 0)]
             update_pr(state="CLOSED")
         elif case == "off":
-            w.mode.write_text("denied")
+            w.mode.write_text("closed")
             tick()
             assert w.state() == [("detached", 0)]
             github.error(w.peer.call("cleanup.plan", workId=work), "UNSAFE")

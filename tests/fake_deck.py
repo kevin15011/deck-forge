@@ -141,9 +141,9 @@ class Deck:
                 break
             try:
                 result = self.handle(op, msg["args"])
-                answer = dict(v=1, id=msg["id"], ok=True, result=result)
+                answer = dict(v=2, id=msg["id"], ok=True, result=result)
             except ValueError as exc:
-                answer = dict(v=1, id=msg["id"], ok=False, error=dict(
+                answer = dict(v=2, id=msg["id"], ok=False, error=dict(
                     code=str(exc), message="refused", retryable=False, outcome="not_applied"))
             contract.frame(answer, op)
             if op == "profiles.list" and fault == "legacy_profile":

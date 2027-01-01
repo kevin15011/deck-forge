@@ -148,7 +148,7 @@ priv fn monitor(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
             }
         }
         if d.next == "monitoring" && d.summary.pending == 0 && d.summary.failed == 0 &&
-            d.summary.reviewers == 0 && !e.blocked && (e.candidates.is_empty() || classified) && (job.state != "ready" || prior == d.evidence) {
+            d.summary.unresolved == 0 && !e.blocked && (e.candidates.is_empty() || classified) && (job.state != "ready" || prior == d.evidence) {
             d.next = "ready"
             d.delay = 300_000_000_000
             d.summary.state = "satisfied"
@@ -250,13 +250,15 @@ priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
         finish_step(flow,job,d,"pr_pending")?
     } else if head != d.published {
         let ref = "refs/heads/$branch"
-        start_effect(flow,job,d,intent,"git.push","publish:${job.id}:$head")?
+        d.key = "publish:${job.id}:$head"
+        start_effect(flow,job,d,intent,"git.push",d.key)?
         d.kind = "git.push"
         let pushed = network(flow.common,a.env,["push","--porcelain","--no-follow-tags","--recurse-submodules=no",
             "--force-with-lease=$ref:${d.published}","--",url,"$head:$ref"],flow.opts.until) ?? ""
         settle_git(flow,job,mut d,pushed == "push_rejected")?
     } else {
-        start_effect(flow,job,d,intent,"github.pr.create",input.clientMutationId)?
+        d.key = input.clientMutationId.clone()
+        start_effect(flow,job,d,intent,"github.pr.create",d.key)?
         d.kind = "github.pr.create"
         let receipt = create_pull(a.env,flow.opts.until,input) ?? ""
         settle_pull(flow,job,mut d,receipt)?

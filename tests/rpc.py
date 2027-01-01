@@ -1,6 +1,7 @@
 """Exercise the private pipe contract with real worktrees."""
 import fcntl
 import json
+import sqlite3
 import os
 import secrets
 import subprocess
@@ -22,8 +23,8 @@ class Peer:
                                    "--project-id", project, "--project", f.repo],
                                   stdin=-1, stdout=-1, stderr=-1, start_new_session=True,
                                   env={"PATH": f.env["PATH"], "HOME": f.env["HOME"], **(env or {})})
-        self.hello = dict(v=1, id="d1", op="hello", args=dict(
-            min=1, max=1, nonce="n1", cap=self.cap, hostId=host,
+        self.hello = dict(v=2, id="d1", op="hello", args=dict(
+            min=2, max=2, nonce="n1", cap=self.cap, hostId=host,
             scope=dict(project=project, mode="work", revision=1), dryRun=dry))
         self.seq = 1
 
@@ -73,7 +74,7 @@ class Peer:
     def call(self, op, **args):
         self.refresh()
         self.seq += 1
-        request = dict(v=1, id=f"d{self.seq}", cap=self.cap, op=op,
+        request = dict(v=2, id=f"d{self.seq}", cap=self.cap, op=op,
                        args={"projectId": "p1", **args})
         self.send(request)
         reply = self.receive()
@@ -93,7 +94,7 @@ create = dict(title="test", task="task", key="k1", openPr=False, dryRun=False)
 
 def framing(f):
     for bad in [b"x"*1048577, b'{"a":"\xff"}\n', b'{"args":[{"x":1,"\\u0078":2}]}\n',
-                b"{}\n", b'{"v":1,"op":"work.create","args":{}}\n']:
+                b"{}\n", b'{"v":2,"op":"work.create","args":{}}\n']:
         peer = Peer(f)
         out, err = peer.p.communicate(bad, timeout=4)
         assert not out and 0 < len(err) < 256 and peer.p.returncode, err
@@ -109,7 +110,7 @@ def authorization(f):
     assert not f.state.exists()
     peer = Peer(f)
     peer.start()
-    peer.send(dict(v=1, id="d2", cap=peer.cap, op="work.create",
+    peer.send(dict(v=2, id="d2", cap=peer.cap, op="work.create",
                    args=dict(create, projectId="p1", task=peer.cap)))
     assert peer.p.wait(timeout=4)
     assert not f.state.exists()
@@ -131,11 +132,15 @@ def replay(f):
 def operations(f):
     peer = Peer(f)
     assert set(peer.start()) == set(contract.schema["forge"]) - {"hello"}
-    golden = [json.loads(s) for s in (contract.root / "protocol-v1.jsonl").read_text().splitlines()]
+    golden = [json.loads(s) for s in (contract.root / "protocol-v2.jsonl").read_text().splitlines()]
     assert peer.call("work.inspect", workId="w") == golden[4]
     assert peer.call("work.list", view="pending")["result"]["items"] == []
     for invalid in (dict(view="unknown"), dict(view="all", limit=101), dict(view="all", cursor="bad")):
         assert peer.call("work.list", **invalid)["error"]["code"] == "INVALID"
+    feedback = next(m["args"] for m in golden if m["id"] == "d953" and "args" in m)
+    assert peer.call("work.decide", **feedback)["error"]["code"] == "UNSUPPORTED"
+    duplicate = dict(feedback, dispositions=feedback["dispositions"]*2)
+    assert peer.call("work.decide", **duplicate)["error"]["code"] == "INVALID"
     assert peer.call("other")["error"]["code"] == "UNSUPPORTED"
     assert peer.call("work.create", **{**create, "openPr": True})["error"]["code"] == "NOT_FOUND"
     assert not (f.state / "forge.db").exists()
@@ -167,7 +172,14 @@ def operations(f):
 
 
 def handshake(f):
-    for tweak in (dict(min=2, max=3), dict(max=0), dict(scope=dict(project="foreign", mode="work", revision=1)),
+    for version in (1, 99):
+        p = Peer(f)
+        p.hello.update(v=version)
+        p.hello["args"].update(min=version,max=version)
+        p.send(p.hello)
+        out, err = p.p.communicate(timeout=4)
+        assert not out and p.p.returncode and b"update Deck" in err and not f.state.exists()
+    for tweak in (dict(min=1,max=1), dict(min=2, max=3), dict(max=0), dict(scope=dict(project="foreign", mode="work", revision=1)),
                   dict(extra=True), dict(cap="")):
         p = Peer(f)
         p.hello["args"].update(tweak)
@@ -176,23 +188,23 @@ def handshake(f):
         assert not out and p.p.returncode and p.cap.encode() not in err
     p = Peer(f)
     p.start()
-    p.send(dict(v=1, id="d2", ok=True, result={}))
+    p.send(dict(v=2, id="d2", ok=True, result={}))
     assert p.p.wait(timeout=3)
     p = Peer(f)
     p.start()
-    p.p.stdin.write(b'{"v":1,"id":"d2","op":"run","cap":"' + p.cap.encode() +
+    p.p.stdin.write(b'{"v":2,"id":"d2","op":"run","cap":"' + p.cap.encode() +
                     b'","args":{"a":[{"a":1,"\\u0061":2}]}}\n')
     p.p.stdin.flush()
     assert p.p.wait(timeout=3)
     p = Peer(f)
     p.start()
     p.p.stdout.close()
-    p.send(dict(v=1, id="d2", op="run", args={}, cap=p.cap))
+    p.send(dict(v=2, id="d2", op="run", args={}, cap=p.cap))
     assert p.p.wait(timeout=4)
     for ident, valid in [("d1", True), ("d2", False), ("f1", True)]:
         p = Peer(f)
         p.start()
-        p.send(dict(v=1, id=ident, op="work.create", args=dict(create, projectId="p1"),
+        p.send(dict(v=2, id=ident, op="work.create", args=dict(create, projectId="p1"),
                     cap=p.cap if valid else "bad"))
         out, err = p.p.communicate(timeout=4)
         assert not out and p.p.returncode and p.cap.encode() not in err
@@ -284,7 +296,7 @@ def unproven(f, probe):
     (f.repo / ".git/kill-intent").touch()
     peer = Peer(f, probe)
     peer.start()
-    peer.send(dict(v=1, id="d2", op="work.create", cap=peer.cap, args=dict(create, projectId="p1")))
+    peer.send(dict(v=2, id="d2", op="work.create", cap=peer.cap, args=dict(create, projectId="p1")))
     assert peer.p.wait(timeout=5) == -9
     peer = Peer(f)
     peer.start()
@@ -311,6 +323,8 @@ def budget(f, probe):
 
 def upgrade(f):
     f.create()
+    with sqlite3.connect(f.state / "forge.db") as db:
+        ledger.schema_eight(db)
     ledger.rows(f, "drop table authored")
     ledger.rows(f, "drop table pending")
     ledger.rows(f, "drop table decisions")
@@ -324,7 +338,7 @@ def upgrade(f):
     replay_peer.start()
     assert replay_peer.call("work.create", **create)["ok"]
     replay_peer.close()
-    assert ledger.rows(f, "pragma user_version") == [(8,)]
+    assert ledger.rows(f, "pragma user_version") == [(9,)]
     assert len(f.cli("list")) == 2
 
 
@@ -345,7 +359,7 @@ def crash_replay(f, probe):
             peer.close()
         crash = Peer(f, probe)
         crash.start()
-        crash.send(dict(v=1, id="d2", op=op, cap=crash.cap, args=dict(projectId="p1", **args)))
+        crash.send(dict(v=2, id="d2", op=op, cap=crash.cap, args=dict(projectId="p1", **args)))
         assert crash.p.wait(timeout=8) == -9
         peer = Peer(f)
         peer.start()

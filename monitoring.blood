@@ -10,11 +10,9 @@ priv fn save_evidence(mut db: bsqlite.Database, flow: Flow, job: Job, d: Deliver
         let _ = db.exec_params("UPDATE pending SET kind='' WHERE work_id=? AND kind='feedback' AND fingerprint!=?",[value(job.id),value(keep)])?
     }
     if detail == "monitoring" && job.state == "publishing" {
-        // The per-head deadline also bounds how long a running check
-        // can delay feedback, including in projects without reviewers.
-        let due = now + flow.config.reviewTimeoutMinutes*60_000_000_000
+        // Bound how long a running check can delay feedback.
+        let due = now + 60*60_000_000_000
         let summary = EvidenceSummary {}
-        for _ in flow.config.reviewers { summary.reviewers += 1 }
         let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,review_due=?,notified=0,fix_digest='',fix_proposal='',findings='' WHERE work_id=?",[value(std.json.encode(summary)),.Int(due),value(job.id)])?
     } else if detail == "evaluated" {
         let summary = std.json.encode(d.summary)
@@ -26,14 +24,14 @@ priv fn save_evidence(mut db: bsqlite.Database, flow: Flow, job: Job, d: Deliver
         // Only the last committed digest can identify the cached proposal.
         let saved = delivery(mut db,job.id)?
         let summary = EvidenceSummary { state: "incomplete", detail: detail.clone(),
-            reviewers: saved.summary.reviewers, feedback: saved.summary.feedback.clone() }
+            unresolved: saved.summary.unresolved, feedback: saved.summary.feedback.clone() }
         let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,findings='' WHERE work_id=?",[value(std.json.encode(summary)),value(job.id)])?
     }
 }
 
 priv fn apply_observation(mut db: bsqlite.Database, job: Job, d: Delivery, now: i64) needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
     let due = now + d.delay
-    if d.due > now && d.due < due && (d.summary.reviewers > 0 || d.summary.detail == "checks_pending") { due = d.due }
+    if d.due > now && d.due < due && d.summary.detail == "checks_pending" { due = d.due }
     let _ = db.exec_params("UPDATE workflow SET git_reads=0,deferrals=0,due=? WHERE work_id=?",[.Int(due),value(job.id)])?
     if job.state == d.next {
         let _ = db.exec_params("UPDATE work_items SET reason=? WHERE id=?",[value(d.summary.detail),value(job.id)])?
@@ -74,15 +72,12 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     e.summary.state = "pending"
     if e.observed.is_empty() && e.summary.pending == 0 {
         e.summary.first = if key == d.evidence && d.summary.first > 0 { d.summary.first } else { now }
-        if !flow.config.allowNoChecks || now-e.summary.first < 60_000_000_000 {
-            e.summary.pending += 1
-            e.summary.detail = "checks_missing"
-        }
+        e.summary.pending += 1
+        e.summary.detail = "checks_missing"
     }
-    if e.summary.reviewers > 0 { e.summary.detail = if e.comment { "review_without_head" } else { "review_pending" } }
     if e.blocked { e.summary.detail = "mergeability_unknown" }
     if e.summary.failed > 0 { e.summary.state = "failed"; e.summary.detail = "ci_failure" }
-    if d.due == 0 { d.due = now + flow.config.reviewTimeoutMinutes*60_000_000_000 }
+    if d.due == 0 { d.due = now + 60*60_000_000_000 }
     if e.running && now < d.due { e.blocked = true; e.summary.detail = "checks_pending" }
     if p.mergeStateStatus == "BEHIND" { e.summary.detail = "branch_behind" }
     if e.summary.feedback != d.summary.feedback { d.proposal = ""; d.fix = "" }
