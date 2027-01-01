@@ -10,7 +10,6 @@ priv fn save_evidence(mut db: bsqlite.Database, flow: Flow, job: Job, d: Deliver
         let _ = db.exec_params("UPDATE pending SET kind='' WHERE work_id=? AND kind='feedback' AND fingerprint!=?",[value(job.id),value(keep)])?
     }
     if detail == "monitoring" && job.state == "publishing" {
-        // Bound how long a running check can delay feedback.
         let due = now + 60*60_000_000_000
         let summary = EvidenceSummary {}
         let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,review_due=?,notified=0,fix_digest='',fix_proposal='',findings='' WHERE work_id=?",[value(std.json.encode(summary)),.Int(due),value(job.id)])?
@@ -25,7 +24,7 @@ priv fn save_evidence(mut db: bsqlite.Database, flow: Flow, job: Job, d: Deliver
         let saved = delivery(mut db,job.id)?
         let reason = if detail == "incomplete_evidence" && d.summary.state == "collecting" { d.summary.detail.clone() } else { detail.clone() }
         let summary = EvidenceSummary { state: "incomplete", detail: reason,
-            unresolved: saved.summary.unresolved, feedback: saved.summary.feedback.clone() }
+            unresolved: saved.summary.unresolved, retry: saved.summary.retry, feedback: saved.summary.feedback.clone() }
         let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,findings='' WHERE work_id=?",[value(std.json.encode(summary)),value(job.id)])?
     }
 }
@@ -91,10 +90,13 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     if e.summary.failed > 0 { e.summary.state = "failed"; e.summary.detail = "ci_failure" }
     if !e.check_detail.is_empty() { e.summary.detail = e.check_detail.clone() }
     if e.summary.strict && e.summary.behind { e.blocked = true; e.summary.detail = "branch_behind" }
+    if e.permissions_incomplete {
+        e.blocked = true
+        e.summary.state = "incomplete"
+        e.summary.detail = "permissions_incomplete"
+    }
     e.summary.acceptable = !e.blocked && e.hold.is_empty() && e.summary.failed == 0 &&
         e.summary.pending == 0 && e.candidates.is_empty()
-    // The legacy monitor must not publish a zero-check result before settlement.
-    if e.observed.is_empty() { e.blocked = true }
     e.facts.sort()
     e.candidates.sort()
     // A successful sibling check changes readiness evidence, but not
@@ -103,8 +105,10 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     let key = digest("${std.json.encode(e.facts)}:${e.summary.feedback}")
     let now = std.sys.Clock.wall().ns
     if d.due == 0 { d.due = now + 60*60_000_000_000 }
-    if e.running && now < d.due { e.blocked = true }
-    if e.summary.feedback != d.summary.feedback { d.proposal = ""; d.fix = "" }
+    if e.summary.feedback != d.summary.feedback || (d.summary.retry > 0 && now >= d.summary.retry) {
+        d.proposal = ""
+        d.fix = ""
+    } else { e.summary.retry = d.summary.retry }
     d.evidence = key.clone()
     d.summary = e.summary.clone()
     d.next = "monitoring"
@@ -128,7 +132,8 @@ priv fn feedback_for(flow: Flow, job: Job, d: Delivery, e: Assessment) -> Feedba
     let data = Feedback { pr: d.pr.clone(), head: d.published.clone(), target: d.target.clone(), paths: paths.clone() }
     for raw in e.candidates {
         let item: Finding = std.json.decode(raw) catch { _ => fail incomplete() }
-        if !item.path.is_empty() && !paths.contains(item.path) { fail refused("unsafe_path") }
+        // Outdated threads can refer to a removed file. Expose only current diff paths.
+        if !paths.contains(item.path) { item.path = "" }
         data.findings.push(move item)
     }
     data

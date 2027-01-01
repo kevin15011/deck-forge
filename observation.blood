@@ -33,7 +33,7 @@ priv struct PrSnapshot {
     reviewDecision: Option<str>, potentialMergeCommit: Option<TestedCommit>
 }
 @derive(std.Json)
-priv struct EvidenceRepo { id: str, ref: PolicyRef, pullRequest: PrSnapshot, head: TestedCommit }
+priv struct EvidenceRepo { id: str, owner: Entity, ref: PolicyRef, pullRequest: PrSnapshot, head: TestedCommit }
 @derive(std.Json)
 priv struct GraphResult { @std.Json(raw: true) data: str, @std.Json(raw: true) errors: str = "" }
 @derive(std.Json)
@@ -68,6 +68,8 @@ priv struct Record {
     checkSuite: Option<Suite> = .None, isRequired: Option<bool> = .None,
     title: Option<str> = .None, summary: Option<str> = .None, text: Option<str> = .None, message: str = "", annotationLevel: str = "",
     author: Option<Entity> = .None, commit: Option<ObjectId> = .None, body: Option<str> = .None,
+    authorCanPushToRepository: Option<bool> = .None,
+    @std.Json(raw: true) editor: str = "", @std.Json(raw: true) lastEditedAt: str = "",
     submittedAt: Option<str> = .None, updatedAt: str = "", createdAt: str = "",
     completedAt: Option<str> = .None, startedAt: Option<str> = .None,
     isResolved: Option<bool> = .None, isOutdated: Option<bool> = .None, path: str = "",
@@ -90,7 +92,7 @@ priv fn evidence_read(flow: Flow, mut obs: Poll, query: str, args: Vec<str>) -> 
 }
 
 priv fn read_snapshot(flow: Flow, mut obs: Poll, d: Delivery) -> EvidenceRepo needs { std.sys.Process } fails { Problem } {
-    let query = "query ForgeEvidence($$owner:String!,$$name:String!,$$target:String!,$$number:Int!,$$oid:GitObjectID!){repository(owner:$$owner,name:$$name){id ref(qualifiedName:$$target){id target{oid} branchProtectionRule{requiresApprovingReviews requiredApprovingReviewCount requiresCodeOwnerReviews requiresConversationResolution dismissesStaleReviews requireLastPushApproval requiresCommitSignatures requiresLinearHistory restrictsPushes lockBranch requiresDeployments requiredDeploymentEnvironments requiresStatusChecks requiresStrictStatusChecks requiredStatusCheckContexts requiredStatusChecks{context app{id databaseId}}} refUpdateRule{requiredStatusCheckContexts requiredApprovingReviewCount requiresCodeOwnerReviews requiresConversationResolution requiresLinearHistory requiresSignatures}} head:object(oid:$$oid){... on Commit{oid statusCheckRollup{id}}} pullRequest(number:$$number){id number state merged isDraft headRepository{id} baseRepository{id} headRefName baseRefName headRefOid baseRefOid mergeable mergeStateStatus reviewDecision updatedAt potentialMergeCommit{oid statusCheckRollup{id}}}}}"
+    let query = "query ForgeEvidence($$owner:String!,$$name:String!,$$target:String!,$$number:Int!,$$oid:GitObjectID!){repository(owner:$$owner,name:$$name){id owner{kind:__typename id} ref(qualifiedName:$$target){id target{oid} branchProtectionRule{requiresApprovingReviews requiredApprovingReviewCount requiresCodeOwnerReviews requiresConversationResolution dismissesStaleReviews requireLastPushApproval requiresCommitSignatures requiresLinearHistory restrictsPushes lockBranch requiresDeployments requiredDeploymentEnvironments requiresStatusChecks requiresStrictStatusChecks requiredStatusCheckContexts requiredStatusChecks{context app{id databaseId}}} refUpdateRule{requiredStatusCheckContexts requiredApprovingReviewCount requiresCodeOwnerReviews requiresConversationResolution requiresLinearHistory requiresSignatures}} head:object(oid:$$oid){... on Commit{oid statusCheckRollup{id}}} pullRequest(number:$$number){id number state merged isDraft headRepository{id} baseRepository{id} headRefName baseRefName headRefOid baseRefOid mergeable mergeStateStatus reviewDecision updatedAt potentialMergeCommit{oid statusCheckRollup{id}}}}}"
     let raw = evidence_read(flow,mut obs,query,["-f","target=refs/heads/${flow.config.target}","-F","number=${d.number}","-f","oid=${d.published}"])?
     let repo = std.json.Cursor.new(raw).field("repository") catch { _ => fail incomplete() }
     let policy = repo.field("ref") catch { _ => fail incomplete() }
@@ -107,6 +109,7 @@ priv fn read_snapshot(flow: Flow, mut obs: Poll, d: Delivery) -> EvidenceRepo ne
         let _ = merge.field("statusCheckRollup") catch { _ => fail incomplete() }
     }
     let p = r.pullRequest
+    if r.owner.id != flow.config.ownerId || r.owner.kind != flow.config.ownerType { fail refused("owner_changed") }
     if r.id != flow.config.repositoryId || p.id != d.pr || p.number != d.number || p.state != "OPEN" || p.merged ||
         p.baseRepository.id != r.id || p.headRepository.id != r.id || p.headRefOid != d.published ||
         p.baseRefName != d.pr_target || !oid(p.baseRefOid) || !oid(d.target) || r.ref.target.oid != d.target ||
