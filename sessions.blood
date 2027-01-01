@@ -71,6 +71,8 @@ priv fn check_completed(mut db: bsqlite.Database, job: Job, until: u64) needs { 
     if job.state == "fixing" || job.previous == "fixing" {
         let d = delivery(mut db,job.id)?
         if status.head == d.published || (git(tree.path,["diff","--no-ext-diff","--no-textconv","--name-only",d.published.clone(),status.head.clone(),"--"],until) ?? "").is_empty() {
+            d.summary.detail = "no_progress"
+            let _ = db.exec_params("UPDATE delivery SET evidence_summary=? WHERE work_id=?",[value(std.json.encode(d.summary)),value(job.id)])?
             advance(mut db,job.id,.Attention,"no_progress")?
             return
         }
@@ -123,16 +125,32 @@ priv fn observe_session(mut ch: Channel, flow: Flow, job: Job, resume: bool = fa
         let _ = db.exec("BEGIN")?
         if job.deferrals > 0 { clear_deferral(mut db, job.id)? }
         if resume {
+            if !revised && !newer && stopped && job.previous == "fixing" && job.reason == "no_progress" {
+                authorize(mut db,flow,job)?
+                restart_corrections(mut db,job.id)?
+                let _ = db.exec_params("UPDATE work_items SET previous='monitoring' WHERE id=?",[value(job.id)])?
+                advance(mut db,job.id,.Monitoring,"",true)?
+                let answer = resume_answer(mut db,flow,job,"monitoring")?
+                commit_receipt(mut db)?
+                return answer
+            }
             if revised || !newer || !can_resume(mut db, job.id)? { fail wire_error("STALE") }
             authorize(mut db, flow, job)?
+            let correction = one_of(job.previous,"fixing fix_queued")
+            if correction {
+                restart_corrections(mut db,job.id)?
+                if job.previous == "fix_queued" {
+                    let _ = db.exec_params("UPDATE work_items SET previous='fixing' WHERE id=?",[value(job.id)])?
+                }
+            }
             if job.previous == "publishing" {
                 let _ = db.exec_params("UPDATE work_items SET previous='working' WHERE id=? AND state='attention'",[value(job.id)])?
                 let _ = db.exec_params("UPDATE delivery SET candidate_oid='',accepted_digest='',hook_digest='',observed_digest='',push_rejections=0 WHERE work_id=?",[value(job.id)])?
             }
             if job.previous == "session_ready" { advance(mut db, job.id, .SessionReady, "", true)? }
-            advance(mut db, job.id, if job.previous == "fixing" { .Fixing } else { .Working }, "", true)?
+            advance(mut db, job.id, if correction { .Fixing } else { .Working }, "", true)?
             let _ = db.exec_params("UPDATE workflow SET git_reads=0,due=0,command=?,stopped=0 WHERE work_id=?", [value(last),value(job.id)])?
-            let result = resume_answer(mut db, flow, job, if job.previous == "fixing" { "fixing" } else { "working" })?
+            let result = resume_answer(mut db, flow, job, if correction { "fixing" } else { "working" })?
             commit_receipt(mut db)?
             return result
         }

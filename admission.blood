@@ -60,9 +60,10 @@ priv fn journal(ch: Channel, a: Admission, receipt: str = "", recovering: bool =
         }
         if fix {
             let d = delivery(mut db,a.work)?
-            let history = d.summary.classes.clone()
-            for item in d.summary.classes { if d.classes.contains(item) { history.push(item.clone()) } }
-            if db.exec_params("UPDATE delivery SET corrections=corrections+1,last_classes=?,candidate_oid='',accepted_digest='',hook_digest='',push_rejections=0 WHERE work_id=? AND corrections<3",[value(std.json.encode(history)),value(a.work)])? != 1 { fail invalid() }
+            // Keep attempts across intervening batches. Only selected fixes are charged.
+            let history = d.classes.clone()
+            for item in d.summary.classes { history.push(item.clone()) }
+            if db.exec_params("UPDATE delivery SET corrections=corrections+1,last_classes=?,candidate_oid='',accepted_digest='',hook_digest='',push_rejections=0 WHERE work_id=? AND corrections<$CORRECTION_LIMIT",[value(std.json.encode(history)),value(a.work)])? != 1 { fail invalid() }
         }
         advance(mut db, a.work, if fix { .Fixing } else if a.kind == "session.create" { .SessionReady } else { .Working }, "")?
         let _ = db.exec("COMMIT")?

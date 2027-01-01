@@ -22,7 +22,7 @@ priv fn save_evidence(mut db: bsqlite.Database, flow: Flow, job: Job, d: Deliver
         // Only the last committed digest can identify the cached proposal.
         let saved = delivery(mut db,job.id)?
         let reason = if detail == "incomplete_evidence" && d.summary.state == "collecting" { d.summary.detail.clone() } else { detail.clone() }
-        let summary = EvidenceSummary { state: "incomplete", detail: reason,
+        let summary = EvidenceSummary { state: "incomplete", detail: reason, classes: saved.summary.classes.clone(),
             unresolved: saved.summary.unresolved, retry: saved.summary.retry, feedback: saved.summary.feedback.clone() }
         let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,settling_until=NULL,findings='' WHERE work_id=?",[value(std.json.encode(summary)),value(job.id)])?
     }
@@ -165,6 +165,9 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
         let messages: Vec<str> = []
         for raw in e.candidates {
             let item: Finding = std.json.decode(raw) catch { _ => fail incomplete() }
+            if exhausted(d,item.failure) && !settled.contains(item.sourceRevision) {
+                e.summary.exhausted = item.failure.clone()
+            }
             if one_of(item.category,"check status") { checks.push(raw.clone()) }
             else if settled.remove(item.sourceRevision) is .Some(choice) {
                 if choice.disposition != "irrelevant" {

@@ -9,7 +9,7 @@ priv struct Intent {
 priv struct Delivery {
     notice: bool = false, summary: EvidenceSummary = EvidenceSummary {}, evidence: str = "", due: i64 = 0, notified: i64 = 0,
     fix: str = "", proposal: str = "", corrections: i64 = 0,
-    classes: Vec<str> = [], findings: str = "", next: str = "", delay: i64 = 0,
+    recovery: str = "", classes: Vec<str> = [], findings: str = "", next: str = "", delay: i64 = 0,
     production: str = "", issue: str = "", accepted: str = "", decision: str = "",
     target: str = "", candidate: str = "", published: str = "", marker: str = "",
     pr: str = "", number: i64 = 0, state: str = "", observed: i64 = 0, sources: str = "",
@@ -24,7 +24,11 @@ priv fn delivery(mut db: bsqlite.Database, id: str) -> Delivery needs { std.sys.
     if !(v[0] is .Text(_)) { return Delivery { config: field(v[17])? } }
     let summary: EvidenceSummary = std.json.decode(field(v[22])?) catch { _ => fail wire_error("STORAGE") }
     let classes: Vec<str> = std.json.decode(field(v[29])?) catch { _ => fail wire_error("STORAGE") }
-    Delivery { summary, evidence: field(v[23])?, due: integer(v[24])?, notified: integer(v[25])?,
+    // Inspection can also read pre-v9 ledgers without migrating them.
+    let recovery = if integer(v[28])? > 0 && scalar(db.query("PRAGMA user_version")?) >= 9 {
+        field(db.query_params("SELECT progress_digest FROM delivery WHERE work_id=?",[value(id)])?.rows[0].vals[0])?
+    } else { "" }
+    Delivery { recovery, summary, evidence: field(v[23])?, due: integer(v[24])?, notified: integer(v[25])?,
         fix: field(v[26])?, proposal: field(v[27])?,
         corrections: integer(v[28])?, classes, findings: field(v[30])?, production: field(v[0])?, issue: field(v[1])?, accepted: field(v[2])?, decision: field(v[3])?,
         target: field(v[4])?, candidate: field(v[5])?, published: field(v[6])?, marker: field(v[7])?,

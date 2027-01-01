@@ -3,7 +3,7 @@ namespace deck_forge
 @derive(std.Json)
 priv struct PullStatus { id: str, number: i64, url: str, state: str, headOid: str, target: str, targetOid: str, observedAt: i64,
     evidenceState: str, pendingChecks: i64, failedChecks: i64, unresolvedThreads: i64, actionableFindings: i64,
-    correctionLimit: i64 = 12, correctionCount: i64, detail: str }
+    correctionLimit: i64 = CORRECTION_LIMIT, correctionCount: i64, detail: str }
 
 priv fn delivery_status(mut db: bsqlite.Database, id: str) -> Delivery needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)

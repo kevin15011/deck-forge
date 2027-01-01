@@ -5,7 +5,7 @@ priv struct EvidenceSummary {
     state: str = "unknown", pending: i64 = 0, failed: i64 = 0, unresolved: i64 = 0,
     strict: bool = false, behind: bool = false, approval: bool = false, conversations: bool = false,
     missing: i64 = 0, acceptable: bool = false, restrictions: Vec<str> = [],
-    condition: str = "", feedback: str = "", retry: i64 = 0, truncated: bool = false, actionable: i64 = 0, detail: str = "", first: i64 = 0, classes: Vec<str> = []
+    condition: str = "", feedback: str = "", retry: i64 = 0, truncated: bool = false, actionable: i64 = 0, detail: str = "", first: i64 = 0, exhausted: str = "", classes: Vec<str> = []
 }
 @derive(std.Json)
 priv struct Finding { threadId: str = "", nativeId: str, objectType: str, sourceRevision: str, id: str, category: str, source: str, path: str, excerpt: str, truncated: bool, fullDigest: str, failure: str }
@@ -24,7 +24,41 @@ priv struct Assessment {
 }
 
 @derive(std.Json)
-priv struct FailureClass { category: str, source: str, path: str }
+priv struct FailureClass { category: str, source: str, path: str, identity: str, diagnostic: str }
+
+// Keep digits in names (test_1 and test_2 may be independent failures).
+// Mask only volatile fields in diagnostics, never the evidence sent for review.
+priv fn diagnostic(text: str) -> str {
+    let result = ""
+    let previous = ""
+    for part in std.text.split_whitespace(text) {
+        let token = std.text.ascii_lower_str(part)
+        let start: u64 = 0
+        let date = token.len() >= 10 && token.byte(4) == 45 && token.byte(7) == 45
+        let clock = token.len() >= 8 && token.byte(2) == 58 && token.byte(5) == 58
+        let i: u64 = 0
+        while i < token.len() {
+            let b = token.byte(i)
+            if b < 48 || b > 57 { i += 1; continue }
+            let end = i
+            while end < token.len() && token.byte(end) >= 48 && token.byte(end) <= 57 { end += 1 }
+            let prefix = if i <= 16 { token[0..i].clone() } else { "" }
+            let location = i > 0 && token.byte(i-1) == 58 || (i >= 2 && token.byte(i-2) == 35 && token.byte(i-1) == 108)
+            let run = i >= 6 && token.byte(i-6) == 47 && token[i-6..i] == "/runs/"
+            if date || clock || location || run || one_of(prefix,"run= run_id= run-id= run- run# line= timestamp=") ||
+                ((i == 0 || prefix == "#") && one_of(previous,"run run: run_id run_id: run-id run-id: line line: column column: timestamp timestamp:")) {
+                result.push(part[start..i])
+                result.push("#")
+                start = end
+            }
+            i = end
+        }
+        result.push(part[start..part.len()])
+        result.push(" ")
+        previous = token.clone()
+    }
+    digest(result)
+}
 
 priv fn candidate_finding(node: Record, category: str, source: str, mut e: Assessment, path: str, body: str) fails { Problem } {
     let text = strip_controls(body).trim()
@@ -35,22 +69,12 @@ priv fn candidate_finding(node: Record, category: str, source: str, mut e: Asses
         end = 16384
         while text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
     }
-    let normalized = source.clone()
+    let identity = if node.thread.is_empty() { node.id.clone() } else { node.thread.clone() }
     if one_of(category,"check status") {
-        let start: u64 = 0
-        let lower = std.text.ascii_lower_str(source)
-        normalized = ""
-        for i in 0..source.len() {
-            let b = source.byte(i)
-            if b == 58 && start == 0 { normalized.push(source[0..i+1]); start = i+1 }
-            if start > 0 && b >= 48 && b <= 57 {
-                normalized.push(lower[start..i])
-                start = i+1
-            }
-        }
-        normalized.push(lower[start..source.len()])
+        identity = ""
+        if node.checkSuite is .Some(suite) && suite.workflowRun is .Some(run) { identity = run.workflow.id.clone() }
     }
-    let failure = digest(std.json.encode(FailureClass { category: category.clone(), source: normalized.clone(), path: path.clone() }))
+    let failure = digest(std.json.encode(FailureClass { category: category.clone(), source: source.clone(), path: path.clone(), identity, diagnostic: diagnostic(text) }))
     let instance = if category == "check" { std.json.encode(node.checkSuite) } else { std.json.encode(node.commit) }
     let revision = digest("${node.id}:$category:$source:${node.updatedAt}:${node.lastEditedAt}:${node.state}:$instance:${digest(body)}")
     let record = Finding { nativeId: node.id.clone(), threadId: node.thread.clone(), sourceRevision: revision, objectType: node.kind.clone(), id: "", category: category.clone(), source: source.clone(), path: path.clone(), excerpt: text[0..end].clone(),
@@ -186,6 +210,7 @@ priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit
             for failure in failures { text.push(failure) }
         }
         e.facts.push(digest(text))
+        if strip_controls(text).trim().is_empty() { text = "Failed without diagnostics" }
         candidate_finding(node,current.kind,"$source:${node.context}",mut e,"",text)?
     }
 }

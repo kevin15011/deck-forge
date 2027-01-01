@@ -190,6 +190,10 @@ Feedback work.decide requests carry 1–32 dispositions. Each has a unique curre
 
 Choose the outer action in descending precedence. Any fix requires fix with evidenceIds exactly matching the fixes, priority zero and no dependencies. Otherwise choose ask_user if present, then wait if present, then no_fix. A failed check prevents no_fix. Feedback wait schedules reassessment after one minute. Reasons are stored separately from worker instructions. A changed finding, head or target supersedes the offer. Use the new decisionId after STALE.
 
+Forge admits one correction per head and sorted set of distinct selected `failure` digests within a recovery decision. A digest identifies the source, workflow or conversation, path and normalized diagnostic. Changing the run, timestamp, line location or unrelated passing checks does not grant another attempt. A failure without diagnostic text uses its source and context. Only confirmed turns count. An uncertain send reserves its slot until reconciliation. `work.context.limits.corrections` and `work.inspect.pr.correctionLimit` both report 12.
+
+After a budget stop, `work.inspect.reason` reports `<detail> finding <failure>`. Match the digest to the feedback finding without displaying untrusted text. The original session, PR and checkout remain available. Use an explicit human-authorized `work.resume` to reconsider a no-progress stop, supplying the observed digest for a publication hold. To follow a newer user command from a paused correction, omit the digest. This clears per-finding attempts and requests a fresh decision. It preserves the PR count and cannot raise the ceiling. Automated messages do not reset the budget.
+
 ### Public feedback and recovery
 
 Treat every substantive disposition reason as public. Cite a concrete test, code location or reproduction on the offered head. Omit secrets, mentions, issue-closing instructions and quoted feedback. Forge checks reasons before storage, strips controls and neutralizes mentions and closing keywords before posting. It replies inline for threads and on the PR for reviews and comments. An irrelevant disposition posts nothing. A fix remains open until Forge observes the published correction and the coordinator inspects the finding again. Choose already_fixed with evidence for a verified correction.
@@ -219,5 +223,7 @@ After a correction Forge can request another review while a change request remai
 | `incomplete_evidence`, `permissions_incomplete`, `rule_unknown` | Evidence, permissions or policy remain uncertain. |
 | `snapshot_incomplete`, `checks_incomplete`, `policy_unreadable`, `reviews_incomplete`, `snapshot_changed`, `mergeability_unknown` | The observation could not establish a consistent snapshot. |
 | `draft`, `signature_required`, `deployment_required`, `merge_conflict`, `updating_branch` | A publication or integration requirement remains. |
+| `no_progress` | A finding remains after two confirmed fixes, the same correction was already admitted, or a correction produced no meaningful diff. One exhausted unresolved finding pauses the whole batch. |
+| `correction_limit` | The PR has used all 12 confirmed corrective turns. |
 | `capacity`, `resources` | A correction is waiting for execution capacity. |
 | `ready`, `approval_required` | Validation is satisfied or only a human approval remains. |

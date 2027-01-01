@@ -66,7 +66,7 @@ priv fn migrate_nine(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Prob
     let _ = db.exec(WORKFLOW_TABLE)?
     let _ = db.exec(PENDING_TABLE)?
     let _ = db.exec("INSERT INTO workflow SELECT * FROM old_workflow; INSERT INTO pending SELECT * FROM old_pending")?
-    let _ = db.exec(DELIVERY_TABLE.replace("BETWEEN 0 AND 3","BETWEEN 0 AND 12").replace("last_classes TEXT","settling_until INTEGER, unresolved_deadline INTEGER, progress_digest TEXT NOT NULL DEFAULT '', last_progress_at INTEGER, last_classes TEXT"))?
+    let _ = db.exec(DELIVERY_TABLE.replace("BETWEEN 0 AND 3","BETWEEN 0 AND $CORRECTION_LIMIT").replace("last_classes TEXT","settling_until INTEGER, unresolved_deadline INTEGER, progress_digest TEXT NOT NULL DEFAULT '', last_progress_at INTEGER, last_classes TEXT"))?
     let _ = db.exec("INSERT INTO delivery(work_id,session_host,production_config,production_issue,accepted_digest,hook_digest,push_rejections,observed_digest,target_oid,candidate_oid,published_oid,marker,pr_id,pr_number,pr_state,pr_head,pr_target,observed,sources,empty_reads,evidence_digest,evidence_summary,review_due,notified,findings,fix_digest,fix_proposal,fix_analysis_key,fix_failures,corrections,last_classes) SELECT * FROM old_delivery")?
     let _ = db.exec("DROP TABLE old_pending; DROP TABLE old_workflow; DROP TABLE old_delivery; DROP TABLE old_issues; DROP TABLE old_automation")?
     // A PR binding is evidence for later verification, never a synthesized claim.

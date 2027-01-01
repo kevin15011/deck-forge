@@ -127,7 +127,7 @@ priv fn project_work(mut db: bsqlite.Database, opts: Options, project: str, curr
             }
             let key = if item.decisionKind == "feedback" { "untrustedFeedback" } else if integer(v[12])? == 1 { "untrustedIssue" } else { "untrustedTask" }
             let count = if v[11] is .Int(n) { n } else { 0 }
-            return "{\"item\":${std.json.encode(item)},\"knownWork\":${std.json.encode(known)},\"limits\":{\"decisionBytes\":24576,\"corrections\":3,\"used\":$count},\"$key\":${field(v[10])?}}"
+            return "{\"item\":${std.json.encode(item)},\"knownWork\":${std.json.encode(known)},\"limits\":{\"decisionBytes\":24576,\"corrections\":$CORRECTION_LIMIT,\"used\":$count},\"$key\":${field(v[10])?}}"
         }
         items.push(move item)
     }

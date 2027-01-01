@@ -208,6 +208,10 @@ priv fn resume_work(mut ch: Channel, flow: Flow, job: Job) -> str needs { std.os
     if job.state != "attention" || !job.uncertain.is_empty() { fail wire_error("STALE") }
     if one_of(job.previous,"publishing monitoring ready fix_queued") {
         if job.reason == "review_mention" { fail wire_error("APPROVAL_REQUIRED") }
+        // With no publication decision, resume can only follow a newer session command.
+        if job.previous == "fix_queued" && flow.opts.observed.is_empty() && one_of(job.reason,"no_progress session_changed") {
+            return observe_session(mut ch,flow,job,true)?
+        }
         if job.previous == "publishing" && flow.opts.observed.is_empty() && one_of(job.reason,"dirty_checkout no_commit empty_diff session_changed") {
             let d = load_delivery(flow,job.id)?
             if !d.kind.is_empty() || !d.published.is_empty() { fail wire_error("STALE") }

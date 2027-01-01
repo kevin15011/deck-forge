@@ -651,9 +651,18 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         observe("fixing", check="SUCCESS", review="COMMENTED", body="incorrect result")
         return
 
-    for index in range(4):
-        name = ["build", "lint", "test", "format"][index] if case == "evidence-budget" else "build"
-        failure = dict(check="FAILURE", name=name, text="assertion failed")
+    for index in range(13):
+        test = f"test_case_{index}" if case == "evidence-budget" else "test_guard"
+        failure = dict(check="FAILURE", name="build",
+                       text=f"run {100+index} 2026-12-01T10:11:{10+index}Z {test} failed at a.py:{42+index}:7")
+        if case == "evidence-settled":
+            failure.pop("text")
+        if case == "evidence-repeat" and index == 1:
+            failure["other"] = "FAILURE"
+        if case == "evidence-repeat" and index == 2:
+            w.peer.close()
+            w.peer = w.connect()
+            failure["extra"] = True
         observe("monitoring", **failure)
         if case == "evidence-decision":
             pending, = w.pending()["items"]
@@ -685,6 +694,14 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             assert w.state() == [("attention", 0)] and rows(f, "select reason from work_items") == [("no_progress",)]
             assert rows(f, "select corrections from delivery") == [(1,)]
             assert w.deck.calls.count("session.send") == 2
+            info = github.ok(w.peer.call("work.inspect", workId=work))
+            assert info["pr"]["detail"] == "no_progress" and w.deck.feedback[0]["failure"] in info["reason"]
+            if case == "evidence-settled":
+                w.step(op="work.resume", workId=work, expectedState="attention")
+                observe("monitoring", **failure)
+                observe("fix_queued", **failure)
+                _, resumed = observe("fixing", **failure)
+                assert resumed["correctionCount"] == 2
             return
         if case == "evidence-host":
             w.step(lose="session.send")
@@ -705,19 +722,35 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             w.deck.data["queued"].append("user")
         if case == "evidence-head":
             target.write_text((home / "base").read_text())
-        if case in ("evidence-user", "evidence-head") or index == 3 or (case == "evidence-repeat" and index == 2):
+        if case in ("evidence-user", "evidence-head") or index == 12 or (case == "evidence-repeat" and index == 2):
             _, pr = observe("attention", **failure)
             assert len(w.deck.data["turns"]) == index + 1 and pr["correctionCount"] == index
+            if case == "evidence-user":
+                w.deck.data.update(last="user", queued=[], stopped=False, phase="running")
+                w.step(op="work.resume", workId=work, expectedState="attention")
+                assert w.state() == [("fixing", 1)] and len(w.deck.data["turns"]) == 1
+            if case in ("evidence-repeat", "evidence-budget"):
+                assert pr["detail"] == ("no_progress" if index == 2 else "correction_limit"), pr
+                info = github.ok(w.peer.call("work.inspect", workId=work))
+                assert info["reason"] == f'{pr["detail"]} finding {w.deck.feedback[0]["failure"]}', info
+                assert path.exists() and info["session"]["stopped"]
+                if case == "evidence-repeat":
+                    w.step(op="work.resume", workId=work, expectedState="attention", observedDigest=info["observedDigest"])
+                    observe("monitoring", **failure)
+                    observe("fix_queued", **failure)
+                    _, resumed = observe("fixing", **failure)
+                    assert resumed["correctionCount"] == 3 and len(w.deck.data["sessions"]) == 1
             return
-        if case == "evidence-fix":
+        lost = case == "evidence-fix" or (case == "evidence-budget" and index == 11)
+        if lost:
             assert w.step(lose="session.send") is None
-            assert w.state() == [("fix_queued", 1)] and rows(f,"select corrections from delivery") == [(0,)]
+            assert w.state() == [("fix_queued", 1)] and rows(f,"select corrections from delivery") == [(index,)]
         _, pr = observe("fixing", **failure)
         assert pr["correctionCount"] == index + 1
         assert w.deck.calls.count("session.send") == index + 2
-        if case == "evidence-fix":
+        if lost:
             assert "operation.get" in w.deck.calls
-        observe("fixing", extra=True, **failure)
+        observe("fixing", **dict(failure, extra=not failure.get("other")))
         assert len(w.deck.data["turns"]) == index + 2
         if case == "evidence-close":
             update_pr(state="CLOSED")
@@ -726,16 +759,20 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             observe("closed", **failure)
             assert (home / "pushes").read_text() == "1"
             return
-        if case == "evidence-replay":
+        if case in ("evidence-replay", "evidence-drift"):
             # Simulate a stale scheduling decision after an admitted command.
             # Reordered observations and unrelated successes cannot buy a new turn.
             w.deck.data.update(stopped=True, phase="completed")
             w.change("update workflow set stopped=1")
             w.change("update work_items set state='monitoring',reserved=0")
             decisions = len(w.decided)
+            if case == "evidence-drift":
+                failure["text"] = "run 999 2026-12-01T10:12:30Z test_guard failed at a.py:80:2"
+                observe("monitoring", extra=True, **failure)
             observe("fix_queued", extra=True, **failure)
-            observe("attention", extra=True, **failure)
-            assert len(w.decided) == decisions
+            _, stopped = observe("attention", extra=True, **failure)
+            assert stopped["detail"] == "no_progress"
+            assert len(w.decided) == decisions + int(case == "evidence-drift")
             assert w.deck.calls.count("session.send") == 2 and len(w.deck.data["turns"]) == 2
             assert rows(f, "select corrections from delivery") == [(1,)]
             return

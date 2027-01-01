@@ -1,5 +1,13 @@
 namespace deck_forge
 
+priv const CORRECTION_LIMIT: i64 = 12
+
+// Only an explicit recovery starts a new admission epoch on the same head.
+// Historical charges and receipts remain intact, including the PR ceiling.
+priv fn restart_corrections(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE delivery SET last_classes='[]',progress_digest=CAST(corrections AS TEXT),fix_digest='',fix_proposal='',findings='',evidence_digest='' WHERE work_id=? AND corrections>0",[value(id)])?
+}
+
 priv fn feedback_input(data: Feedback) -> str fails { Problem } {
     let input = "{\"untrustedFeedback\":${std.json.encode(data)}}"
     if secret(input) { fail refused("secret_detected") }
@@ -65,31 +73,36 @@ priv fn queue_correction(mut d: Delivery, data: Feedback, p: Proposal) {
     d.next = "fix_queued"
     d.summary.state = "actionable"
     d.summary.detail = if d.summary.failed > 0 { "ci_failure" } else { "automated_review" }
-    let ids = p.evidenceIds.clone()
-    ids.sort()
-    d.fix = digest("${data.head}:${std.json.encode(ids)}")
     for item in data.findings {
-        if ids.contains(item.id) {
+        if p.evidenceIds.contains(item.id) {
             d.summary.actionable += 1
             if !d.summary.classes.contains(item.failure) { d.summary.classes.push(item.failure.clone()) }
         }
     }
     d.summary.classes.sort()
+    d.fix = digest("${data.head}:${d.recovery}:${std.json.encode(d.summary.classes)}")
+}
+
+priv fn exhausted(d: Delivery, finding: str) -> bool {
+    let count: i64 = 0
+    for previous in d.classes { if previous == finding { count += 1 } }
+    count >= 2
 }
 
 priv fn correction_limit(d: Delivery) -> str {
-    if d.corrections >= 3 { return "correction_limit" }
-    for item in d.summary.classes {
-        let count: i64 = 0
-        for previous in d.classes { if item == previous { count += 1 } }
-        if count >= 2 { return "repeated_failure" }
-    }
+    if !d.summary.exhausted.is_empty() { return "no_progress" }
+    if d.corrections >= CORRECTION_LIMIT { return "correction_limit" }
     ""
 }
 
 priv fn send_correction(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery, mut data: Feedback, p: Proposal) needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let limit = correction_limit(d)
-    if !limit.is_empty() { fail refused(limit) }
+    if !limit.is_empty() {
+        d.next = "attention"
+        d.summary.detail = limit.clone()
+        finish_step(flow,job,d,"evaluated")?
+        return
+    }
     let key = "turn:${job.id}:fix:${d.fix}"
     let session = session_of(job)?
     let selected: Vec<Finding> = []

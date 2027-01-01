@@ -275,7 +275,15 @@ priv fn serve_local(mut db: bsqlite.Database, opts: Options, common: str, observ
                 let deferred = db.query_params("SELECT w.reason FROM workflow f JOIN work_items w ON w.id=f.work_id WHERE w.id=? AND (f.deferrals>0 OR f.git_reads>0 OR w.state='attention')", [value(item.id)])?
                 if !deferred.is_empty() {
                     reason = ",\"reason\":"
-                    reason.push(std.json.encode(field(deferred.rows[0].vals[0])?))
+                    let message = field(deferred.rows[0].vals[0])?
+                    if one_of(message,"no_progress correction_limit") {
+                        let d = delivery_status(mut db,item.id)?
+                        if !d.summary.classes.is_empty() {
+                            let finding = if d.summary.exhausted.is_empty() { d.summary.classes[0].clone() } else { d.summary.exhausted.clone() }
+                            message.push(" finding $finding")
+                        }
+                    }
+                    reason.push(std.json.encode(message))
                 }
             }
             let rows = db.query_params("SELECT a.receipt,f.command,w.state,f.stopped FROM workflow f JOIN work_items w ON w.id=f.work_id JOIN attempts a ON a.work_id=f.work_id AND a.kind='session.create' AND a.outcome='confirmed' WHERE w.id=?", [value(item.id)])?
