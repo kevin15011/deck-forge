@@ -151,16 +151,14 @@ priv fn acquire(flow: Flow, job: Job, until: u64, cap: str) -> str needs { std.o
         if owned {
             let prior: Claim = std.json.decode(field(v[2])?) catch { std.json.Bad { .. } => return "claim_lost", _ => ? }
             // A target advance does not surrender the original reservation.
-            // Slice 6 will verify ancestry before checkout/publication.
-            let moved = prior.base != claim.base
             claim.base = prior.base.clone()
             if field(v[9])? != "confirmed" || field(v[3])? != "201" || field(v[4])? != "confirmed" ||
                 field(v[10])? != prior.base || field(v[11])? != prior.ref || field(v[12])? != prior.label ||
                 field(v[13])? != prior.approval || e.tip != prior.base || std.json.encode(claim) != field(v[2])? { return "claim_lost" }
-            if moved { return "deferred" }
         }
         if checked != target.base || state == "marked" {
             claim_policy(flow,job,target)?
+            if owned && claim.base != target.base { ancestry(flow.common,claim.base,target.base,until)? }
             checked = target.base.clone()
         }
         if !owned {
@@ -211,7 +209,9 @@ priv fn suspend_claim(flow: Flow, job: Job, reason: str) needs { std.os.Libc, st
         defer bsqlite.Database.close(move db)
         authorize(mut db,flow,job)?
         let _ = db.exec("BEGIN")?
-        let _ = db.exec_params("DELETE FROM pending WHERE work_id=?",[value(job.id)])?
+        if !one_of(reason,"incomplete_evidence legacy_id budget_exhausted deferred capacity dependencies claim_pending") {
+            let _ = db.exec_params("DELETE FROM pending WHERE work_id=?",[value(job.id)])?
+        }
         if reason == "claim_outcome_unknown" {
             let _ = db.exec_params("UPDATE attempts SET outcome='unknown' WHERE work_id=? AND kind='github.claim.create' AND outcome='intent'",[value(job.id)])?
             let _ = db.exec_params("UPDATE issues SET claim_state='unknown' WHERE work_id=? AND claim_state='pending'",[value(job.id)])?
@@ -219,7 +219,8 @@ priv fn suspend_claim(flow: Flow, job: Job, reason: str) needs { std.os.Libc, st
         if one_of(reason,"claim_lost assignment_changed label_missing label_removed not_open") {
             let _ = db.exec_params("UPDATE issues SET revocation_reason=?,revoked_at=? WHERE work_id=? AND ownership='confirmed'",[value(reason),.Int(std.sys.Clock.wall().ns),value(job.id)])?
         }
-        defer_work(mut db,job,reason)?
+        if reason == "history_changed" { advance(mut db,job.id,.Attention,reason)? }
+        else { defer_work(mut db,job,reason)? }
         let _ = db.exec("COMMIT")?
     })?
 }

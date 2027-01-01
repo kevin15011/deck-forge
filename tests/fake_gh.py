@@ -12,6 +12,8 @@ assert os.environ["GH_PROMPT_DISABLED"] == "1"
 store = home / "shared"
 if store.exists():
     mode = (home / "mode").read_text()
+    if mode == "offline":
+        sys.exit(1)
     ref, label_file, started = (store / name for name in ("ref", "label", "started"))
     if "--method" in sys.argv:
         assert sys.argv[1] == "api" and sys.argv[3:5] == ["--hostname", "github.com"]

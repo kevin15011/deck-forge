@@ -491,7 +491,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
                     }
                     let end = if flow.opts.until > now+11_000_000_000 { now+10_000_000_000 } else { flow.opts.until-1_000_000_000 }
                     let reason = acquire(flow,job,end,ch.cap) catch {
-                        Problem { message, .. } => if one_of(message,"incomplete_evidence legacy_id repository_changed owner_changed label_changed existing_worktree existing_branch claim_lost") { message.clone() } else { "incomplete_evidence" },
+                        Problem { message, .. } => if one_of(message,"incomplete_evidence legacy_id repository_changed owner_changed label_changed existing_worktree existing_branch claim_lost history_changed") { message.clone() } else { "incomplete_evidence" },
                         _ => ?,
                     }
                     claims.insert(job.id.clone(),reason.clone())

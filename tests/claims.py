@@ -131,6 +131,34 @@ def generation(store, mode):
         assert not drive(f, "removed")[1] and not (store / "started").exists()
 
 
+def transient(store):
+    f = candidate(store, "a")
+    item, = drive(f)[1]
+    (store / "a/mode").write_text("offline")
+    result, offers = drive(f, "outage")
+    assert [o["decisionId"] for o in offers] == [item["decisionId"]], (result, offers)
+    peer = start(f)
+    ok(peer.call("work.decide", workId=item["workId"], decisionId=item["decisionId"], action="start",
+                 summary="fixture", instructions=["implement"], acceptance=["test"], priority=2,
+                 dependencies=[], likelyPaths=[], evidenceIds=["I_1"]))
+    peer.close()
+
+
+def moved(store, rewrite):
+    f = candidate(store, "a")
+    assert drive(f)[1]
+    base = (store / "ref").read_text()
+    tree = f.git("rev-parse", "HEAD^{tree}").decode().strip()
+    new = f.git("commit-tree", tree, "-m", "move", *([] if rewrite else ["-p", base])).decode().strip()
+    (store / "a/base").write_text(new)
+    result, offers = drive(f, "advance")
+    if rewrite:
+        assert not offers and rows(f, "select state from work_items") == [("attention",)], result
+    else:
+        assert offers and not result["actions"], result
+    assert rows(f, "select claim_base from issues") == [(base,)]
+
+
 def planned(store):
     (store / "label").write_text("custom")
     f = candidate(store, "a")
@@ -148,8 +176,10 @@ def planned(store):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
+        transient(Path(directory))
+    with tempfile.TemporaryDirectory() as directory:
         planned(Path(directory))
-    for case, modes in [(race, ("claim", "colleague")),
+    for case, modes in [(moved, (False, True)), (race, ("claim", "colleague")),
                         (interruption, ("before-label", "after-label", "before-ref", "after-ref", "before-add", "after-add", "marked")),
                         (failure, ("lost", "other-422", "reject", "withdraw", "unapprove", "move")),
                         (generation, ("remove", "replace", "switch", "tip", "restore", "host", "receipt", "approval"))]:
