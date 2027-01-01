@@ -80,6 +80,8 @@ elif "ForgePage(" in query:
                 node["author"].update(login="stranger", id="U_stranger")
     if "page:reviews(" in query:
         for node in nodes:
+            if spec.get("reposted"):
+                node["id"] += head
             if spec.get("human"):
                 node["author"]["login"] = "a"
             node.update(kind="PullRequestReview", authorCanPushToRepository=spec.get("push", False),
@@ -101,6 +103,8 @@ elif "ForgePage(" in query:
             items = [dict(id=f"RC_{parent}_{i}", kind="PullRequestReviewComment", body=f"note {i}",
                           author=dict(kind="Bot", id="BOT_1"), editor=None, lastEditedAt=None,
                           updatedAt="now", commit=dict(oid=head)) for i in range(count)]
+            if spec.get("unverified"):
+                items = [dict(items[0], author=dict(kind="User", login="stranger", id="U_stranger"))]
             if spec.get("public"):
                 items = items[:1]
                 if spec.get("discussion"):
@@ -124,7 +128,7 @@ elif "ForgePage(" in query:
             notes = spec.get("notes", []) if parent == "CR_1" else []
             if spec.get("runs"):
                 notes = [("FAILURE", f"failure {i}") for i in range(21 if parent == "CR_1" else 1)]
-            items = [dict(path="a", message=message, title=None, annotationLevel=level) for level, message in notes]
+            items = [dict(path=spec.get("annotationPath", "a"), message=message, title=None, annotationLevel=level) for level, message in notes]
         chunk = items[start:start+limit]
         cursor = str(start+limit) if start+limit < len(items) else None
         fault = spec.get("fault")
@@ -149,3 +153,19 @@ elif "ForgePage(" in query:
         data["node"]["page"] = page(nodes)
     if key.startswith("TH_busy") or (key.startswith("CR_") and spec.get("runs")):
         data["node"]["page"] = children(key, int(after or 0))
+    def step_page(start, limit):
+        items = []
+        if spec.get("failedStep"):
+            items = [dict(name="successful setup", conclusion="SUCCESS") for _ in range(20)]
+            items.append(dict(name=spec["failedStep"], conclusion="FAILURE"))
+        return page(items[start:start+limit], len(items), str(start+limit) if start+limit < len(items) else None)
+
+    steps = re.search(r"steps\(first:(\d+)", query)
+    if steps:
+        assert "name" in query and "conclusion" in query
+        if "page:steps(" in query:
+            data["node"]["page"] = step_page(int(after or 0), int(steps[1]))
+        else:
+            for item in nodes:
+                if item["kind"] == "CheckRun":
+                    item["steps"] = step_page(0, int(steps[1]))

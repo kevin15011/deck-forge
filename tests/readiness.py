@@ -43,6 +43,11 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         if expected == "fix_queued" and pending:
             w.decide(correction(pending[0]))
             result = {"actions": []}
+        elif case == "evidence-steps" and expected == "fixing" and w.state() == [("fix_queued", 0)]:
+            sent = []
+            result = w.step(hook=lambda name, args: sent.append(args["instructions"]) if name == "session.send" else None)
+            for text in (w.deck.feedback[0]["excerpt"], sent[0]):
+                assert data["failedStep"] in text and "successful setup" not in text
         else:
             result = tick()
         info = github.ok(w.peer.call("work.inspect", workId=work))
@@ -287,6 +292,10 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         assert any("failure 20" in item["excerpt"] for item in w.deck.feedback)
         _, info = observe("monitoring", check="FAILURE", runs=1, fault="total")
         assert info["evidenceState"] == "incomplete" and not w.pending()["items"]
+        secret = "ghp_" + "SYNTHETIC"*4
+        observe("attention", check="FAILURE", failedStep=secret)
+        assert not w.pending()["items"]
+        assert all(secret.encode() not in p.read_bytes() for p in f.state.glob("forge.db*"))
         return
     if case == "evidence-trust":
         def actor(login):
@@ -636,6 +645,9 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         item, = w.pending()["items"]
         correction(item)
         assert w.deck.feedback[0]["source"] == "independent"
+        observe("monitoring", check="SUCCESS", classic=True, threads=2, unverified=True)
+        correction(w.pending()["items"][0])
+        assert len({item["failure"] for item in w.deck.feedback if item["source"] == "independent"}) == 2
         return
     if case == "evidence-review":
         _, pr = clean(check="SUCCESS")
@@ -655,6 +667,15 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         test = f"test_case_{index}" if case == "evidence-budget" else "test_guard"
         failure = dict(check="FAILURE", name="build",
                        text=f"run {100+index} 2026-12-01T10:11:{10+index}Z {test} failed at a.py:{42+index}:7")
+        if case == "evidence-steps":
+            failure = dict(check="FAILURE", workflow=True, annotationPath=".github",
+                           notes=[("FAILURE", "Process completed with exit code 101.")],
+                           failedStep="Run cargo test --locked" if index else "Run cargo check")
+        if case == "evidence-objection":
+            failure = dict(check="SUCCESS", review="COMMENTED", body="guard missing", reposted=True,
+                           tied=[("COMMENTED", "guard missing")])
+        if case == "evidence-drift":
+            failure["text"] += " lib.cs(14,2) 3 passed, 4 skipped in 1m 12s"
         if case == "evidence-settled":
             failure.pop("text")
         if case == "evidence-repeat" and index == 1:
@@ -722,15 +743,16 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             w.deck.data["queued"].append("user")
         if case == "evidence-head":
             target.write_text((home / "base").read_text())
-        if case in ("evidence-user", "evidence-head") or index == 12 or (case == "evidence-repeat" and index == 2):
+        if case in ("evidence-user", "evidence-head") or index == 12 or (
+                case in ("evidence-repeat", "evidence-objection") and index == 2) or (case == "evidence-steps" and index == 3):
             _, pr = observe("attention", **failure)
             assert len(w.deck.data["turns"]) == index + 1 and pr["correctionCount"] == index
             if case == "evidence-user":
                 w.deck.data.update(last="user", queued=[], stopped=False, phase="running")
                 w.step(op="work.resume", workId=work, expectedState="attention")
                 assert w.state() == [("fixing", 1)] and len(w.deck.data["turns"]) == 1
-            if case in ("evidence-repeat", "evidence-budget"):
-                assert pr["detail"] == ("no_progress" if index == 2 else "correction_limit"), pr
+            if case in ("evidence-repeat", "evidence-objection", "evidence-steps", "evidence-budget"):
+                assert pr["detail"] == ("correction_limit" if index == 12 else "no_progress"), pr
                 info = github.ok(w.peer.call("work.inspect", workId=work))
                 assert info["reason"] == f'{pr["detail"]} finding {w.deck.feedback[0]["failure"]}', info
                 assert path.exists() and info["session"]["stopped"]
@@ -767,7 +789,7 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             w.change("update work_items set state='monitoring',reserved=0")
             decisions = len(w.decided)
             if case == "evidence-drift":
-                failure["text"] = "run 999 2026-12-01T10:12:30Z test_guard failed at a.py:80:2"
+                failure["text"] = "run 999 2026-12-01T10:12:30Z test_guard failed at a.py:80:2 lib.cs(27,8) 13 passed, 2 skipped in 5.2s"
                 observe("monitoring", extra=True, **failure)
             observe("fix_queued", extra=True, **failure)
             _, stopped = observe("attention", extra=True, **failure)

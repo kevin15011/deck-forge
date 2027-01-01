@@ -26,13 +26,31 @@ priv struct Assessment {
 @derive(std.Json)
 priv struct FailureClass { category: str, source: str, path: str, identity: str, diagnostic: str }
 
+priv fn digit_end(token: str, start: u64) -> u64 {
+    let end = start
+    while end < token.len() && token.byte(end) >= 48 && token.byte(end) <= 57 { end += 1 }
+    end
+}
+
 // Keep digits in names (test_1 and test_2 may be independent failures).
 // Mask only volatile fields in diagnostics, never the evidence sent for review.
 priv fn diagnostic(text: str) -> str {
     let result = ""
-    let previous = ""
-    for part in std.text.split_whitespace(text) {
+    let parts = std.text.split_whitespace(text)
+    for index in 0..parts.len() {
+        let part = parts[index]
         let token = std.text.ascii_lower_str(part)
+        let previous = if index == 0 { "" } else { std.text.ascii_lower_str(parts[index-1]) }
+        let digits = digit_end(token,0)
+        if digits > 0 {
+            let unit = if digits < token.len() && token.byte(digits) == 46 { digit_end(token,digits+1) } else { digits }
+            if one_of(token[unit..token.len()],"ms s m") { continue }
+            if one_of(previous,"passed: skipped:") && (digits == token.len() || token[digits..token.len()] == ",") { continue }
+        }
+        if digits == token.len() && index+1 < parts.len() {
+            let next = std.text.ascii_lower_str(parts[index+1])
+            if one_of(next,"passed passed, passed; skipped skipped, skipped;") { continue }
+        }
         let start: u64 = 0
         let date = token.len() >= 10 && token.byte(4) == 45 && token.byte(7) == 45
         let clock = token.len() >= 8 && token.byte(2) == 58 && token.byte(5) == 58
@@ -40,10 +58,20 @@ priv fn diagnostic(text: str) -> str {
         while i < token.len() {
             let b = token.byte(i)
             if b < 48 || b > 57 { i += 1; continue }
-            let end = i
-            while end < token.len() && token.byte(end) >= 48 && token.byte(end) <= 57 { end += 1 }
+            let end = digit_end(token,i)
+            // Compiler diagnostics commonly spell a location as file(line,column).
+            if i > 0 && token.byte(i-1) == 40 && end < token.len() && token.byte(end) == 44 {
+                let column = digit_end(token,end+1)
+                if column > end+1 && column < token.len() && token.byte(column) == 41 {
+                    result.push(part[start..i])
+                    start = column
+                    i = column
+                    continue
+                }
+            }
             let prefix = if i <= 16 { token[0..i].clone() } else { "" }
-            let location = i > 0 && token.byte(i-1) == 58 || (i >= 2 && token.byte(i-2) == 35 && token.byte(i-1) == 108)
+            let location = (i > 0 && token.byte(i-1) == 58 && !one_of(prefix,"failed: failures:")) ||
+                (i >= 2 && token.byte(i-2) == 35 && token.byte(i-1) == 108)
             let run = i >= 6 && token.byte(i-6) == 47 && token[i-6..i] == "/runs/"
             if date || clock || location || run || one_of(prefix,"run= run_id= run-id= run- run# line= timestamp=") ||
                 ((i == 0 || prefix == "#") && one_of(previous,"run run: run_id run_id: run-id run-id: line line: column column: timestamp timestamp:")) {
@@ -55,7 +83,6 @@ priv fn diagnostic(text: str) -> str {
         }
         result.push(part[start..part.len()])
         result.push(" ")
-        previous = token.clone()
     }
     digest(result)
 }
@@ -69,10 +96,11 @@ priv fn candidate_finding(node: Record, category: str, source: str, mut e: Asses
         end = 16384
         while text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
     }
-    let identity = if node.thread.is_empty() { node.id.clone() } else { node.thread.clone() }
-    if one_of(category,"check status") {
-        identity = ""
-        if node.checkSuite is .Some(suite) && suite.workflowRun is .Some(run) { identity = run.workflow.id.clone() }
+    // Synthetic conversation prompts have identical bodies. Real messages
+    // keep their native IDs only in the revision and reply records.
+    let identity = if category == "thread" && source == "independent" { node.thread.clone() } else { "" }
+    if category == "check" && node.checkSuite is .Some(suite) && suite.workflowRun is .Some(run) {
+        identity = run.workflow.id.clone()
     }
     let failure = digest(std.json.encode(FailureClass { category: category.clone(), source: source.clone(), path: path.clone(), identity, diagnostic: diagnostic(text) }))
     let instance = if category == "check" { std.json.encode(node.checkSuite) } else { std.json.encode(node.commit) }
@@ -126,7 +154,8 @@ priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit
     if !oid(commit_data.oid) { fail incomplete() }
     let .Some(rollup) = commit_data.statusCheckRollup else { return }
     let annotations = Connection { owner: "CheckRun", name: "annotations", fields: "path message title annotationLevel" }
-    let fields = "kind:__typename ... on CheckRun{id ${nested_field(annotations)} context:name isRequired(pullRequestId:$$pr) status conclusion startedAt completedAt title summary text checkSuite{id workflowRun{id databaseId runAttempt workflow{id}} app{id databaseId} commit{oid}}} ... on StatusContext{id context isRequired(pullRequestId:$$pr) state createdAt updatedAt author:creator{kind:__typename ... on Node{id}} commit{oid} summary:description}"
+    let steps = Connection { owner: "CheckRun", name: "steps", fields: "name conclusion" }
+    let fields = "kind:__typename ... on CheckRun{id ${nested_field(annotations)} ${nested_field(steps,"steps")} context:name isRequired(pullRequestId:$$pr) status conclusion startedAt completedAt title summary text checkSuite{id workflowRun{id databaseId runAttempt workflow{id}} app{id databaseId} commit{oid}}} ... on StatusContext{id context isRequired(pullRequestId:$$pr) state createdAt updatedAt author:creator{kind:__typename ... on Node{id}} commit{oid} summary:description}"
     let list = records(flow,mut obs,rollup.id,Connection { owner: "StatusCheckRollup", name: "contexts", fields, pr: d.pr.clone() })?
     if is_test && !list.is_empty() {
         e.merge_checks = true
@@ -199,6 +228,13 @@ priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit
             let details = node.text ?? ""
             text = "$title\n$text\n$details"
             let failures: Vec<str> = []
+            if node.steps != "null" {
+                for step in records(flow,mut obs,node.id,steps,.Some(node.steps.clone()))? {
+                    if (step.conclusion ?? "") != "FAILURE" { continue }
+                    let line = "\nFailed step: ${step.name}"
+                    if !failures.contains(line) { failures.push(line) }
+                }
+            }
             for note in records(flow,mut obs,node.id,annotations,.Some(node.nested.clone()))? {
                 if !one_of(note.annotationLevel,"FAILURE WARNING NOTICE") { fail incomplete() }
                 if note.annotationLevel != "FAILURE" { continue }
@@ -489,4 +525,14 @@ priv fn reviews(flow: Flow, mut obs: Poll, d: Delivery, mut e: Assessment) needs
             }
         }
     }
+}
+
+test "progress preserves test identity and failure counts across reporting noise" {
+    assert diagnostic("test_1 failed at a.cs(3,2) 13 passed, 1 skipped in 120ms") ==
+        diagnostic("test_1 failed at a.cs(50,10) 4 passed, 0 skipped in 1m 12s")
+    assert diagnostic("test_1 5.2s") == diagnostic("test_1 120ms")
+    assert diagnostic("test_1") != diagnostic("test_2")
+    assert diagnostic("1 failed") != diagnostic("2 failed")
+    assert diagnostic("failed:1") != diagnostic("failed:2")
+    assert diagnostic("passed: 17 skipped: 9") == diagnostic("passed: 1 skipped: 4")
 }
