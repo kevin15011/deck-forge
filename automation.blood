@@ -81,7 +81,7 @@ priv struct ReleaseWork {
 }
 
 priv struct Automation {
-    restarts: Map<str,str> = Map.new<str,str>(), losses: Map<str,str> = Map.new<str,str>(),
+    restarts: Map<str,str> = Map.new<str,str>(), losses: Vec<CandidateLoss> = [],
     viewer: str = "", actor: str = "", approved: u64 = 0, assigned: u64 = 0, incomplete: bool = false,
     draft: Option<IssueDraft> = .None, decision: str = "", view: str = "",
     release: Option<ReleaseWork> = .None,
@@ -308,7 +308,7 @@ priv fn examine(path: str, c: Config, mut a: Automation, candidates: Vec<IssueRe
                 let evidence = Evidence { actor: a.actor.clone(), assigned: true, capture_loss: true }
                 reason = recheck_issue(c,a.env,end,item,mut evidence) catch { Problem { message, .. } => message.clone() }
                 if reason == "assignment_changed" && !evidence.last_event.is_empty() {
-                    a.losses.insert(old.work.clone(),evidence.last_event.clone())
+                    a.losses.push(CandidateLoss { work: old.work.clone(), reason: reason.clone(), boundary: evidence.last_event.clone() })
                 } else { reason = "incomplete_evidence" }
             }
         } else if !listed {
@@ -541,6 +541,9 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
                 return answer
             }
         }
+        if !opts.dry && a.reason.is_empty() {
+            for loss in a.losses { let _ = end_candidate(mut db,project,loss)? }
+        }
         let known = known_issues(mut db,c.repositoryId)?
         let records = registrations(common, opts.until)?
         let items = load_items(mut db)?
@@ -554,9 +557,6 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
             if entry.reason == "budget_exhausted" { deferred += 1 }
             else if !a.reason.is_empty() { entry.reason = a.reason.clone() }
             let source = "github:${digest(c.repositoryId)}:${digest(entry.issueId)}"
-            if !opts.dry && entry.reason == "assignment_changed" && known.remove(entry.issueId) is .Some(prior) {
-                let _ = end_candidate(mut db,project,prior.work,entry.reason,a.losses.get(prior.work) ?? "")?
-            }
             let generation: i64 = 0
             if one_of(entry.reason,"eligible claim_pending") {
                 if known.remove(entry.issueId) is .Some(old) {
@@ -571,7 +571,8 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
                     entry.reason = "existing_work"
                 }
                 if entry.reason != "existing_work" {
-                    let conflict = branch_conflict(mut db,common,c.repositoryId,entry.issueId,issue_branch(entry.number),generation,records,items,opts.until)?
+                    let issue = IssueRef { id: entry.issueId.clone(), number: entry.number }
+                    let conflict = branch_conflict(mut db,common,c.repositoryId,issue,generation,records,items,opts.until)?
                     if !conflict.is_empty() { entry.reason = conflict.clone() }
                 }
             }
