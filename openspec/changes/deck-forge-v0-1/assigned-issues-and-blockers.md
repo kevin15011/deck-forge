@@ -365,11 +365,13 @@ Preserve original operation receipts and payload digests. Normalize old configur
 | Existing work | Migration |
 |---|---|
 | Unplanned queued issue | Revalidate assignment and claim before offering |
-| Planned but unstarted issue | Revalidate assignment and acquire the claim before executing the stored plan |
-| Running work | Observe settlement. Require fresh eligibility and reconcilable ownership before further automatic effects |
-| Published work with a verified existing PR | Retain existing PR and publication receipts as ownership evidence. Revalidate assignment and establish the started label |
+| Planned, prepared or unstarted issue | Hold in `attention` with an upgrade explanation. Never execute the stored plan |
+| Running work | Observe settlement, then hold as above. Perform no further automatic effects |
+| Published work with a verified existing PR | Retain PR and publication receipts, then hold as above. Do not synthesize a claim or a started label |
 | Existing remote branch without reliable publication provenance | Hold for reconciliation |
 | Completed or detached work | Preserve existing records and associations |
+
+No release used schema 8, so there is no adoption path for its active issue work. Held work causes no GitHub writes and no periodic wake. It stays visible with a reason and accepts `work.release`. Its worktree, branch and PR remain untouched.
 
 Invalidate legacy pending offers and readiness evidence where their authorization or interpretation changed.
 
