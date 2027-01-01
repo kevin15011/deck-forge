@@ -62,7 +62,10 @@ def evidence(f, mode):
     before = (f.state / "forge.db").read_bytes()
     receipts = rows(f, "select * from rpc_receipts order by key")
     peer = start(f, True)
-    cases = dict(old_tie="claim_pending", old_reverse="claim_pending", reverse="ambiguous_history",
+    cases = dict(unassigned="not_assigned", other="not_assigned", several="claim_pending",
+                 paged="incomplete_evidence", duplicate_assignee="incomplete_evidence",
+                 removed="assignment_changed", switched="account_changed", started="started_elsewhere", ref="existing_branch",
+                 old_tie="claim_pending", old_reverse="claim_pending", reverse="ambiguous_history",
                  allowed="claim_pending", denied="claim_pending", deleted="claim_pending",
                  bot="claim_pending", tie="ambiguous_history", closed="not_open", long="claim_pending",
                  OPEN="associated_pr", CLOSED="associated_pr", MERGED="associated_pr",
@@ -74,6 +77,11 @@ def evidence(f, mode):
         result = ok(scan(peer, name, dry=True))
         assert result["actions"][0]["reason"] == reason, (name, result)
         assert result["queued"] == int(reason == "claim_pending") and result["started"] == 0
+        if name == "closed":
+            assert result["approved"] == result["assignedToViewer"] == 0
+        if name in ("other","unassigned","several","denied","paged","duplicate_assignee","started","ref"):
+            assert result["approved"] == 1 and result["assignedToViewer"] == int(name in ("several","denied","started","ref")), result
+            assert result["partial"] == (reason == "incomplete_evidence"), result
     for name, reason in dict(legacy="legacy_id", replaced="repository_changed", recreated="label_changed",
                              partial="incomplete_evidence", list_failed="incomplete_evidence",
                              auth="incomplete_evidence", bad="incomplete_evidence").items():
@@ -238,10 +246,17 @@ def personal(f):
     mode.write_text("proxy")
     ok(peer.call("enabled.set", **enable))
     first = ok(scan(peer, "first"))
-    assert first["approved"] == 1 and first["viewerLogin"] == "signed-in"
+    assert first["approved"] == first["assignedToViewer"] == 1 and first["viewerLogin"] == "signed-in"
     assert first["queued"] == 1 and first["actions"][0]["reason"] == "claim_pending"
     held = ok(scan(peer, "held", "reconcile"))
     assert held["started"] == 0 and held["actions"][0]["reason"] == "claim_pending"
+    assert rows(f, "select viewer_id from issues") == [("U_owner",)]
+    for scenario, reason in [("unassigned","assignment_changed"), ("different","account_changed")]:
+        mode.write_text(scenario)
+        changed = ok(scan(peer, scenario, "reconcile"))
+        assert changed["actions"][0]["reason"] == reason and changed["started"] == 0, changed
+        assert not ok(peer.call("work.list",view="pending"))["items"]
+    mode.write_text("proxy")
     assert not ok(peer.call("work.list",view="pending"))["items"]
     assert not rows(f, "select * from attempts")
     rows(f, "insert into rpc_receipts values ('work','p','w','work.create','saved')")

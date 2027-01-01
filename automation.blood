@@ -81,7 +81,7 @@ priv struct ReleaseWork {
 }
 
 priv struct Automation {
-    viewer: str = "",
+    viewer: str = "", actor: str = "", approved: u64 = 0, assigned: u64 = 0, incomplete: bool = false,
     draft: Option<IssueDraft> = .None, decision: str = "", view: str = "",
     release: Option<ReleaseWork> = .None,
     title: str = "", reconcile: bool = false, issue: str = "", number: i64 = 0, mentions: Vec<str> = [],
@@ -259,12 +259,12 @@ priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: st
 priv struct Action { issueId: str, number: i64, reason: str }
 
 // Read a short-lived projection. No database handle survives into gh.
-priv fn known_issues(path: str, repository: str) -> Set<str> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+priv fn known_issues(path: str, repository: str) -> Map<str,str> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
-    let ids = Set.new<str>()
-    for row in db.query_params("SELECT issue FROM issues WHERE repository=? AND issue IS NOT NULL", [value(repository)])?.rows {
-        let _ = ids.insert(field(row.vals[0])?)
+    let ids = Map.new<str,str>()
+    for row in db.query_params("SELECT issue,coalesce(viewer_id,'') FROM issues WHERE repository=? AND issue IS NOT NULL", [value(repository)])?.rows {
+        ids.insert(field(row.vals[0])?,field(row.vals[1])?)
     }
     ids
 }
@@ -284,18 +284,32 @@ priv fn examine(path: str, c: Config, mut a: Automation, candidates: Vec<IssueRe
         let item = candidates[(start+offset) % candidates.len()]
         let now = std.sync.wait_clock_ns()
         let reason = "budget_exhausted"
-        if known.contains(item.id) {
+        let previous = known.remove(item.id)
+        let listed = if item.assignees is .Some(users) {
+            assigned(users, a.actor) catch { Problem { message, .. } => { reason = message.clone(); false } }
+        } else { reason = "incomplete_evidence"; false }
+        if previous is .Some(actor) && !actor.is_empty() && actor != a.actor {
+            reason = "account_changed"
+        } else if !listed {
+            if reason == "budget_exhausted" {
+                reason = if previous is .Some(_) { "assignment_changed" } else { "not_assigned" }
+            }
+        } else if previous is .Some(_) {
+            a.assigned += 1
             reason = "existing_work"
         } else if until.saturating_sub(now) >= 5_000_000_000 {
             // Bound a single long timeline across all its pages.
             let end = if until-now < 10_000_000_000 { until } else { now+10_000_000_000 }
-            let evidence = Evidence {}
+            let evidence = Evidence { actor: a.actor.clone(), assigned: true }
             reason = recheck_issue(c, a.env, end, item, mut evidence) catch { Problem { message, .. } => message.clone() }
-            if one_of(reason, "repository_changed owner_changed label_changed") { a.reason = reason.clone() }
+            if !one_of(reason, "incomplete_evidence assignment_changed legacy_id not_open label_missing label_removed issue_changed") { a.assigned += 1 }
             // A final page cut short by the run deadline gets first chance next time.
             if reason == "incomplete_evidence" && std.sync.wait_clock_ns() >= until { reason = "budget_exhausted" }
             else { a.last = item.number }
         }
+        if one_of(reason, "repository_changed owner_changed label_changed account_changed") { a.reason = reason.clone() }
+        if !one_of(reason, "not_open label_missing label_removed issue_changed") { a.approved += 1 }
+        if one_of(reason, "incomplete_evidence legacy_id") { a.incomplete = true }
         actions.push(Action { issueId: item.id.clone(), number: item.number, reason })
     }
     actions
@@ -368,8 +382,11 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
         let saved = {
             let db = bsqlite.Database.open(path)?
             defer bsqlite.Database.close(move db)
-            let rows = db.query_params("SELECT work_id FROM issues WHERE repository=? AND issue=?", [value(c.repositoryId),value(item.id)])?
-            if rows.is_empty() { "" } else { field(rows.rows[0].vals[0])? }
+            let rows = db.query_params("SELECT work_id,coalesce(viewer_id,'') FROM issues WHERE repository=? AND issue=?", [value(c.repositoryId),value(item.id)])?
+            if rows.is_empty() { "" } else {
+                evidence.actor = field(rows.rows[0].vals[1])?
+                field(rows.rows[0].vals[0])?
+            }
         }
         if !saved.is_empty() {
             let d = {
@@ -392,6 +409,7 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
         bindings(c, a.env, until) catch { _ => fail wire_error("GITHUB_UNAVAILABLE") }
         let reason = recheck_issue(c, a.env, until, item, mut evidence) catch { _ => fail wire_error("GITHUB_UNAVAILABLE") }
         if reason != "review_mention" { fail wire_error("STALE") }
+        a.actor = evidence.actor.clone()
         a.mentions = evidence.mentions.clone()
         actions.push(Action { issueId: a.issue.clone(), number: a.number, reason: "eligible" })
     } else if opts.rpc == "run" {
@@ -500,7 +518,7 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
         }
         let records = registrations(common, opts.until)?
         let items = load_items(mut db)?
-        let approved = if a.reason.is_empty() { actions.len() } else { 0 }
+        let approved = if a.reason.is_empty() { a.approved } else { 0 }
         let queued: u64 = 0
         let deferred: u64 = 0
         let decisions: Vec<Action> = []
@@ -526,8 +544,8 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
                     let work = nonce()?
                     if opts.rpc == "issue.approve" { id = work.clone() }
                     enqueue(mut db, Request { id: work.clone(), project: project.clone(), source: source.clone() }, std.sys.Clock.wall().ns)?
-                    let _ = db.exec_params("INSERT INTO issues(repository,issue,number,work_id,revision,config) VALUES(?,?,?,?,?,?)", [value(c.repositoryId), value(entry.issueId),
-                        .Int(entry.number), value(work), .Int(a.expected), value(a.config)])?
+                    let _ = db.exec_params("INSERT INTO issues(repository,issue,number,work_id,revision,config,viewer_id) VALUES(?,?,?,?,?,?,?)", [value(c.repositoryId), value(entry.issueId),
+                        .Int(entry.number), value(work), .Int(a.expected), value(a.config), value(a.actor)])?
                     let _ = db.exec_params("INSERT INTO workflow(work_id,mentions) VALUES(?,?)", [value(work), value(std.json.encode(a.mentions))])?
                 }
             }
@@ -538,10 +556,11 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
             let _ = db.exec_params("UPDATE automation SET last_issue=? WHERE project=?", [.Int(a.last), value(project)])?
         }
         let examined = actions.len()-deferred
-        let partial = deferred > 0 || !a.reason.is_empty()
+        let partial = deferred > 0 || a.incomplete || !a.reason.is_empty()
+        let assigned_count = if a.reason.is_empty() { a.assigned } else { 0 }
         let reason = if a.reason.is_empty() { "" } else { ",\"reason\":${std.json.encode(a.reason)}" }
         let viewer = if a.viewer.is_empty() { "" } else { ",\"viewerLogin\":${std.json.encode(a.viewer)}" }
-        result = "{\"runId\":\"$id\",\"coalesced\":false,\"partial\":$partial,\"approved\":$approved,\"assignedToViewer\":0,\"examined\":$examined,\"queued\":$queued,\"started\":0,\"blocked\":${examined-queued},\"actions\":${std.json.encode(decisions)}$viewer$reason}"
+        result = "{\"runId\":\"$id\",\"coalesced\":false,\"partial\":$partial,\"approved\":$approved,\"assignedToViewer\":$assigned_count,\"examined\":$examined,\"queued\":$queued,\"started\":0,\"blocked\":${examined-queued},\"actions\":${std.json.encode(decisions)}$viewer$reason}"
     } else {
         let revision = a.expected + 1
         ensure_project(mut db, project)?

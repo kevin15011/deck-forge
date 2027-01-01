@@ -39,8 +39,9 @@ An ordinary Deck session can [create an issue](protocol-v2.md#creating-an-issue)
 with `issue.create` once the project's GitHub settings are saved, even with
 automation off. Inspect possible duplicates first. If the reply is lost,
 retry with the same request ID, title and body. Forge adds a hidden recovery
-marker and leaves the issue unlabelled. To approve it for automation, apply the
-management label and assign the issue to the signed-in account.
+marker and requests assignment to the signed-in GitHub account. If
+`assignedToViewer` is false, check the existing issue and assign it to yourself.
+Apply the approval label when the issue is ready.
 
 Start with `config.get`, save the approved repository, label and
 project settings with `config.set`, then preview `run` on a dry-run channel.
@@ -86,8 +87,8 @@ profile.** Schema 9 preserves settings and existing work while retiring
 approver, reviewer and check lists. Protocol 2 requires both peers to update.
 
 In this intermediate build, issue discovery records local candidates only.
-`claim_pending` holds planning and automatic publication until assignment
-and ownership can be verified. Admitted sessions remain under observation.
+`claim_pending` holds planning and automatic publication until exclusive
+ownership can be verified. Admitted sessions remain under observation.
 `validation_pending` holds PR readiness and feedback until validation
 and author permissions can be verified.
 

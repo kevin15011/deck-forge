@@ -16,7 +16,9 @@ if "--input" in sys.argv:
     if "createIssue(input:" in request["query"]:
         mode = (home / "mode").read_text()
         payload = request["variables"]["input"]
-        assert payload.keys() == {"repositoryId", "title", "body"} and payload["repositoryId"] == "R_repo"
+        assert payload.keys() == {"repositoryId", "title", "body", "assigneeIds"} and payload["repositoryId"] == "R_repo"
+        assert payload["assigneeIds"] == ["U_writer"]
+        assert "assignees(first:100)" in request["query"]
         assert request["query"].count("createIssue(") == 1
         with (home / "posts").open("a") as log:
             log.write("1")
@@ -35,7 +37,12 @@ if "--input" in sys.argv:
         node = dict(number=1, title=payload["title"], body=payload["body"], state="OPEN",
                     repository=dict(id="R_repo"), author=dict(id="U_writer"),
                     url="https://github.com/owner/repo/issues/1")
+        users = [] if mode in ("no-assignment", "assignment-error") else [dict(id="U_writer")]
+        node["assignees"] = dict(nodes=users, totalCount=len(users), pageInfo=dict(hasNextPage=False, endCursor=None))
         (home / "authored").write_text(json.dumps(node))
+        if mode == "assignment-error":
+            print(json.dumps(dict(data=dict(createIssue=dict(issue=node)), errors=[dict(type="FORBIDDEN")])))
+            sys.exit(1)
         if mode == "kill":
             os.kill(os.getppid(), signal.SIGKILL)
         if mode in ("kill", "lost"):
@@ -95,12 +102,29 @@ if published and (home / "checks").exists():
     published[0]["headRefOid"] = (home / "origin/refs/heads" / published[0]["headRefName"]).read_text().strip()
 if mode == "merged":
     published[0]["state"] = "MERGED"
+if "ForgeIssue" in query:
+    assert "viewer{id login}" in query and "assignees(first:100)" in query
+    viewer = "U_other" if mode == "different" or (mode == "switched" and "ForgeIssue(" in query) else "U_owner"
+    data["viewer"] = dict(id=viewer, login="signed-in")
+    users = [dict(id="U_owner")]
+    if mode == "other":
+        users = [dict(id="U_other")]
+    if mode == "unassigned" or (mode == "removed" and "ForgeIssue(" in query):
+        users = []
+    if mode == "several":
+        users.insert(0, dict(id="U_other"))
+    if mode == "duplicate_assignee":
+        users *= 2
+    if mode == "paged":
+        users.extend(dict(id=f"U_{i}") for i in range(99))
+    assignees = page(users, 101, "more") if mode == "paged" else page(users)
 if "ForgeDraft(" in query:
     data["viewer"] = dict(id="U_writer")
     other = dict(number=2, title="REPAIR parser", state="CLOSED", url="https://github.com/owner/repo/issues/2")
     repo.update(activeIssues=page([]), closedIssues=page([other] if mode == "duplicate" else []),
                 recent=page([dict(other, createdAt="2026-01-01T00:00:00Z")]), hasIssuesEnabled=mode != "disabled")
 elif "ForgeFindDraft(" in query:
+    assert "assignees(first:100)" in query
     assert fields["since"] == "2026-01-01T00:00:00Z" and "states:[OPEN,CLOSED]" in query
     if mode == "failed":
         sys.exit(1)
@@ -208,8 +232,6 @@ elif "ForgeBindings(" in query:
                     "SSL_CERT_FILE", "SSL_CERT_DIR"):
             assert os.environ[key] == "fixture-" + key
 elif "ForgeIssues(" in query:
-    assert "viewer{login}" in query
-    data["viewer"] = dict(login="signed-in")
     if mode == "partial":
         response["errors"] = [{"message": "SYNTHETIC_VALUE"}]
     if mode == "auth":
@@ -226,6 +248,8 @@ elif "ForgeIssues(" in query:
         repo["issues"] = page([])
     if mode == "progress":
         repo["issues"] = page([dict(id=f"I_{i}", number=i) for i in range(1, 8)])
+    for item in repo["issues"]["nodes"]:
+        item["assignees"] = assignees
     if mode == "legacy":
         repo["issues"]["nodes"][0]["id"] = "MDU6SXNzdWU1NjE0MTQwOTg="
 else:
@@ -285,6 +309,12 @@ else:
     repo["issue"] = dict(id=f"I_{n}", number=n, state="CLOSED" if mode == "closed" else "OPEN",
                          labels=page([label], 2 if mode == "truncated" else 1),
                          closedByPullRequestsReferences=page(prs), timelineItems=timeline)
+    assert "ref(qualifiedName:$ref)" in query and fields["ref"] == "refs/heads/" + fields["branch"]
+    assert "labels(first:100)" in query and "nodes{id name}" in query
+    repo["ref"] = dict(target=dict(oid="a"*40)) if mode == "ref" else None
+    repo["issue"]["assignees"] = assignees
+    if mode == "started":
+        repo["issue"]["labels"] = page([label, dict(id="LA_started", name="forge:started")])
     if published:
         repo["pullRequests"] = page(published)
         repo["issue"]["closedByPullRequestsReferences"] = page(published)

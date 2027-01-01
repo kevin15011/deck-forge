@@ -371,7 +371,7 @@ Invalidate legacy pending offers and readiness evidence where their authorizatio
 
 Reuse `run.actions`, `work.list`, `work.context` and `work.inspect`.
 
-Add bounded reasons including `not_assigned`, `started_elsewhere`, `existing_branch`, `claim_pending`, `claim_outcome_unknown`, `assignment_changed`, `claim_lost` and `claim_release_pending`.
+Add bounded reasons including `not_assigned`, `started_elsewhere`, `existing_branch`, `claim_pending`, `claim_outcome_unknown`, `assignment_changed`, `account_changed`, `claim_lost` and `claim_release_pending`.
 
 Return aggregate scan counts for approved issues and those assigned to the viewer. Include viewer login for presentation and `assignedToViewer` on issue-creation receipts.
 
