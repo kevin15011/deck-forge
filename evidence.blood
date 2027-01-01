@@ -13,6 +13,7 @@ priv struct Finding { threadId: str = "", nativeId: str, objectType: str, source
 priv struct Feedback { pr: str, head: str, target: str, paths: Vec<str> = [], findings: Vec<Finding> = [] }
 priv struct Assessment {
     history: Vec<ResponseEntry> = [], threads: Vec<Conversation> = [], responses: Vec<ResponseIntent> = [],
+    completed: Option<Run> = .None, hold_id: str = "", wait_detail: str = "",
     retry_runs: Vec<Run> = [], review_decision: str = "", requests: Vec<Collaborator> = [],
     summary: EvidenceSummary = EvidenceSummary {}, facts: Vec<str> = [], candidates: Vec<str> = [],
     observed: Vec<ObservedCheck> = [], requirements: Vec<Requirement> = [], apps: Vec<i64> = [],
@@ -418,11 +419,11 @@ priv fn reviews(flow: Flow, mut obs: Poll, d: Delivery, mut e: Assessment) needs
         let .Some(resolved) = thread.isResolved else { fail incomplete() }
         if !(thread.isOutdated is .Some(_)) || thread.path.is_empty() { fail incomplete() }
         if resolved {
-            let pending = false
+            let follow = false
             for entry in e.history {
-                if entry.intent.thread == thread.id && entry.receipt.is_empty() { pending = true }
+                if !entry.rejected && entry.intent.thread == thread.id && (entry.receipt.is_empty() || entry.intent.kind == "resolve") { follow = true }
             }
-            if !pending { continue }
+            if !follow { continue }
         }
         if !resolved && e.summary.conversations {
             e.summary.unresolved += 1
@@ -432,11 +433,6 @@ priv fn reviews(flow: Flow, mut obs: Poll, d: Delivery, mut e: Assessment) needs
     }
     for note in e.comments {
         if own_response(note,e) { continue }
-        let closed = false
-        for thread in e.threads {
-            if thread.id == note.thread && thread.resolved { closed = true }
-        }
-        if closed { continue }
         let .Some(author) = note.author else { continue }
         if (note.body ?? "").trim().is_empty() { continue }
         let trusted = trusted_message(flow,mut obs,note,author,mut e) catch {
@@ -444,12 +440,18 @@ priv fn reviews(flow: Flow, mut obs: Poll, d: Delivery, mut e: Assessment) needs
         }
         if !trusted { continue }
         for index in 0..e.threads.len() {
-            if e.threads[index].id == note.thread { e.threads[index].unverified -= 1 }
+            if e.threads[index].id != note.thread { continue }
+            e.threads[index].unverified -= 1
+            if !e.summary.conversations { e.threads[index].revisions.push(digest(std.json.encode(note))) }
         }
         require_node(note.id)?
         if note.updatedAt.is_empty() { fail incomplete() }
         let category = if note.kind == "IssueComment" { "comment" } else if note.thread.is_empty() { "review" } else { "thread" }
         candidate_finding(note,category,author.id,mut e,note.path,note.body ?? "")?
+    }
+    for index in 0..e.threads.len() {
+        e.threads[index].revisions.sort()
+        e.threads[index].fingerprint = digest(std.json.encode(e.threads[index].revisions))
     }
     for thread in e.threads {
         if thread.resolved || thread.unverified == 0 || !e.summary.conversations || e.permissions_incomplete { continue }

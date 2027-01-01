@@ -95,12 +95,29 @@ if store.exists():
             if mode == "after-add":
                 os.kill(os.getppid(), signal.SIGKILL)
         sys.exit()
+def mutation_result(operation):
+    result = json.loads((home / "checks").read_text()).get("result")
+    if not result:
+        return
+    (home / "attempted").open("a").write("1")
+    if result == "http":
+        print("HTTP/2.0 403 Forbidden\r\n\r\n{}")
+    elif result == "server":
+        print("HTTP/2.0 503 Unavailable\r\n\r\n{}")
+    else:
+        print("HTTP/2.0 200 OK\r\n")
+        print(json.dumps(dict(data={operation: None if result == "graphql" else {"clientMutationId":None}},
+                              errors=[dict(type="FORBIDDEN")])))
+    sys.exit(1)
+
 if "repos/owner/repo/actions/runs/77/rerun-failed-jobs" in sys.argv:
+    mutation_result("rerun")
     assert "POST" in sys.argv
     with (home / "effects").open("a") as log:
         print(json.dumps(["retry",77]),file=log)
     sys.exit(1)
 if "repos/owner/repo/pulls/1/requested_reviewers" in sys.argv and "POST" in sys.argv:
+    mutation_result("rereview")
     assert json.load(sys.stdin) == {"reviewers":["a"]}
     with (home / "effects").open("a") as log:
         print(json.dumps(["request","a"]),file=log)
@@ -112,6 +129,7 @@ if "--input" in sys.argv:
     request = json.load(sys.stdin)
     for operation in ("addComment", "addPullRequestReviewThreadReply", "resolveReviewThread"):
         if operation+"(input:" in request["query"]:
+            mutation_result(operation)
             assert request["query"].count("mutation ") == 1
             with (home / "effects").open("a") as log:
                 print(json.dumps([operation, request["variables"]["input"]]), file=log)

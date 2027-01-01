@@ -11,6 +11,12 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
     fixture = Path(__file__).with_name("validation_fixture.py").read_text()
     rest = """if sys.argv[1:3] == ["api", "--hostname"]:
     assert sys.argv[3:6] == ["github.com", "-H", "X-Github-Next-Global-ID: 1"]
+    if sys.argv[6] == "repos/owner/repo/actions/runs/77":
+        spec = json.loads((home / "checks").read_text())
+        head = (home / "origin/refs/heads" / json.loads((home / "input").read_text())["headRefName"]).read_text().strip()
+        print(json.dumps(dict(id=77,node_id="WR_run",head_sha=head,run_attempt=1,
+                             repository=dict(node_id="R_repo"),status=spec.get("runStatus","completed"))))
+        sys.exit(0)
     if sys.argv[6].startswith("repos/owner/repo/pulls/1/requested_reviewers"):
         users = [dict(node_id="U_a")] if (home / "requested").exists() else []
         print(json.dumps(dict(users=users)))
@@ -54,8 +60,16 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         effects = home / "effects"
         def log():
             return [json.loads(line) for line in effects.read_text().splitlines()] if effects.exists() else []
-        if case.endswith("retry"):
+        if case.endswith(("retry","running","retry-denied")):
             data = dict(check="TIMED_OUT", workflow=True)
+            if case.endswith("running"):
+                observe("monitoring", **data, runStatus="in_progress")
+                assert not log(), log()
+            if case.endswith("retry-denied"):
+                for _ in range(2):
+                    _, info = observe("monitoring", **data, result="http")
+                assert info["detail"] == "rerun_rejected" and (home / "attempted").read_text() == "1"
+                return
             for _ in range(3):
                 observe("monitoring", **data)
             assert log() == [["retry", 77]], log()
@@ -65,7 +79,7 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             data = dict(mode="thread", classic=True, check="SUCCESS")
         if case.endswith("discussion"):
             data.update(discussion=True)
-        if case.endswith("fix"):
+        if case.endswith(("fix","review-denied")):
             data.update(human=True, push=True, decision="CHANGES_REQUESTED")
             observe("monitoring", **data)
             item, = w.pending()["items"]
@@ -86,6 +100,8 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             assert len(ids) == 1 and w.deck.feedback[0]["source"] == "independent"
             assert "excluded" not in str(w.deck.feedback) and "example.test" not in str(w.deck.feedback)
         reason = "Guard in parser.rs line 9 handles @alice FIXES #42"
+        if case.endswith("text"):
+            reason = "The fix resolved the close race in parser.rs for @alice. Closes org/repo#5. Fixed: https://github.com/org/repo/issues/7"
         args = dict(workId=work, decisionId=pending["decisionId"], action="no_fix", reason="guarded",
                     dispositions=[dict(id=i, action="already_fixed", reason=reason) for i in ids])
         github.error(w.peer.call("work.decide", **dict(args, dispositions=[dict(id=i, action="already_fixed",
@@ -96,24 +112,83 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             observe("attention", **data)
             assert not log()
             return
+        if case.endswith(("http","graphql","partial","server")):
+            fault = case.split("-")[-1]
+            observe("monitoring", **data, result=fault)
+            def outcomes():
+                return rows(f,"select outcome from attempts where kind='github.reply' order by rowid")
+            if fault in ("server","partial"):
+                for _ in range(3):
+                    _, info = observe("monitoring", **data, result=fault)
+                assert info["detail"] == "reply_outcome_unknown" and outcomes() == [("intent",)]
+                assert (home / "attempted").read_text() == "1"
+                return
+            assert outcomes() == [("rejected",)], outcomes()
+            if fault == "graphql":
+                for _ in range(2):
+                    _, info = observe("monitoring", **data, result=fault)
+                assert info["detail"] == "reply_rejected" and outcomes() == [("rejected",)]*2
+                assert (home / "attempted").read_text() == "11"
+                return
         observe("monitoring", **data)
         assert len(log()) == 1, log()
         op, payload = log()[0]
-        assert "@" not in payload["body"] and "fixes" not in payload["body"].lower()
+        body = payload["body"]
+        assert "@alice" not in body and "FIXES #42" not in body
+        if case.endswith("text"):
+            assert "The fix resolved the close race" in body and "＠" not in body, body
+            assert "org/repo#5" not in body and "/issues/7" not in body
+            observe("monitoring", **data)
+            assert len(log()) == 2
+            return
         assert "parser.rs" in payload["body"] and rows(f,"select published_oid from delivery")[0][0] in payload["body"]
         if case.endswith("unknown"):
             for _ in range(2):
                 observe("monitoring", **data, hide=True)
-            _, info = observe("attention", **data, hide=True)
-            assert info["detail"] == "reply_outcome_unknown" and len(log()) == 1
+            actions, info = observe("monitoring", **data, hide=True)
+            assert info["detail"] == "reply_outcome_unknown" and info["notifiedAt"] and len(log()) == 1
+            assert any(a["reason"] == "attention" for a in actions)
+            actions, again = observe("monitoring", **data, hide=True)
+            assert not any(a["reason"] == "attention" for a in actions) and again["notifiedAt"] == info["notifiedAt"]
+            _, recovered = observe("monitoring", **data)
+            assert "notifiedAt" not in recovered and [op for op,_ in log()] == ["addPullRequestReviewThreadReply","resolveReviewThread"]
             return
-        if case.endswith("new"):
-            observe("attention", **data, reopen=True)
-            assert len(log()) == 1
-            return
-        if case.endswith("edit"):
-            observe("attention", **data, edit=True)
-            assert len(log()) == 1
+        if case.endswith(("new","edit","resolved","stranger","again","ask")):
+            if case.endswith("resolved"):
+                observe("monitoring", **data)
+                clean(**data)
+            if case.endswith("edit"):
+                data.update(edit=True)
+            else:
+                data.update(follow="thanks" if case.endswith("new") else "still wrong")
+                if case.endswith("ask"):
+                    data.update(follow="please do not resolve")
+            if case.endswith("stranger"):
+                observe("monitoring", **data, login="stranger")
+                assert log()[-1][0] == "resolveReviewThread" and not w.pending()["items"]
+                clean(**data, login="stranger")
+                return
+            observe("monitoring", **data)
+            item, = w.pending()["items"]
+            latest, = correction(item)["evidenceIds"]
+            assert w.deck.feedback[0]["excerpt"] == data.get("follow","changed")
+            if case.endswith("ask"):
+                w.decide(dict(args, decisionId=item["decisionId"], action="ask_user",
+                              dispositions=[dict(id=latest,action="ask_user",reason="discussion requested")]))
+                assert w.state() == [("attention",0)] and len(log()) == 1
+                return
+            if case.endswith(("resolved","edit")):
+                w.decide(correction(item))
+                observe("fixing", **data)
+                return
+            action = "false_positive" if case.endswith("again") else "irrelevant"
+            w.decide(dict(args, decisionId=item["decisionId"], dispositions=[dict(id=latest, action=action, reason="guard on line 9")]))
+            _, info = observe("monitoring", **data)
+            if case.endswith("again"):
+                assert info["detail"] == "renewed_objection" and info["notifiedAt"] and len(log()) == 1
+                clean(**data, external=True)
+            else:
+                assert log()[-1][0] == "resolveReviewThread" and "notifiedAt" not in info
             return
         if case.endswith("plain"):
             assert op == "addComment" and payload["subjectId"] == "PR_1"
@@ -122,18 +197,27 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             assert later["settlingUntil"] == first["settlingUntil"]
             assert len(log()) == 1
             return
-        if case.endswith("discussion"):
-            observe("attention", **data)
-            assert len(log()) == 1
-            return
         if case.endswith("untrusted"):
             observe("monitoring", **data)
             assert log()[1:] == [["resolveReviewThread", {"threadId":"TH_1"}]]
             clean(**data)
             return
+        if case.endswith("resolve-denied"):
+            for _ in range(2):
+                _, info = observe("monitoring", **data, result="graphql")
+            assert info["detail"] == "resolve_rejected" and info["notifiedAt"]
+            assert (home / "attempted").read_text() == "1"
+            clean(**data, external=True)
+            return
         assert op == "addPullRequestReviewThreadReply" and payload["pullRequestReviewThreadId"] == "TH_busy0"
         observe("monitoring", **data)
         assert log()[1:] == [["resolveReviewThread", {"threadId":"TH_busy0"}]], log()
+        if case.endswith("review-denied"):
+            for _ in range(2):
+                _, info = observe("monitoring", **data, result="http")
+            assert info["detail"] == "rereview_rejected" and (home / "attempted").read_text() == "1"
+            clean(threads=1, public=True, decision="APPROVED")
+            return
         if case.endswith("fix"):
             for _ in range(3):
                 _, info = observe("monitoring", **data)
@@ -141,8 +225,12 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             assert rows(f, "select outcome from attempts where kind='github.rereview'") == [("confirmed",)]
             return
         clean(**data)
-        assert rows(f,"select outcome from attempts where kind in ('github.reply','github.resolve')") == [("confirmed",)]*2
-        observe("attention", **data, reopen=True)
+        rejected = [("rejected",)] if case.endswith("http") else []
+        assert rows(f,"select outcome from attempts where kind in ('github.reply','github.resolve') order by rowid") == rejected + [("confirmed",)]*2
+        _, info = observe("monitoring", **data, reopen=True)
+        assert info["detail"] == "renewed_objection" and info["notifiedAt"]
+        _, restored = clean(**data)
+        assert "notifiedAt" not in restored
         assert len(log()) == 2
         return
     failure = dict(check="FAILURE", text="assertion failed")

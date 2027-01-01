@@ -124,13 +124,19 @@ priv fn monitor(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
         reconcile_responses(flow,job,mut e)?
         let next = next_response(d,mut e)
         if !e.hold.is_empty() {
-            d.next = "attention"
+            if e.hold_id.is_empty() { d.next = "attention" }
+            else {
+                d.notice = true
+                d.summary.condition = digest("${e.hold}:${e.hold_id}")
+            }
             d.summary.acceptable = false
             d.summary.detail = e.hold.clone()
         } else if next is .Some(effect) {
             let intent = effect.clone()
             send_response(mut ch,flow,job,mut d,mut intent,target.actor)?
-        } else if e.history.len() > 0 && pending_response(e) {
+        } else if !e.wait_detail.is_empty() {
+            d.summary.detail = e.wait_detail.clone()
+        } else if pending_response(e) {
             d.summary.acceptable = false
             d.summary.detail = "mutation_pending"
         }

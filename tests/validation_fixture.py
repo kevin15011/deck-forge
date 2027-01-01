@@ -104,12 +104,14 @@ elif "ForgePage(" in query:
             if spec.get("public"):
                 items = items[:1]
                 if spec.get("discussion"):
-                    items[0].update(body="please do not resolve",author=dict(kind="User",login="writer",id="U_writer"))
+                    items[0].update(body="as discussed, check the guard",author=dict(kind="User",login="writer",id="U_writer"))
                 if spec.get("edit"):
                     items[0]["body"] = "changed"
-                if spec.get("reopen"):
-                    items.append(dict(items[0], id="RC_new", body="still wrong"))
                 items.extend(replies(parent))
+                if spec.get("follow"):
+                    login = spec.get("login","writer")
+                    items.append(dict(items[0], id="RC_new", body=spec["follow"],
+                                      author=dict(kind="User", login=login, id="U_"+login)))
         elif parent == "TH_1":
             login = "writer" if spec.get("trusted") else "stranger"
             items = [dict(id="RC_1", kind="PullRequestReviewComment", editor=None, lastEditedAt=None,
@@ -136,7 +138,7 @@ elif "ForgePage(" in query:
         nodes.extend(dict(id=f"TH_busy{i}", isResolved=False, isOutdated=False, path="a", line=1)
                      for i in range(spec.get("threads", 0)))
         for node in nodes:
-            if ["resolveReviewThread", {"threadId":node["id"]}] in log and not spec.get("reopen"):
+            if spec.get("external") or ["resolveReviewThread", {"threadId":node["id"]}] in log and not spec.get("reopen"):
                 node.update(isResolved=True)
     nested = re.search(r"nested:(comments|annotations)\(first:(\d+)", query)
     if nested and spec.get("fault") != "missing":

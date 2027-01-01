@@ -60,7 +60,7 @@ priv fn settle_observation(mut db: bsqlite.Database, job: Job, mut d: Delivery, 
             d.notified = saved.notified
         }
         if d.due == 0 { d.due = now + 3_600_000_000_000 }
-        if now >= d.due || d.summary.detail == "external_action_required" {
+        if d.notice || now >= d.due || d.summary.detail == "external_action_required" {
             if d.notified == 0 { d.notified = now }
             d.delay = 300_000_000_000
             if d.summary.detail == "incomplete_evidence" { d.summary.detail = "rule_unknown" }
@@ -104,6 +104,7 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     d.summary.detail = "reviews_incomplete"
     reviews(flow,mut obs,d,mut e)?
     review_requests(flow,mut obs,d,mut e)?
+    completed_run(flow,mut obs,d,mut e)?
     d.summary.detail = "snapshot_changed"
     if std.json.encode(read_snapshot(flow,mut obs,d)?) != std.json.encode(r) || std.sync.wait_clock_ns() >= obs.until { fail incomplete() }
     d.summary.detail = "mergeability_unknown"

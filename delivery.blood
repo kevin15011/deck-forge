@@ -7,7 +7,7 @@ priv struct Intent {
 }
 
 priv struct Delivery {
-    summary: EvidenceSummary = EvidenceSummary {}, evidence: str = "", due: i64 = 0, notified: i64 = 0,
+    notice: bool = false, summary: EvidenceSummary = EvidenceSummary {}, evidence: str = "", due: i64 = 0, notified: i64 = 0,
     fix: str = "", proposal: str = "", corrections: i64 = 0,
     classes: Vec<str> = [], findings: str = "", next: str = "", delay: i64 = 0,
     production: str = "", issue: str = "", accepted: str = "", decision: str = "",

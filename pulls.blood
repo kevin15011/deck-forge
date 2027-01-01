@@ -78,11 +78,12 @@ priv fn create_pull(env: Vec<str>, until: u64, input: PullInput) -> str needs { 
     id
 }
 
-priv fn github_post(env: Vec<str>, until: u64, endpoint: str, payload: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
+priv fn github_post(env: Vec<str>, until: u64, endpoint: str, payload: str, headers: bool = false) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
     let cmd = std.sys.command(trusted_gh()?)
     cmd.cwd = "/"
     cmd.env = .Some(env.clone())
     cmd.args = ["api",endpoint.clone(),"--hostname","github.com","-H","X-Github-Next-Global-ID: 1","--method","POST","--input","-"]
+    if headers { cmd.args.push("--include") }
     let left = until.saturating_sub(std.sync.wait_clock_ns())
     if left == 0 { fail incomplete() }
     cmd.timeout_ns = if left > 30_000_000_000 { 30_000_000_000 } else { left }
@@ -92,5 +93,6 @@ priv fn github_post(env: Vec<str>, until: u64, endpoint: str, payload: str) -> s
         fail incomplete()
     } }
     let result = std.sys.IoChild.close(move child)?
+    if headers && (result.timed_out || !(result.status is .Code { .. })) { fail incomplete() }
     result.stdout.clone()
 }

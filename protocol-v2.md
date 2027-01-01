@@ -194,6 +194,28 @@ Treat every substantive disposition reason as public. Cite a concrete test, code
 
 When a required conversation has no eligible text, source `independent` supplies a structural prompt. Inspect the current diff independently. Never seek out the excluded text. Use already_fixed only for an independently verified result. Ask for human review if the diff cannot establish the answer. Respect explicit discussion requests.
 
-Each remote operation starts with a durable intent. A later complete observation confirms a reply only by its author, unique marker, payload and destination. Forge excludes its responses from feedback and settlement. It rereads the thread before resolving and checks the resolution on a later observation. Changed messages or a reopened discussion require attention. Three complete unsuccessful observations produce `reply_outcome_unknown`, `resolve_outcome_unknown`, `rereview_outcome_unknown` or `rerun_outcome_unknown`. Inspect GitHub before taking any manual action. Forge never repeats an uncertain post. Outstanding intents prevent readiness.
+Forge records each intent before contacting GitHub. A complete observation confirms a reply only by its author, unique marker, payload and destination. Forge excludes its own replies from feedback and settlement. It neutralizes mentions with a character reference and inserts a zero-width space before the number in a closing reference. Ordinary uses of words such as “fix” and “resolved” stay intact.
 
-After correction, a remaining change request can trigger a request to the reviewer. Forge waits in `awaiting_rereview` for a new verdict. An eligible infrastructure failure can trigger one failed-job rerun per identified workflow run and head. A higher attempt confirms the rerun. All checks must still satisfy readiness. Forge never dismisses reviews, approves or merges.
+Classify new or edited eligible messages even after Forge has replied or resolved the thread. An acknowledgement marked `irrelevant` permits resolution after the earlier reply is confirmed. Choose `fix` for a verified remaining defect or `ask_user` when discussion requires a person. Forge ignores untrusted messages in optional conversations. It checks GitHub for resolution on a later observation.
+
+A definitive refusal records a rejected attempt. Forge may retry a rejected reply once after repeating its checks. A timeout, transport failure, server error or partial result leaves the intent pending. Forge never repeats an uncertain post. After three complete observations without confirmation, Forge notifies the user once and continues monitoring for a late receipt. An outstanding intent blocks readiness. A reopened thread or a second substantive rejection on the same thread without an intervening correction also triggers a notice. GitHub can clear these conditions without a manual resume.
+
+After a correction Forge can request another review while a change request remains. A failed job alone cannot trigger a retry until the identified workflow run has completed. Forge can request one failed-job rerun per run and head. A higher attempt confirms the rerun. Checks must still satisfy readiness. Forge never dismisses reviews, approves or merges.
+
+#### Feedback and validation details
+
+`work.inspect.pr.detail` reports the current condition. A notice uses `reason=attention` in the run actions while work remains in `monitoring`. Check `notifiedAt` for the notice time. A coordinator decision of `ask_user` still pauses work.
+
+| Detail | Meaning |
+|---|---|
+| `addressing_feedback`, `automated_review`, `feedback_wait`, `verify_evidence`, `evidence_changed` | Evaluate findings, wait for a decision or verify the result on the current head. |
+| `resolving_threads`, `awaiting_rereview`, `retrying_check`, `mutation_pending` | Await conversation resolution, a reviewer verdict, a workflow retry or confirmation of a remote operation. |
+| `reply_rejected`, `resolve_rejected`, `rereview_rejected`, `rerun_rejected` | GitHub refused the operation. After the reply retry is spent, a rejected reply or resolution needs intervention. A refused review request or rerun leaves the underlying condition pending. |
+| `reply_outcome_unknown`, `resolve_outcome_unknown`, `rereview_outcome_unknown`, `rerun_outcome_unknown` | Forge could not confirm the operation. Inspect GitHub before taking manual action. |
+| `renewed_objection`, `reply_changed`, `reply_unavailable`, `resolve_unavailable` | A conversation needs attention, a confirmed reply changed or disappeared, or GitHub disallows the operation. |
+| `validation_pending`, `checks_pending`, `required_check_missing`, `ci_failure`, `external_action_required` | Validation is settling, pending, missing, failing or awaiting an external action. |
+| `incomplete_evidence`, `permissions_incomplete`, `rule_unknown` | Evidence, permissions or policy remain uncertain. |
+| `snapshot_incomplete`, `checks_incomplete`, `policy_unreadable`, `reviews_incomplete`, `snapshot_changed`, `mergeability_unknown` | The observation could not establish a consistent snapshot. |
+| `draft`, `signature_required`, `deployment_required`, `merge_conflict`, `updating_branch` | A publication or integration requirement remains. |
+| `capacity`, `resources` | A correction is waiting for execution capacity. |
+| `ready`, `approval_required` | Validation is satisfied or only a human approval remains. |
