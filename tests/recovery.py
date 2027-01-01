@@ -78,6 +78,8 @@ sys.exit(code)
     source.write_text(source.read_text().replace("trusted_gh()?", '"gh"'))
     # Model a verified claim and trusted review source in the isolated probe
     # so downstream workflow and recovery cases still reach their boundaries.
+    source = folder / "queue.blood"
+    source.write_text(source.read_text().replace(" AND i.claim_state='marked' AND i.revoked_at IS NULL", ""))
     source = folder / "decisions.blood"
     source.write_text(source.read_text().replace("$OFFER_CLAIM", "(? IS NOT NULL)"))
     source = folder / "github.blood"
@@ -90,8 +92,11 @@ sys.exit(code)
         '            candidate_finding(review,"review",author.id,mut e,"",review.body ?? "")?\n        }\n    }\n    for thread'))
     source = folder / "workflow.blood"
     code = source.read_text()
-    source.write_text(code[:code.index("priv fn automation_hold")] +
-        'priv fn automation_hold(job: Job) -> str { "" }\n\n' + code[code.index("priv fn preview_action"):])
+    # Opt in to real acquisition, leases and the closed feedback/readiness gates.
+    source.write_text(code.replace("priv struct Job {", "priv struct Job { simulate: bool = false,")
+        .replace("list.push(Job {", 'list.push(Job { simulate: !(std.sys.Fs.exists("${flow.opts.state}/claim") ?? false),')
+        .replace("priv fn automation_hold(job: Job) -> str {",
+                 'priv fn automation_hold(job: Job) -> str { if job.simulate { return "" }'))
     source.write_text(source.read_text().replace("measure(flow.opts.state, flow.opts.until, flow.config.thresholds)",
         "Sample { taken: std.sys.Clock.wall().ns, busy: 1, memory: Space { available: 100, total: 100 }, disk: Space { available: 100, total: 100 } }"))
     shutil.copy("tests/probe.txt", folder / "probe.blood")

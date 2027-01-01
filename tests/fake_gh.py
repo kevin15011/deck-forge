@@ -15,7 +15,10 @@ if store.exists():
     if mode == "offline":
         sys.exit(1)
     ref, label_file, started = (store / name for name in ("ref", "label", "started"))
-    if "--method" in sys.argv:
+    if (home / "origin").exists():
+        ref = home / "origin/refs/heads/deck/issue-1-forge"
+        ref.parent.mkdir(exist_ok=True)
+    if "--method" in sys.argv and "--input" not in sys.argv:
         assert sys.argv[1] == "api" and sys.argv[3:5] == ["--hostname", "github.com"]
         assert sys.argv[sys.argv.index("--method")+1] == "POST"
         args = dict(arg.split("=", 1) for arg in sys.argv if "=" in arg)
@@ -46,6 +49,27 @@ if store.exists():
             if mode == "lost":
                 sys.exit(1)
             print("HTTP/2.0 201 Created\r\n\r\n{}")
+        elif "removeLabelsFromLabelable(" in args["query"] or "updateRefs(" in args["query"]:
+            deleting = "updateRefs(" in args["query"]
+            stage = "delete" if deleting else "unmark"
+            assert ref.exists()
+            if mode == "before-" + stage:
+                os.kill(os.getppid(), signal.SIGKILL)
+                sys.exit()
+            if deleting:
+                assert not started.exists() and args["repo"] == "R_repo"
+                assert args["ref"] == "refs/heads/deck/issue-1-forge" and args["zero"] == "0"*40
+                assert args["base"] == (home / "base").read_text()
+                if mode == "race-delete":
+                    ref.write_text("f"*40)
+                if ref.read_text().strip() != args["base"]:
+                    sys.exit(1)
+                ref.unlink()
+            else:
+                assert args["issue"] == "I_1" and args["started"] == "LA_started"
+                started.rename(store / "removed")
+            if mode == "after-" + stage:
+                os.kill(os.getppid(), signal.SIGKILL)
         elif "createLabel(" in args["query"]:
             assert "forge:started" in args["query"] and args["repo"] == "R_repo"
             if label_file.exists():
@@ -379,12 +403,17 @@ else:
         if mode == "renew":
             event["id"] = "E_renewed"
         if ref.exists():
-            repo["ref"] = dict(target=dict(oid=ref.read_text()))
-            if mode == "withdraw":
+            repo["ref"] = dict(target=dict(oid=ref.read_text().strip()))
+            if mode == "withdraw" or (store / "withdraw").exists():
                 repo["issue"]["assignees"] = page([])
             if mode == "unapprove":
                 repo["issue"]["labels"] = page([])
         repo["startedLabel"] = dict(id="LA_started") if label_file.exists() else None
+        if (store / "removed").exists():
+            mark = dict(id="LA_started", name="forge:started")
+            events.extend([dict(event, id=(store / "removed").read_text(), label=mark),
+                           dict(event, id="E_removed", kind="UnlabeledEvent", label=mark)])
+            repo["issue"]["timelineItems"] = page(events)
         if started.exists():
             if mode == "marked":
                 if (store / "read").exists():
@@ -392,7 +421,7 @@ else:
                     sys.exit()
                 (store / "read").touch()
             mark = dict(id="LA_started", name="forge:started")
-            repo["issue"]["labels"] = page([label, mark])
+            repo["issue"]["labels"] = page([*repo["issue"]["labels"]["nodes"], mark])
             events.append(dict(event, id=started.read_text(), label=mark))
             repo["issue"]["timelineItems"] = page(events)
     if mode == "started":

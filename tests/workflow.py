@@ -167,6 +167,35 @@ class Workflow:
             p.send(reply)
 
 
+def claimed(f):
+    home = f.repo.parent
+    (home / "shared").mkdir()
+    w = Workflow(f, mode="claim")
+    (f.state / "claim").touch()
+    for _ in range(8):
+        w.change("update workflow set due=0")
+        w.step()
+        if w.deck.data["turns"]:
+            break
+    assert w.state() == [("working", 1)], (w.state(), rows(f, "select reason from work_items"))
+    return w
+
+
+def revoked_running(f):
+    w = claimed(f)
+    w.mode.write_text("withdraw")
+    w.step()
+    assert w.state() == [("working", 1)]
+    assert rows(f, "select revocation_reason from issues") == [("assignment_changed",)]
+    w.mode.write_text("claim")
+    w.deck.data.update(phase="completed", stopped=True)
+    w.step()
+    assert w.state() == [("detached", 0)]
+    assert len(w.deck.data["turns"]) == 1
+    assert not (f.repo.parent / "pushes").exists()
+    w.peer.close()
+
+
 def schema_five(f):
     w = Workflow(f)
     with closing(sqlite3.connect(w.db)) as db, db:
@@ -924,7 +953,7 @@ def mixed_capacity(f):
     w.peer.close()
 
 
-corrections = [rebind_waiting, rebind_running, rebind_held, manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, race_decision, lost_reply, changed_create, changed_turn, unknown_operation, schema_five, schema_six, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
+corrections = [revoked_running, rebind_waiting, rebind_running, rebind_held, manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, race_decision, lost_reply, changed_create, changed_turn, unknown_operation, schema_five, schema_six, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
                toggle_queued, unreadable, pending_changes, changed_before, known_work]
 
 

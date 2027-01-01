@@ -7,10 +7,77 @@ import sys
 import cli
 import github
 from ledger import rows
-from workflow import Workflow, manual
+from workflow import Workflow, manual, claimed
+
+
+def reservation(f, case):
+    w = claimed(f)
+    home = f.repo.parent
+    ref = home / "origin/refs/heads/deck/issue-1-forge"
+    base = ref.read_text().strip()
+    assert rows(f, "select claim_base,published_oid from issues join delivery using(work_id)") == [(base, "")]
+    tree, = f.cli("list")
+    path = Path(tree["path"])
+    (path / "a").write_text("change")
+    f.git("commit", "-qam", "feat: implement", cwd=path)
+    head = f.git("rev-parse", "HEAD", cwd=path).decode().strip()
+    w.deck.data.update(phase="cancelled" if case == "cancel" else "completed", stopped=True)
+    w.step()
+    if case == "push-crash":
+        kill = home / "kill"
+        kill.write_text("push-effect")
+        try:
+            w.step()
+        except AssertionError:
+            assert w.peer.p.wait(timeout=5) == -9
+        else:
+            raise AssertionError("push did not run")
+        kill.unlink()
+        w.peer = w.connect()
+        assert rows(f, "select published_oid from delivery") == [("",)]
+    if case == "foreign":
+        foreign = f.git("commit-tree", "HEAD^{tree}", "-p", base, "-m", "human", cwd=home / "origin").decode().strip()
+        ref.write_text(foreign + "\n")
+    elif case == "reassigned":
+        w.mode.write_text("withdraw")
+    for _ in range(4):
+        w.change("update workflow set due=0")
+        w.step()
+    started = home / "shared/started"
+    if case in ("cancel", "reassigned", "foreign"):
+        assert not (home / "pushes").exists() and not (home / "pr").exists()
+        if case == "foreign":
+            assert ref.read_text().strip() == foreign
+        else:
+            assert not ref.exists() and not started.exists(), w.state()
+    else:
+        assert ref.read_text().strip() == head and started.exists(), w.state()
+        assert (home / "pushes").read_text() == "1"
+        assert w.state() == [("monitoring", 0)] and not w.pending()["items"], (w.state(), rows(f, "select reason from work_items"), rows(f, "select kind,outcome from attempts"))
+        assert rows(f, "select published_oid,pr_id from delivery") == [(head, "PR_1")]
+        assert json.loads(rows(f, "select expected from attempts where kind='git.push'")[0][0])["prior"] == base
+        if case == "published-cancel":
+            # The validation gate is closed. Model an already admitted correction.
+            w.change("update work_items set state='fixing',previous='monitoring',reserved=1")
+            w.change("update workflow set stopped=0")
+            w.deck.data.update(phase="cancelled", stopped=True)
+        elif case in ("published-loss", "push-crash"):
+            w.mode.write_text("withdraw")
+        else:
+            pr = json.loads((home / "pr").read_text())
+            pr[0]["state"] = case.upper()
+            (home / "pr").write_text(json.dumps(pr))
+        for _ in range(2):
+            w.change("update workflow set due=0")
+            w.step()
+        assert not started.exists() and ref.read_text().strip() == head
+        assert w.state() == [(case if case in ("closed", "merged") else "detached", 0)]
+    w.peer.close()
 
 
 def run_case(f, case):
+    if case.startswith("claim-"):
+        return reservation(f, case[6:])
     home = f.repo.parent
     upstream = home / "upstream"
     f.git("clone", "-q", ".", upstream)
@@ -364,6 +431,6 @@ def exercise(case):
 
 
 if __name__ == "__main__":
-    cases = "typed evidence evidence-revoke evidence-no-fix evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-policy evidence-input evidence-replay evidence-crash evidence-settled evidence-host evidence-decision evidence-lower evidence-fix evidence-user evidence-head evidence-free evidence-review evidence-repeat evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
+    cases = "claim-cancel claim-foreign claim-reassigned claim-merged claim-push-crash claim-closed claim-published-loss claim-published-cancel typed evidence evidence-revoke evidence-no-fix evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-policy evidence-input evidence-replay evidence-crash evidence-settled evidence-host evidence-decision evidence-lower evidence-fix evidence-user evidence-head evidence-free evidence-review evidence-repeat evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         list(pool.map(exercise, sys.argv[1:] or cases.split()))

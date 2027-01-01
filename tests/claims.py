@@ -65,18 +65,24 @@ def interruption(store, mode):
     else:
         raise AssertionError(mode)
     (store / "a/mode").write_text("claim")
+    if mode == "before-add":
+        # The target moves after a durable 201 but before label confirmation.
+        f.git("commit", "--allow-empty", "-qm", "advance")
+        (store / "a/base").write_text(f.git("rev-parse", "HEAD").decode().strip())
     result, offers = drive(f, "restart")
     if mode == "after-ref":
         assert result["actions"][0]["reason"] == "claim_outcome_unknown" and not offers
+        assert result["actions"][0]["detail"] != "claim_outcome_unknown"
         return
     assert offers, (mode, result)
     assert rows(f, "select ownership,claim_state from issues") == [("confirmed", "marked")]
+    assert rows(f, "select claim_base from issues") == [((store / "ref").read_text(),)]
 
 
 def failure(store, mode):
     f = candidate(store, "a", mode)
     result, offers = drive(f)
-    assert not offers and (store / "ref").exists(), (mode, result)
+    assert not offers and (store / "ref").exists() == (mode not in ("withdraw", "unapprove")), (mode, result)
     assert not (store / "started").exists()
     rows(f, "update workflow set due=0")
     (store / "a/mode").write_text("move" if mode == "move" else "claim")
@@ -86,6 +92,8 @@ def failure(store, mode):
         assert not rows(f, "select 1 from attempts where kind='github.started.add'")
     elif mode == "reject":
         assert offers, again
+    elif mode in ("withdraw", "unapprove"):
+        assert not offers and rows(f, "select claim_state from issues") == [("released",)]
     else:
         assert not offers, (mode, again)
 
@@ -126,6 +134,8 @@ def generation(store, mode):
         peer.close()
     result, offers = drive(f, "loss")
     assert not offers, (mode, result)
+    if mode in ("replace", "tip", "receipt", "switch", "restore"):
+        assert (store / "ref").exists() and (store / "started").exists()
     if mode == "remove":
         rows(f, "update workflow set due=0")
         assert not drive(f, "removed")[1] and not (store / "started").exists()
@@ -159,6 +169,63 @@ def moved(store, rewrite):
     assert rows(f, "select claim_base from issues") == [(base,)]
 
 
+def release(store, mode):
+    f = candidate(store, "a")
+    assert drive(f)[1]
+    (store / "withdraw").touch()
+    (store / "a/mode").write_text(mode)
+    if mode in ("intent", "push", "pr", "worker", "outstanding", "different", "replaced", "no-owner"):
+        if mode == "different":
+            drive(f, "switched")
+            assert (store / "started").exists() and (store / "ref").exists()
+            return
+        if mode == "replaced":
+            (store / "started").write_text("E_new")
+        elif mode == "no-owner":
+            rows(f, "delete from attempts where kind='github.claim.create'")
+        elif mode == "outstanding":
+            rows(f, "insert into attempts(operation_key,work_id,kind,expected,outcome,started) select 'external',id,'github.other','','intent',1 from work_items")
+        elif mode == "worker":
+            rows(f, "update workflow set stopped=0")
+        elif mode == "pr":
+            rows(f, "insert or ignore into delivery(work_id) select id from work_items")
+            rows(f, "update delivery set pr_id='PR_existing',pr_number=1")
+        else:
+            rows(f, f"insert into attempts(operation_key,work_id,kind,expected,outcome,started) select 'other',id,'git.push','','{'confirmed' if mode == 'push' else 'unknown'}',1 from work_items")
+        drive(f, "blocked")
+        assert (store / "ref").exists()
+        if mode not in ("push", "pr"):
+            assert (store / "started").exists()
+        return
+    if mode.startswith(("before-", "after-")):
+        peer = start(f)
+        try:
+            scan(peer, "interrupt", "reconcile")
+        except AssertionError:
+            assert peer.p.returncode == -9
+        else:
+            raise AssertionError(mode)
+        assert (store / "ref").exists() == (mode != "after-delete")
+        (store / "a/mode").write_text("claim")
+        if mode == "after-unmark":
+            peer = start(f)
+            ok(peer.call("enabled.set", key="pause", expectedRevision=2, enabled=False))
+            ok(scan(peer, "paused", "reconcile"))
+            assert (store / "ref").exists()
+            ok(peer.call("enabled.set", key="on", expectedRevision=3, enabled=True))
+            peer.close()
+    result, offers = drive(f, "release")
+    assert not offers
+    if mode == "race-delete":
+        assert (store / "ref").read_text() == "f"*40
+        assert any(item["reason"] == "claim_release_pending" for item in result["actions"])
+        return
+    assert not (store / "ref").exists() and not (store / "started").exists(), result
+    assert rows(f, "select claim_state from issues") == [("released",)]
+    assert rows(f, "select kind from attempts where kind in ('github.started.remove','github.claim.remove') and outcome='confirmed' order by started") == [
+        ("github.started.remove",), ("github.claim.remove",)]
+
+
 def planned(store):
     (store / "label").write_text("custom")
     f = candidate(store, "a")
@@ -169,7 +236,7 @@ def planned(store):
                  summary="fixture", instructions=["implement"], acceptance=["test"], priority=2,
                  dependencies=[], likelyPaths=[], evidenceIds=["I_1"]))
     result = ok(scan(peer, "planned", "reconcile"))
-    assert result["started"] == 0 and result["actions"][0]["reason"] == "validation_pending", result
+    assert not any(action["reason"] == "validation_pending" for action in result["actions"]), result
     assert not rows(f, "select * from worktrees")
     peer.close()
 
@@ -179,7 +246,9 @@ if __name__ == "__main__":
         transient(Path(directory))
     with tempfile.TemporaryDirectory() as directory:
         planned(Path(directory))
-    for case, modes in [(moved, (False, True)), (race, ("claim", "colleague")),
+    for case, modes in [(release, ("withdraw", "intent", "worker", "push", "pr", "outstanding", "different", "replaced", "no-owner", "before-unmark", "after-unmark",
+                                  "before-delete", "after-delete", "race-delete")),
+                        (moved, (False, True)), (race, ("claim", "colleague")),
                         (interruption, ("before-label", "after-label", "before-ref", "after-ref", "before-add", "after-add", "marked")),
                         (failure, ("lost", "other-422", "reject", "withdraw", "unapprove", "move")),
                         (generation, ("remove", "replace", "switch", "tip", "restore", "host", "receipt", "approval"))]:
