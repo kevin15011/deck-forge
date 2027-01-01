@@ -29,7 +29,7 @@ Requirement IDs refer to `specs/`. A slice is done when its acceptance passes on
 
 See `assigned-issues-and-blockers.md`, section 16, for files, tests and order.
 
-- [ ] 9F.1. Protocol 2 and the migration after schema 8, in both repositories
+- [x] 9F.1. Protocol 2 and the migration after schema 8, in both repositories
 - [ ] 9F.2. Eligibility by assignment and approval label (GH-01)
 - [ ] 9F.3. Exclusive claim and `forge:started` (GH-02, RC-01)
 - [ ] 9F.4. Issues created with the viewer assigned (GH-03)
