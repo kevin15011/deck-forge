@@ -10,10 +10,15 @@ if "ForgeEvidence(" in query:
             requiresConversationResolution=True, dismissesStaleReviews=False, requireLastPushApproval=False,
             requiresCommitSignatures=False, requiresLinearHistory=False, restrictsPushes=False, lockBranch=False,
             requiresDeployments=False, requiredDeploymentEnvironments=None)
-    if mode == "moving":
-        marker = home / "first-snapshot"
+    if mode in ("moving", "moving-target", "base-refresh"):
+        marker = home / ("first-" + mode)
         if marker.exists():
-            pr["headRefOid"] = "d"*40
+            if mode == "base-refresh":
+                pr["baseRefOid"] = base
+            elif mode == "moving-target":
+                repo["ref"]["target"]["oid"] = "b"*40
+            else:
+                pr["headRefOid"] = "d"*40
         marker.touch()
 elif "ForgePage(" in query:
     if key.startswith("SC_"):

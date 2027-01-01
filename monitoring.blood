@@ -54,7 +54,7 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     let p = r.pullRequest
     if p.headRefName != work_branch(job) { fail refused("remote_head_changed") }
     let e = Assessment {}
-    e.facts.push("${r.id}:${p.id}:${p.baseRefOid}:${r.ref.target.oid}:${p.headRefOid}:${p.mergeable}:${p.mergeStateStatus}:${p.isDraft}")
+    e.facts.push("${r.id}:${p.id}:${r.ref.target.oid}:${p.headRefOid}:${p.mergeable}:${p.mergeStateStatus}:${p.isDraft}")
     d.summary.detail = "checks_incomplete"
     if p.potentialMergeCommit is .Some(tested) { checks(flow,mut obs,d,tested,true,mut e)? }
     checks(flow,mut obs,d,r.head,false,mut e)?
@@ -71,7 +71,7 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     if !decision.is_empty() && !one_of(decision,"APPROVED REVIEW_REQUIRED CHANGES_REQUESTED") { fail incomplete() }
     if p.mergeable == "CONFLICTING" || p.mergeStateStatus == "DIRTY" {
         e.hold = "merge_conflict"
-    } else if p.mergeable != "MERGEABLE" || !one_of(p.mergeStateStatus,"CLEAN UNSTABLE BLOCKED BEHIND DRAFT") {
+    } else if p.mergeable != "MERGEABLE" || !one_of(p.mergeStateStatus,"CLEAN HAS_HOOKS UNSTABLE BLOCKED BEHIND DRAFT") {
         fail incomplete()
     }
     let approval_only = decision == "REVIEW_REQUIRED" && e.summary.approval && e.summary.restrictions.is_empty()

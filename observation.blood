@@ -109,8 +109,10 @@ priv fn read_snapshot(flow: Flow, mut obs: Poll, d: Delivery) -> EvidenceRepo ne
     let p = r.pullRequest
     if r.id != flow.config.repositoryId || p.id != d.pr || p.number != d.number || p.state != "OPEN" || p.merged ||
         p.baseRepository.id != r.id || p.headRepository.id != r.id || p.headRefOid != d.published ||
-        p.baseRefName != d.pr_target || p.baseRefOid != d.target || !oid(d.target) || r.ref.target.oid != d.target ||
+        p.baseRefName != d.pr_target || !oid(p.baseRefOid) || !oid(d.target) || r.ref.target.oid != d.target ||
         r.head.oid != d.published || p.updatedAt.is_empty() { fail incomplete() }
+    // The PR base can lag the live ref. Exclude it from snapshot comparisons.
+    r.pullRequest.baseRefOid = ""
     r.clone()
 }
 

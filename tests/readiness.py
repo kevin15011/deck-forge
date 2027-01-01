@@ -27,16 +27,19 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
     if case == "evidence-revoke":
         observe("ready", check="SUCCESS")
         observe("monitoring", check="SUCCESS", mode="partial")
-        lag = dict(check="SUCCESS", baseRefOid="c"*40)
-        observe("monitoring", **lag)
-        observe("monitoring", **lag)
+        lag = dict(check="SUCCESS", baseRefOid=(home / "base").read_text())
+        observe("ready", **lag)
+        observe("ready", **lag)
         (home / "base").write_text("b"*40)
         observe("monitoring", **lag)
-        _, info = observe("monitoring", **lag)
+        _, info = observe("ready", **lag)
         assert info["targetOid"] == "b"*40
-        observe("monitoring", check="SUCCESS", baseRefOid="d"*40)
-        observe("monitoring", check="SUCCESS", baseRefOid="d"*40)
+        observe("ready", check="SUCCESS", baseRefOid="d"*40)
+        observe("ready", check="SUCCESS", baseRefOid="d"*40)
         observe("ready", check="SUCCESS")
+        _, info = observe("monitoring", **lag, mergeState="BEHIND", strict=True)
+        assert info["detail"] == "branch_behind"
+        observe("ready", **lag, mergeState="BEHIND", strict=False)
         # A third failed local diff read must settle in attention.
         w.change("update workflow set git_reads=2")
         observe("attention", **failure)
@@ -147,6 +150,8 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         assert info["correctionCount"] == 1
         return
     if case == "evidence":
+        observe("ready", check="SUCCESS", mergeState="HAS_HOOKS")
+        observe("monitoring", check="SUCCESS")
         observe("ready", check="SUCCESS")
         _, info = observe("monitoring", check="SUCCESS", mergeState="BEHIND")
         assert info["detail"] == "branch_behind"
@@ -183,11 +188,13 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             (key, raw), = rows(f, "select evidence_digest,evidence_summary from delivery")
             return key, json.loads(raw)
 
-        for mode in ("policy", "partial", "missing", "unknown", "moving"):
+        for mode in ("policy", "partial", "missing", "unknown", "moving", "moving-target"):
             key, summary = snapshot(mode=mode)
             assert not key and summary["state"] == "incomplete" and summary["detail"], (mode, summary)
         key, summary = snapshot()
         assert key and summary["acceptable"]
+        lagged, summary = snapshot(mode="base-refresh", baseRefOid="c"*40)
+        assert lagged == key and summary["acceptable"] and not summary["behind"]
         rules = [dict(id="R_1", kind="REQUIRED_STATUS_CHECKS", parameters=dict(
             requiredStatusChecks=[dict(context=name, integrationId=None) for name in ("build", "lint")],
             strictRequiredStatusChecksPolicy=False))]
