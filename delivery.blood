@@ -75,7 +75,7 @@ priv fn finish_step(flow: Flow, job: Job, observed: Delivery, detail: str, outco
         let now = std.sys.Clock.wall().ns
         if !outcome.is_empty() {
             if db.exec_params("UPDATE attempts SET outcome=?,finished=?,receipt=? WHERE work_id=? AND operation_key=? AND outcome='intent' AND kind IN ('git.fetch','git.merge','git.push','github.pr.create')",
-                [value(outcome),.Int(now),value(if d.kind == "git.merge" { std.json.encode(d.merge) } else if d.pr.is_empty() { d.published.clone() } else { d.pr.clone() }),value(job.id),value(d.key)])? != 1 { fail wire_error("STALE") }
+                [value(outcome),.Int(now),value(if d.kind == "git.merge" { d.candidate.clone() } else if d.pr.is_empty() { d.published.clone() } else { d.pr.clone() }),value(job.id),value(d.key)])? != 1 { fail wire_error("STALE") }
         }
         let _ = db.exec_params("UPDATE delivery SET integration=?,clean_updates=?,target_oid=?,candidate_oid=?,published_oid=?,pr_id=nullif(?,''),pr_number=nullif(?,0),pr_state=?,observed=?,empty_reads=?,observed_digest=?,sources=?,pr_head=?,pr_target=?,push_rejections=? WHERE work_id=?",
             [value(std.json.encode(d.merge)),.Int(d.updates),value(d.target),value(d.candidate),value(d.published),value(d.pr),.Int(d.number),value(d.state),.Int(d.observed),.Int(d.empty),value(d.decision),value(d.sources),value(d.pr_head),value(d.pr_target),.Int(d.rejected),value(job.id)])?
