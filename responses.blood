@@ -56,7 +56,8 @@ priv fn response_body(reason: str, head: str, marker: str) -> str fails { Proble
         safe.push(word)
         closing = one_of(token.replace(":","").replace("*","").replace("(",""),"fix fixes fixed close closes closed resolve resolves resolved")
     }
-    safe = safe.replace("@","&#64;")
+    // Markdown decodes a character reference before GitHub links mentions.
+    safe = safe.replace("@","@\u{200b}")
     if secret(safe) { fail refused("unsafe_feedback") }
     "$safe\n\nVerified on $head.\n\n<!-- deck-forge:reply:$marker -->"
 }

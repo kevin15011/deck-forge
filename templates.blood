@@ -4,7 +4,7 @@ namespace deck_forge
 priv struct Sources { branch: str, commit: str, prTitle: str, prBody: str }
 
 priv fn escape_text(s: str) -> str {
-    s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("@","&#64;").replace("[","\\[").replace("]","\\]").replace("\u{0060}","\\\u{0060}")
+    s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("@","@\u{200b}").replace("[","\\[").replace("]","\\]").replace("\u{0060}","\\\u{0060}")
 }
 
 priv fn render(template: str, task: str, job: Job, c: Config, plain: bool = false) -> str fails { Problem } {

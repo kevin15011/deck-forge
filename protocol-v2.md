@@ -194,7 +194,7 @@ Treat every substantive disposition reason as public. Cite a concrete test, code
 
 When a required conversation has no eligible text, source `independent` supplies a structural prompt. Inspect the current diff independently. Never seek out the excluded text. Use already_fixed only for an independently verified result. Ask for human review if the diff cannot establish the answer. Respect explicit discussion requests.
 
-Forge records each intent before contacting GitHub. A complete observation confirms a reply only by its author, unique marker, payload and destination. Forge excludes its own replies from feedback and settlement. It neutralizes mentions with a character reference and inserts a zero-width space before the number in a closing reference. Ordinary uses of words such as “fix” and “resolved” stay intact.
+Forge records each intent before contacting GitHub. A complete observation confirms a reply only by its author, unique marker, payload and destination. Forge excludes its own replies from feedback and settlement. It inserts a zero-width space after the at sign in a mention and before the number in a closing reference. Ordinary uses of words such as “fix” and “resolved” stay intact.
 
 Classify new or edited eligible messages even after Forge has replied or resolved the thread. An acknowledgement marked `irrelevant` permits resolution after the earlier reply is confirmed. Choose `fix` for a verified remaining defect or `ask_user` when discussion requires a person. Forge ignores untrusted messages in optional conversations. It checks GitHub for resolution on a later observation.
 
