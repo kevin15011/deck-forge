@@ -50,9 +50,10 @@ priv fn tree_digest(path: str, depth: u64, ignored: Set<str>) -> str needs { std
     digest(std.json.encode(entries))
 }
 
-priv fn check_admin(admin: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+priv fn check_admin(admin: str, merging: bool = false) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     for entry in std.sys.Fs.list(admin)? {
         let name = entry.name.clone()
+        if merging && name == "MERGE_HEAD" { continue }
         if name.ends_with(".lock") || (name.ends_with("_HEAD") && name != "ORIG_HEAD" && name != "FETCH_HEAD") || name.starts_with("rebase-") || name == "sequencer" || name == "modules" {
             fail refused("Git operation or submodule metadata present. Finish it or inspect the checkout.")
         }

@@ -25,7 +25,7 @@ def schema_eight(db):
     db.execute("drop table dispositions")
     for table, fields in dict(automation="started_label_id",
         issues="generation end_event ownership viewer_id claim_host claim_ref claim_base started_label_id started_event_id approval_event_id revocation_reason release_status claim_state revoked_at",
-        delivery="settling_until unresolved_deadline progress_digest last_progress_at").items():
+        delivery="settling_until unresolved_deadline progress_digest last_progress_at integration clean_updates").items():
         for field in fields.split():
             db.execute(f"alter table {table} drop column {field}")
     db.execute("pragma user_version=8")

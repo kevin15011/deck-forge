@@ -119,9 +119,17 @@ priv fn monitor(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
         let old: Config = std.json.decode(d.production) catch { _ => fail wire_error("STORAGE") }
         if issue != d.issue || production_changed(old,flow.config) { fail refused("production_changed") }
         check_head(flow,job,d,pr)?
+        if !d.merge.prior.is_empty() {
+            send_conflict(mut ch,flow,job,mut d)?
+            return
+        }
         let prior = d.evidence.clone()
         let e = assess(flow,job,mut d)?
         reconcile_responses(flow,job,mut e)?
+        if e.hold == "merge_conflict" || (e.hold.is_empty() && e.summary.strict && e.summary.behind) {
+            update_base(mut ch,flow,job,mut d,target)?
+            return
+        }
         let next = next_response(d,mut e)
         if !e.hold.is_empty() {
             if e.hold_id.is_empty() { d.next = "attention" }
@@ -223,15 +231,12 @@ priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
     }
     d.target = target.base.clone()
     ancestry(tree.path,tree.base,d.target,until)?
-    let rules = project_rules(Options { state: flow.opts.state.clone(),target: "refs/heads/${c.target}" },flow.common,.Some(c.clone()),tree.base)?
-    d.sources = std.json.encode(Sources { branch: rules.branch.source.clone(), commit: rules.commit.source.clone(),
-        prTitle: rules.pr_title.source.clone(), prBody: rules.pr_body.source.clone() })
-    if rules.protected.contains(branch) || rules.protected.contains("refs/heads/$branch") ||
-        (rules.branch.source != "default" && render(rules.branch.value,"",job,c)? != branch) { fail refused("protected_branch") }
+    if !d.merge.base.is_empty() { ancestry(tree.path,d.merge.base,d.target,until)? }
+    let rules = publication_rules(flow,job,tree,mut d)?
     let manifests = tree.copy_ignored.clone()
     for name in old.copyPaths { manifests.push(name.clone()) }
     for name in c.copyPaths { manifests.push(name.clone()) }
-    let candidate = verify_history(tree,head,manifests,rules,until,job.marked)?
+    let candidate = verify_history(tree,head,manifests,rules,until,job.marked,d)?
     if d.marker.is_empty() { d.marker = nonce()? }
     let closing = target.primary == c.target
     let input = pull_input(job,c,rules,d.marker,closing,mut candidate,head)?
@@ -257,7 +262,7 @@ priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
     precedence(mut ch,job)?
     if checked_head(tree,until)? != head { fail refused("candidate_changed") }
     if transport(flow.common,c,until)? != url { fail refused("unsafe_transport") }
-    clean_candidate(tree,manifests,until)?
+    clean_candidate(tree,manifests,until,d.merge.base)?
     if publication_issue(flow,job,d.pr)? != issue { fail refused("authorization_changed") }
     d.expected = std.json.encode(intent)
     d.config = std.json.encode(c)
@@ -279,4 +284,15 @@ priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
         let receipt = create_pull(a.env,flow.opts.until,input) ?? ""
         settle_pull(flow,job,mut d,receipt)?
     }
+}
+
+priv fn publication_rules(flow: Flow, job: Job, tree: Work, mut d: Delivery) -> Rules needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let c = flow.config
+    let branch = work_branch(job)
+    let rules = project_rules(Options { state: flow.opts.state.clone(),target: "refs/heads/${c.target}" },flow.common,.Some(c.clone()),tree.base)?
+    d.sources = std.json.encode(Sources { branch: rules.branch.source.clone(), commit: rules.commit.source.clone(),
+        prTitle: rules.pr_title.source.clone(), prBody: rules.pr_body.source.clone() })
+    if rules.protected.contains(branch) || rules.protected.contains("refs/heads/$branch") ||
+        (rules.branch.source != "default" && render(rules.branch.value,"",job,c)? != branch) { fail refused("protected_branch") }
+    rules
 }

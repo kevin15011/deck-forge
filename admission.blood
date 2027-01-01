@@ -20,7 +20,12 @@ priv fn journal(ch: Channel, a: Admission, receipt: str = "", recovering: bool =
                 authorize(mut db, g.flow, g.job)?
                 let .Some(tree) = g.job.tree else { fail wire_error("UNSAFE") }
                 let .Some(seen) = inspect(tree, g.flow.opts.until)? else { fail wire_error("UNSAFE") }
-                let expected_head = if fix { delivery(mut db,a.work)?.published.clone() } else { tree.base.clone() }
+                let saved = delivery(mut db,a.work)?
+                let expected_head = if fix { saved.published.clone() } else { tree.base.clone() }
+                if fix {
+                    if saved.merge.prior.is_empty() { clean_candidate(tree,tree.copy_ignored,g.flow.opts.until,saved.merge.base)? }
+                    else { check_conflict(tree,saved,g.flow.opts.until)? }
+                }
                 if seen.head != expected_head || seen.locked { fail wire_error("UNSAFE") }
             }
             let _ = db.exec("BEGIN")?

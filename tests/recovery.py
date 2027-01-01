@@ -68,6 +68,12 @@ sys.exit(code)
         }
         """ + point, 1)
     source.write_text(before + "priv fn finish_step(" + finish)
+    source = folder / "integration.blood"
+    point = '    let result = std.sys.run_bytes(cmd,16777216)?'
+    assert source.read_text().count(point) == 1
+    source.write_text(source.read_text().replace(point, """
+    if std.sys.Fs.exists("${flow.common}/before-merge")? { let _ = git(flow.common, ["boundary"])? }
+""" + point))
     source = folder / "network.blood"
     before, transport = source.read_text().split("priv fn network(")
     assert transport.count('"/usr/bin/git"') == 1

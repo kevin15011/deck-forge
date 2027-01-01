@@ -1,7 +1,7 @@
 namespace deck_forge
 
 priv fn safe_detail(message: str) -> str {
-    if one_of(message,"assignment_changed account_changed claim_lost feedback_limit secret_detected unsafe_feedback correction_limit no_progress unsafe_transport incomplete_evidence legacy_id remote_unavailable target_moved repository_changed owner_changed label_changed label_removed label_missing issue_changed not_open missing_history ambiguous_history review_mention associated_pr pr_conflict remote_head_changed missing_target session_changed identity_changed protected_branch production_changed candidate_changed history_changed invalid_template commit_convention dirty_checkout unsafe_path unsupported_mode lfs_pointer path_limit commit_limit merge_commit invalid_commit empty_diff no_commit hook_required authorization_changed target_changed") { return message.clone() }
+    if one_of(message,"base_update_limit merge_failed assignment_changed account_changed claim_lost feedback_limit secret_detected unsafe_feedback correction_limit no_progress unsafe_transport incomplete_evidence legacy_id remote_unavailable target_moved repository_changed owner_changed label_changed label_removed label_missing issue_changed not_open missing_history ambiguous_history review_mention associated_pr pr_conflict remote_head_changed missing_target session_changed identity_changed protected_branch production_changed candidate_changed history_changed invalid_template commit_convention dirty_checkout unsafe_path unsupported_mode lfs_pointer path_limit commit_limit merge_commit invalid_commit empty_diff no_commit hook_required authorization_changed target_changed") { return message.clone() }
     for prefix in ["secret_detected ","unsupported_content ","protected_path ","copied_file "] {
         if message.starts_with(prefix) { return message.clone() }
     }
@@ -11,7 +11,8 @@ priv fn safe_detail(message: str) -> str {
 
 priv fn delivery_step(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery, sample: Option<Sample>) needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
     try {
-        if d.kind == "github.pr.create" { settle_pull(flow,job,mut d)? }
+        if d.kind == "git.merge" { reconcile_merge(flow,job,mut d,true)? }
+        else if d.kind == "github.pr.create" { settle_pull(flow,job,mut d)? }
         else if !d.kind.is_empty() { settle_git(flow,job,mut d)? }
         else if job.state == "publishing" { publish(mut ch,flow,job,mut d)? }
         else if one_of(job.state,"monitoring ready fix_queued") {
@@ -53,7 +54,7 @@ priv fn delivery_step(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery, sa
             }
             // A complete but conflicting lookup is terminal for this create
             // key. Keep the receipt for inspection and allow local cleanup.
-            let conflict = d.kind == "github.pr.create" && one_of(reason,"pr_conflict remote_head_changed")
+            let conflict = (d.kind == "github.pr.create" && one_of(reason,"pr_conflict remote_head_changed")) || (d.kind == "git.merge" && reason != "local_read")
             finish_step(flow,job,d,reason,if conflict { "conflict" } else { "" })?
         },
         std.sys.IoError { .. } => finish_step(flow,job,d,"local_read")?,

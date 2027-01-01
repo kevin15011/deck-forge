@@ -106,10 +106,10 @@ def previews(f):
     p.start()
     preview("feedback")
     w.change("update delivery set findings=''")
-    for kind in ("git.fetch", "git.push", "github.pr.create"):
+    for kind in ("git.fetch", "git.merge", "git.push", "github.pr.create"):
         w.change(f"""insert into attempts(operation_key,work_id,kind,expected,outcome,started)
                       select 'pending',id,'{kind}','','intent',1 from work_items""")
-        preview("settle_" + kind)
+        preview("recover_worktree" if kind == "git.merge" else "settle_" + kind)
         w.change("delete from attempts where operation_key='pending'")
     w.change("""insert into attempts(operation_key,work_id,kind,expected,outcome,started)
                 select 'session:'||id,id,'session.create','','unknown',1 from work_items""")

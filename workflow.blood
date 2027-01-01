@@ -95,6 +95,7 @@ priv fn preview_action(mut db: bsqlite.Database, flow: Flow, job: Job, d: Delive
     if job.due > now { return "deferred" }
     if !job.uncertain.is_empty() { return "operation.get" }
     if !job.foreign && !job.session.is_empty() && (!job.stopped || one_of(job.state,"working fixing waiting_user")) { return "observe_session" }
+    if d.kind == "git.merge" { return "recover_worktree" }
     if !d.kind.is_empty() { return "settle_${d.kind}" }
     if job.tree is .Some(tree) && one_of(tree.phase,"creating removing incomplete") { return "recover_worktree" }
     if !job.current {

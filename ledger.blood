@@ -43,7 +43,7 @@ priv fn transition(old: Stage, next: Stage, previous: str, resolved: bool, termi
         .Working | .Fixing => next == .Publishing || next == .WaitingUser || next == .Attention,
         .WaitingUser => resolved && previous == stage_name(next) && (next == .Working || next == .Fixing),
         .Publishing => next == .Monitoring || next == .Attention || next == .Closed || next == .Merged,
-        .Monitoring => next == .FixQueued || next == .Ready || next == .Closed || next == .Merged || next == .Attention,
+        .Monitoring => next == .Publishing || next == .FixQueued || next == .Ready || next == .Closed || next == .Merged || next == .Attention,
         .FixQueued => next == .Fixing || next == .Monitoring || next == .Attention || next == .Closed || next == .Merged,
         .Ready => next == .Monitoring || next == .Attention || next == .Closed || next == .Merged,
         .Attention => resolved && previous == stage_name(next),

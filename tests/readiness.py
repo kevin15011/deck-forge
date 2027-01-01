@@ -60,6 +60,24 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         assert not w.pending()["items"]
         return result
 
+    if case.startswith("evidence-base-"):
+        import base_updates
+        base_updates.exercise(case[14:], f, w, tick, path, work, target)
+        if case == "evidence-base-conflict":
+            # A verified merge remains a valid prefix for later linear corrections.
+            failure = dict(check="FAILURE", text="assertion failed")
+            observe("monitoring", **failure)
+            observe("fix_queued", **failure)
+            observe("fixing", **failure)
+            (path / "a").write_text("fixed")
+            f.git("commit", "-qam", "fix: assertion", cwd=path)
+            w.deck.data.update(phase="completed", stopped=True)
+            tick()
+            tick()
+            assert w.state() == [("monitoring", 0)], rows(f, "select reason from work_items")
+            assert target.read_text().strip() == f.git("rev-parse", "HEAD", cwd=path).decode().strip()
+        return
+
     if case.startswith("evidence-public"):
         data = dict(threads=1, public=True)
         effects = home / "effects"
@@ -357,7 +375,8 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         clean(check="SUCCESS", baseRefOid="d"*40)
         clean(check="SUCCESS")
         _, info = observe("monitoring", **lag, mergeState="BEHIND", strict=True)
-        assert info["detail"] == "updating_branch"
+        # The simulated live target differs from the bare Git ref.
+        assert info["detail"] == "target_moved", info
         clean(**lag, mergeState="BEHIND", strict=False)
         # A third failed local diff read must settle in attention.
         w.change("update workflow set git_reads=2")

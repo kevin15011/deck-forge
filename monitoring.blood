@@ -45,6 +45,7 @@ priv fn settle_observation(mut db: bsqlite.Database, job: Job, mut d: Delivery, 
             if job.state == "ready" || (until > 0 && now >= until) {
                 until = 0
                 d.next = "ready"
+                let _ = db.exec_params("UPDATE delivery SET clean_updates=0 WHERE work_id=?",[value(job.id)])?
                 d.delay = 300_000_000_000
                 d.summary.state = "satisfied"
                 if d.summary.detail != "approval_required" { d.summary.detail = "ready" }
