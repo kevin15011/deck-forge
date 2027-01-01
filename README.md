@@ -93,6 +93,11 @@ If authorization changes, Forge observes any admitted command until it stops,
 preserves local work and releases only a verified unused reservation.
 `claim_release_pending` means cleanup still needs confirmation.
 
+To restart unpublished work after a confirmed release, reapply the approval
+label or assign the issue to yourself again. The next scan creates a separate
+work item. Forge keeps the earlier session, local branch and checkout.
+Unchanged approval and assignment leave the issue stopped.
+
 If the original computer is no longer working on the issue, remove approval
 first. Keep an existing PR and its branch. Without a PR, rename the branch
 to a recovery name to preserve any commits. Remove `forge:started` if present,
