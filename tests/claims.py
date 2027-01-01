@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 
 import cli
-from github import config, install, ok, scan, start
+from github import config, error, install, ok, scan, start
 from ledger import rows
 from rpc import Peer
 
@@ -226,6 +226,79 @@ def release(store, mode):
         ("github.started.remove",), ("github.claim.remove",)]
 
 
+def restart(store, mode):
+    f = candidate(store, "a")
+    setting = store / "a/mode"
+    if mode == "scan-loss":
+        setting.write_text("unassigned")
+        peer = start(f)
+        assert ok(scan(peer, "lost"))["actions"][0]["reason"] == "assignment_changed"
+        peer.close()
+    elif mode == "preclaim":
+        setting.write_text("unassigned")
+        assert not drive(f)[1] and not (store / "ref").exists()
+    else:
+        assert drive(f)[1]
+        setting.write_text("withdraw")
+        assert not drive(f, "end")[1]
+        assert not (store / "ref").exists()
+    assert rows(f, "select state from work_items") == [("detached",)]
+    peer = start(f)
+    setting.write_text("claim")
+    assert ok(scan(peer, "unchanged"))["queued"] == 0
+    setting.write_text("someone")
+    assert ok(scan(peer, "someone"))["queued"] == 0
+    if mode not in ("scan-loss", "preclaim"):
+        setting.write_text("redacted")
+        missing = ok(scan(peer, "missing"))
+        assert not missing["queued"] and missing["actions"][0]["reason"] == "incomplete_evidence", missing
+    if mode == "foreign":
+        f.git("branch", "deck/issue-1-forge")
+    elif mode == "running":
+        rows(f, "update workflow set stopped=0")
+    elif mode == "pending":
+        rows(f, "update issues set claim_state='releasing'")
+    elif mode == "unknown":
+        rows(f, "update attempts set outcome='unknown' where kind='github.claim.remove'")
+    elif mode == "published":
+        rows(f, "insert or ignore into delivery(work_id) select id from work_items")
+        rows(f, "update delivery set published_oid='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'")
+    setting.write_text("reassign")
+    if mode == "pr":
+        setting.write_text("reapprove")
+        (store / "pr-exists").touch()
+    if mode == "reassign":
+        dry = start(f, dry=True)
+        assert ok(scan(dry, "preview", dry=True))["queued"] == 1
+        dry.close()
+        assert rows(f, "select count(*) from issues") == [(1,)]
+        other = start(f)
+        with ThreadPoolExecutor(2) as pool:
+            manual = pool.submit(scan, other, "manual")
+            scheduled = pool.submit(scan, peer, "fresh", "scheduled")
+        for reply in (manual.result(), scheduled.result()):
+            if not reply["ok"]:
+                error(reply, "BUSY")
+        results = [ok(scan(other, "manual")), ok(scan(peer, "fresh", "scheduled"))]
+        other.close()
+        assert sorted(r["queued"] for r in results) == [0, 1], results
+        result = next(r for r in results if r["queued"])
+    else:
+        result = ok(scan(peer, "fresh", "scheduled"))
+    if mode in ("scan-loss", "preclaim", "reassign"):
+        assert result["queued"] == 1, result
+        assert ok(scan(peer, "again"))["queued"] == 0
+        peer.close()
+        assert drive(f, "plan")[1]
+        assert rows(f, "select state from work_items order by rowid") == [("detached",), ("queued",)]
+    else:
+        assert result["queued"] == 0, result
+        if mode == "pr":
+            assert result["actions"][0]["reason"] == "associated_pr"
+        assert rows(f, "select count(*) from issues") == [(1,)]
+        peer.close()
+
+
 def planned(store):
     (store / "label").write_text("custom")
     f = candidate(store, "a")
@@ -246,7 +319,8 @@ if __name__ == "__main__":
         transient(Path(directory))
     with tempfile.TemporaryDirectory() as directory:
         planned(Path(directory))
-    for case, modes in [(release, ("withdraw", "intent", "worker", "push", "pr", "outstanding", "different", "replaced", "no-owner", "before-unmark", "after-unmark",
+    for case, modes in [(restart, ("scan-loss", "preclaim", "reassign", "pending", "unknown", "published", "running", "pr", "foreign")),
+                        (release, ("withdraw", "intent", "worker", "push", "pr", "outstanding", "different", "replaced", "no-owner", "before-unmark", "after-unmark",
                                   "before-delete", "after-delete", "race-delete")),
                         (moved, (False, True)), (race, ("claim", "colleague")),
                         (interruption, ("before-label", "after-label", "before-ref", "after-ref", "before-add", "after-add", "marked")),

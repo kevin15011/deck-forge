@@ -20,10 +20,11 @@ def ledger(f):
 
 def schema_eight(db):
     # Undo only the schema additions when exercising historical upgrades.
+    db.execute("drop index issue_generation")
     db.execute("drop index claim_effects")
     db.execute("drop table dispositions")
     for table, fields in dict(automation="started_label_id",
-        issues="ownership viewer_id claim_host claim_ref claim_base started_label_id started_event_id approval_event_id revocation_reason release_status claim_state revoked_at",
+        issues="generation end_event ownership viewer_id claim_host claim_ref claim_base started_label_id started_event_id approval_event_id revocation_reason release_status claim_state revoked_at",
         delivery="settling_until unresolved_deadline progress_digest last_progress_at").items():
         for field in fields.split():
             db.execute(f"alter table {table} drop column {field}")

@@ -61,7 +61,7 @@ priv fn migrate_nine(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Prob
     }
     let _ = db.exec(AUTOMATION_TABLE.replace("last_issue INTEGER","started_label_id TEXT NOT NULL DEFAULT '', last_issue INTEGER"))?
     let _ = db.exec("INSERT INTO automation(project,binding,revision,enabled,config,policy,last_issue) SELECT * FROM old_automation")?
-    let _ = db.exec(ISSUES_TABLE.replace("UNIQUE(repository,issue)", "ownership TEXT NOT NULL DEFAULT 'candidate' CHECK(ownership IN ('candidate','confirmed','historical','reconcile','manual')),viewer_id TEXT,claim_host TEXT,claim_ref TEXT,claim_base TEXT,started_label_id TEXT,started_event_id TEXT,approval_event_id TEXT,revocation_reason TEXT,release_status TEXT,revoked_at INTEGER,claim_state TEXT CHECK(claim_state IN ('pending','held','marked','releasing','released','unknown')),UNIQUE(repository,issue)"))?
+    let _ = db.exec(ISSUES_TABLE.replace("UNIQUE(repository,issue)", "ownership TEXT NOT NULL DEFAULT 'candidate' CHECK(ownership IN ('candidate','confirmed','historical','reconcile','manual')),viewer_id TEXT,claim_host TEXT,claim_ref TEXT,claim_base TEXT,started_label_id TEXT,started_event_id TEXT,approval_event_id TEXT,revocation_reason TEXT,release_status TEXT,revoked_at INTEGER,claim_state TEXT CHECK(claim_state IN ('pending','held','marked','releasing','released','unknown')),generation INTEGER NOT NULL DEFAULT 0,end_event TEXT"))?
     let _ = db.exec("INSERT INTO issues(repository,issue,number,work_id,revision,config,manual) SELECT * FROM old_issues")?
     let _ = db.exec(WORKFLOW_TABLE)?
     let _ = db.exec(PENDING_TABLE)?
@@ -78,6 +78,7 @@ priv fn migrate_nine(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Prob
     // Claim effects settle by their own operation key, independently of publication.
     // github.label.create, github.claim.create, github.started.add,
     // github.started.remove and github.claim.release use the open kind column.
+    let _ = db.exec("CREATE UNIQUE INDEX issue_generation ON issues(repository,issue,generation)")?
     let _ = db.exec("CREATE INDEX claim_effects ON attempts(work_id,kind,outcome)")?
     let _ = db.exec("CREATE TABLE dispositions(work_id TEXT NOT NULL REFERENCES delivery(work_id), finding_id TEXT NOT NULL, native_id TEXT NOT NULL, object_type TEXT NOT NULL, thread_id TEXT, source_revision TEXT NOT NULL, disposition TEXT, reason TEXT, response_id TEXT, resolution_status TEXT, attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts>=0), PRIMARY KEY(work_id,finding_id,source_revision))")?
     let _ = db.exec("DELETE FROM pending WHERE kind!='initial' OR work_id IN (SELECT work_id FROM issues WHERE issue IS NOT NULL)")?
@@ -86,9 +87,16 @@ priv fn migrate_nine(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Prob
     let _ = db.exec("PRAGMA user_version=9; COMMIT")?
 }
 
-priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+priv fn schema_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
-    if version < 0 || version > 9 { fail refused("Unknown schema. Check the Forge version.") }
+    if version < 0 || version > 9 {
+        fail Problem { code: 3, wire: "STORAGE", message: "Unknown schema. Check the Forge version." }
+    }
+    version
+}
+
+priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let version = schema_version(mut db)?
     if observe { return }
     let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?
     let mode = db.query("PRAGMA journal_mode")?

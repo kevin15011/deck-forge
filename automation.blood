@@ -81,6 +81,7 @@ priv struct ReleaseWork {
 }
 
 priv struct Automation {
+    restarts: Map<str,str> = Map.new<str,str>(), losses: Vec<CandidateLoss> = [],
     viewer: str = "", actor: str = "", approved: u64 = 0, assigned: u64 = 0, incomplete: bool = false,
     draft: Option<IssueDraft> = .None, decision: str = "", view: str = "",
     release: Option<ReleaseWork> = .None,
@@ -205,8 +206,7 @@ priv fn host_binding(host_digest: str, project_id: str, inode: str) -> str {
 }
 
 priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: str, binding: str, inode: str = "") -> Snapshot needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
-    let version = scalar(db.query("PRAGMA user_version")?)
-    if version < 0 || version > 9 { fail wire_error("STORAGE") }
+    let version = schema_version(mut db)?
     if version >= 3 && !opts.key.is_empty() && (!opts.dry || opts.rpc == "work.create") {
         let replay = replay_receipt(mut db, opts)?
         if !replay.is_empty() { return Snapshot { replay } }
@@ -258,19 +258,30 @@ priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: st
 @derive(std.Json)
 priv struct Action { issueId: str, number: i64, reason: str, detail: str = "" }
 
-// Read a short-lived projection. No database handle survives into gh.
-priv fn known_issues(path: str, repository: str) -> Map<str,str> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let ids = Map.new<str,str>()
-    for row in db.query_params("SELECT issue,coalesce(viewer_id,'') FROM issues WHERE repository=? AND issue IS NOT NULL", [value(repository)])?.rows {
-        ids.insert(field(row.vals[0])?,field(row.vals[1])?)
+priv struct Generation { work: str, viewer: str, boundary: str, number: i64, candidate: bool }
+
+// Project the latest generation twice, before GitHub reads and under the scan
+// transaction. A blocked predecessor cannot become a fresh admission by racing
+// a release or another scan.
+priv fn known_issues(mut db: bsqlite.Database, repository: str) -> Map<str,Generation> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let ids = Map.new<str,Generation>()
+    let safe = "w.state IN ('detached','cleaned') AND f.stopped=1 AND w.reserved=0 AND coalesce(i.revocation_reason,'')!='claim_lost' AND coalesce(d.published_oid,'')='' AND d.pr_id IS NULL AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.work_id=i.work_id AND (a.outcome IN ('unknown','intent','held') OR (a.kind IN ('git.push','github.pr.create') AND a.outcome NOT IN ('absent','cancelled'))))"
+    let released = "i.ownership='confirmed' AND i.claim_state='released' AND i.release_status='removed' AND EXISTS(SELECT 1 FROM attempts r WHERE r.operation_key='github.claim.remove:'||i.work_id AND r.work_id=i.work_id AND r.kind='github.claim.remove' AND r.outcome='confirmed' AND r.receipt='absent') AND (i.started_event_id IS NULL OR EXISTS(SELECT 1 FROM attempts m WHERE m.operation_key='github.started.remove:'||i.work_id AND m.work_id=i.work_id AND m.outcome='confirmed' AND m.receipt!=''))"
+    let unclaimed = "i.ownership='candidate' AND i.release_status='unclaimed' AND (i.claim_state IS NULL OR i.claim_state='released') AND NOT EXISTS(SELECT 1 FROM attempts r WHERE r.work_id=i.work_id AND r.kind='github.claim.create' AND r.outcome='confirmed')"
+    let rows = db.query_params("SELECT i.issue,i.work_id,coalesce(i.viewer_id,''),i.generation,CASE WHEN $safe AND (($released) OR ($unclaimed)) THEN coalesce(i.end_event,'') ELSE '' END,w.state='queued' AND i.ownership='candidate' AND (i.claim_state IS NULL OR i.claim_state='released') FROM issues i JOIN work_items w ON w.id=i.work_id JOIN workflow f ON f.work_id=i.work_id LEFT JOIN delivery d ON d.work_id=i.work_id WHERE i.repository=? AND i.issue IS NOT NULL ORDER BY i.generation",[value(repository)])?
+    for row in rows.rows {
+        let v = row.vals
+        ids.insert(field(v[0])?,Generation { work: field(v[1])?, viewer: field(v[2])?, number: integer(v[3])?, boundary: field(v[4])?, candidate: integer(v[5])? == 1 })
     }
     ids
 }
 
 priv fn examine(path: str, c: Config, mut a: Automation, candidates: Vec<IssueRef>, until: u64) -> Vec<Action> needs { std.sys.Fs, std.sys.Process } fails { Problem, bsqlite.Error } {
-    let known = known_issues(path, c.repositoryId)?
+    let known = {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        known_issues(mut db,c.repositoryId)?
+    }
     let actions: Vec<Action> = []
     let start: u64 = 0
     for i in 0..candidates.len() {
@@ -288,19 +299,32 @@ priv fn examine(path: str, c: Config, mut a: Automation, candidates: Vec<IssueRe
         let listed = if item.assignees is .Some(users) {
             assigned(users, a.actor) catch { Problem { message, .. } => { reason = message.clone(); false } }
         } else { reason = "incomplete_evidence"; false }
-        if previous is .Some(actor) && !actor.is_empty() && actor != a.actor {
+        if previous is .Some(old) && !old.viewer.is_empty() && old.viewer != a.actor {
             reason = "account_changed"
+        } else if !listed && reason == "budget_exhausted" && previous is .Some(old) && old.candidate {
+            if until.saturating_sub(now) >= 5_000_000_000 {
+                let end = if until-now < 10_000_000_000 { until } else { now+10_000_000_000 }
+                let evidence = Evidence { actor: a.actor.clone(), assigned: true, capture_loss: true }
+                reason = recheck_issue(c,a.env,end,item,mut evidence) catch { Problem { message, .. } => message.clone() }
+                if reason == "assignment_changed" && !evidence.last_event.is_empty() {
+                    a.losses.push(CandidateLoss { work: old.work.clone(), reason: reason.clone(), boundary: evidence.last_event.clone() })
+                } else { reason = "incomplete_evidence" }
+            }
         } else if !listed {
             if reason == "budget_exhausted" {
                 reason = if previous is .Some(_) { "assignment_changed" } else { "not_assigned" }
             }
-        } else if previous is .Some(_) {
+        } else if previous is .Some(old) && old.boundary.is_empty() {
             a.assigned += 1
             reason = "existing_work"
         } else if until.saturating_sub(now) >= 5_000_000_000 {
             // Bound a single long timeline across all its pages.
             let end = if until-now < 10_000_000_000 { until } else { now+10_000_000_000 }
             let evidence = Evidence { actor: a.actor.clone(), assigned: true }
+            if previous is .Some(old) {
+                evidence.boundary = old.boundary.clone()
+                a.restarts.insert(item.id.clone(),old.work.clone())
+            }
             reason = recheck_issue(c, a.env, end, item, mut evidence) catch { Problem { message, .. } => message.clone() }
             if !one_of(reason, "incomplete_evidence assignment_changed legacy_id not_open label_missing label_removed issue_changed") { a.assigned += 1 }
             // A final page cut short by the run deadline gets first chance next time.
@@ -382,7 +406,7 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
         let saved = {
             let db = bsqlite.Database.open(path)?
             defer bsqlite.Database.close(move db)
-            let rows = db.query_params("SELECT work_id,coalesce(viewer_id,'') FROM issues WHERE repository=? AND issue=?", [value(c.repositoryId),value(item.id)])?
+            let rows = db.query_params("SELECT work_id,coalesce(viewer_id,'') FROM issues WHERE repository=? AND issue=? ORDER BY generation DESC LIMIT 1", [value(c.repositoryId),value(item.id)])?
             if rows.is_empty() { "" } else {
                 evidence.actor = field(rows.rows[0].vals[1])?
                 field(rows.rows[0].vals[0])?
@@ -441,7 +465,7 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
         let _ = db.exec("BEGIN")?
         let result = apply_scan(mut db, scoped, a, common, original, c, actions)?
         if !connected() || std.sync.wait_clock_ns() >= opts.until { fail wire_error("UNSAFE") }
-        let _ = db.exec("COMMIT") catch { _ => fail wire_error("UNKNOWN_OUTCOME") }
+        commit_receipt(mut db)?
         result
     })?
 }
@@ -500,9 +524,10 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
         if !opts.dry && !current.enabled { fail wire_error("DISABLED") }
         if current.config != a.config { fail wire_error("STALE") }
         if opts.rpc == "issue.approve" {
-            let prior = db.query_params("SELECT work_id FROM issues WHERE repository=? AND issue=?", [value(c.repositoryId),value(a.issue)])?
-            if !prior.is_empty() { bind_issues(mut db, project, current.revision, c, true, c.manualPublication, field(prior.rows[0].vals[0])?)? }
-            let held = db.query_params("SELECT w.id,w.previous FROM issues i JOIN work_items w ON i.work_id=w.id WHERE i.repository=? AND i.issue=? AND i.number=? AND i.revision=? AND w.project_id=? AND w.state='attention' AND w.reason='review_mention'", [value(c.repositoryId),value(a.issue),.Int(a.number),.Int(a.expected),value(project)])?
+            let prior = db.query_params("SELECT work_id FROM issues WHERE repository=? AND issue=? ORDER BY generation DESC LIMIT 1", [value(c.repositoryId),value(a.issue)])?
+            let latest = if prior.is_empty() { "" } else { field(prior.rows[0].vals[0])? }
+            if !latest.is_empty() { bind_issues(mut db, project, current.revision, c, true, c.manualPublication, latest)? }
+            let held = db.query_params("SELECT w.id,w.previous FROM issues i JOIN work_items w ON i.work_id=w.id WHERE w.id=? AND i.number=? AND i.revision=? AND w.project_id=? AND w.state='attention' AND w.reason='review_mention'", [value(latest),.Int(a.number),.Int(a.expected),value(project)])?
             if !held.is_empty() {
                 let work = field(held.rows[0].vals[0])?
                 let previous = field(held.rows[0].vals[1])?
@@ -516,6 +541,10 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
                 return answer
             }
         }
+        if !opts.dry && a.reason.is_empty() {
+            for loss in a.losses { let _ = end_candidate(mut db,project,loss)? }
+        }
+        let known = known_issues(mut db,c.repositoryId)?
         let records = registrations(common, opts.until)?
         let items = load_items(mut db)?
         let approved = if a.reason.is_empty() { a.approved } else { 0 }
@@ -528,14 +557,23 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
             if entry.reason == "budget_exhausted" { deferred += 1 }
             else if !a.reason.is_empty() { entry.reason = a.reason.clone() }
             let source = "github:${digest(c.repositoryId)}:${digest(entry.issueId)}"
+            let generation: i64 = 0
             if one_of(entry.reason,"eligible claim_pending") {
-                let branch = issue_branch(entry.number)
-                for record in records { if branch_of(record) == branch { entry.reason = "existing_worktree" } }
-                for item in items { if item.common == common && item.branch == branch { entry.reason = "existing_worktree" } }
-                // Session attempts always reference a work item. Its source survives every stage.
-                if !db.query_params("SELECT work_id FROM issues WHERE repository=? AND issue=? UNION ALL SELECT id FROM work_items WHERE source_key=?",
-                    [value(c.repositoryId), value(entry.issueId), value("automatic:$source")])?.is_empty() {
+                if known.remove(entry.issueId) is .Some(old) {
+                    if old.viewer != a.actor || old.boundary.is_empty() || (a.restarts.get(entry.issueId) ?? "") != old.work {
+                        entry.reason = "existing_work"
+                    } else {
+                        generation = old.number + 1
+                        source = "$source:${old.work}"
+                    }
+                }
+                if !db.query_params("SELECT id FROM work_items WHERE source_key=?",[value("automatic:$source")])?.is_empty() {
                     entry.reason = "existing_work"
+                }
+                if entry.reason != "existing_work" {
+                    let issue = IssueRef { id: entry.issueId.clone(), number: entry.number }
+                    let conflict = branch_conflict(mut db,common,c.repositoryId,issue,generation,records,items,opts.until)?
+                    if !conflict.is_empty() { entry.reason = conflict.clone() }
                 }
             }
             if one_of(entry.reason,"eligible claim_pending") {
@@ -544,8 +582,8 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
                     let work = nonce()?
                     if opts.rpc == "issue.approve" { id = work.clone() }
                     enqueue(mut db, Request { id: work.clone(), project: project.clone(), source: source.clone() }, std.sys.Clock.wall().ns)?
-                    let _ = db.exec_params("INSERT INTO issues(repository,issue,number,work_id,revision,config,viewer_id) VALUES(?,?,?,?,?,?,?)", [value(c.repositoryId), value(entry.issueId),
-                        .Int(entry.number), value(work), .Int(a.expected), value(a.config), value(a.actor)])?
+                    let _ = db.exec_params("INSERT INTO issues(repository,issue,number,work_id,revision,config,viewer_id,generation) VALUES(?,?,?,?,?,?,?,?)", [value(c.repositoryId), value(entry.issueId),
+                        .Int(entry.number), value(work), .Int(a.expected), value(a.config), value(a.actor),.Int(generation)])?
                     let _ = db.exec_params("INSERT INTO workflow(work_id,mentions) VALUES(?,?)", [value(work), value(std.json.encode(a.mentions))])?
                 }
             }

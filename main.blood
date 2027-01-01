@@ -100,7 +100,8 @@ priv fn dispatch(mut db: bsqlite.Database, opts: Options, common: str, resolved:
         scoped.payload = digest("${digest(common)}:${identity(common)?}:${opts.payload}")
         return serve_local(mut db, scoped, common, observe, sample) catch {
             Problem { wire, .. } => fail (local_failure(mut db, scoped, wire) ?? wire_error("UNKNOWN_OUTCOME")),
-            _ => fail (local_failure(mut db, scoped, "STORAGE") ?? wire_error("UNKNOWN_OUTCOME")),
+            std.sys.IoError { .. } => fail (local_failure(mut db, scoped, "STORAGE") ?? wire_error("UNKNOWN_OUTCOME")),
+            e => fail (local_failure(mut db, scoped, database_code(e)) ?? wire_error("UNKNOWN_OUTCOME")),
         }
     }
     let statuses: Vec<Status> = []
@@ -206,8 +207,7 @@ priv fn run(options_in: Options, measured: Option<Sample> = .None) -> str needs 
         if std.sys.Fs.exists(path)? {
             let probe = bsqlite.Database.open(path)?
             defer bsqlite.Database.close(move probe)
-            let version = scalar(probe.query("PRAGMA user_version")?)
-            if version > 9 || version < 0 { fail refused("Unknown schema. Check the Forge version.") }
+            let version = schema_version(mut probe)?
             if reading && version < 6 { return dispatch(mut probe, opts, common, resolved, true)? }
         }
         let db = bsqlite.Database.open_rw(path)?

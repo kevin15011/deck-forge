@@ -232,7 +232,7 @@ priv fn consume(mut db: bsqlite.Database, flow: Flow, args: DecisionArgs) -> str
         let receipt = "{\"workId\":\"${job.id}\",\"decisionId\":\"${args.decisionId}\",\"action\":\"${args.action}\"}"
         let _ = db.exec_params("UPDATE pending SET kind='',source='' WHERE work_id=?",[value(job.id)])?
         let _ = db.exec_params("INSERT INTO decisions VALUES(?,?,?,?)",[value(args.decisionId),value(job.id),value(opts.payload),value(receipt)])?
-        let _ = db.exec("COMMIT")?
+        commit_receipt(mut db)?
         return receipt
     }
     fail wire_error("STALE")

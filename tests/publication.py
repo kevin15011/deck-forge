@@ -10,6 +10,51 @@ from ledger import rows
 from workflow import Workflow, manual, claimed
 
 
+def restart(f):
+    w = claimed(f)
+    tree, = f.cli("list")
+    path = Path(tree["path"])
+    (path / "a").write_text("preserve")
+    f.git("commit", "-qam", "feat: first attempt", cwd=path)
+    head = f.git("rev-parse", "HEAD", cwd=path)
+    w.deck.data.update(phase="cancelled", stopped=True)
+    w.step()
+    assert rows(f, "select claim_state from issues") == [("released",)]
+    old = rows(f, "select * from attempts order by operation_key")
+    assert github.ok(github.scan(w.peer, "unchanged"))["queued"] == 0
+    w.mode.write_text("reapprove")
+    result = github.ok(github.scan(w.peer, "reapproved"))
+    assert result["queued"] == 1, result
+    w.step()
+    assert len(w.decided) == 2 and w.decided[0]["workId"] != w.decided[1]["workId"]
+    assert w.decided[0]["decisionId"] != w.decided[1]["decisionId"]
+    for _ in range(5):
+        w.step()
+        if len(f.cli("list")) == 2:
+            break
+    second, = [t for t in f.cli("list") if t["id"] != tree["id"]]
+    assert second["branch"] != tree["branch"] and second["path"] != tree["path"]
+    for _ in range(4):
+        if len(w.deck.data["turns"]) == 2:
+            break
+        w.step()
+    assert w.deck.data["sessions"] == [tree["id"], second["id"]]
+    next_path = Path(second["path"])
+    (next_path / "a").write_text("new implementation")
+    f.git("commit", "-qam", "feat: second attempt", cwd=next_path)
+    new_head = f.git("rev-parse", "HEAD", cwd=next_path).decode().strip()
+    w.deck.data.update(phase="completed", stopped=True)
+    for _ in range(3):
+        w.step()
+    assert w.state() == [("detached", 0), ("monitoring", 0)], rows(f, "select state,reason from work_items")
+    pr, = json.loads((f.repo.parent / "pr").read_text())
+    assert pr["headRefName"] == tree["branch"] and pr["headRefOid"] == new_head
+    assert not (f.repo.parent / "origin/refs/heads" / second["branch"]).exists()
+    assert f.git("rev-parse", tree["branch"]) == head == f.git("rev-parse", "HEAD", cwd=path)
+    assert rows(f, "select * from attempts where work_id='%s' order by operation_key" % tree["id"]) == old
+    w.peer.close()
+
+
 def reservation(f, case):
     w = claimed(f)
     home = f.repo.parent
@@ -91,6 +136,8 @@ def reservation(f, case):
 
 
 def run_case(f, case):
+    if case == "restart":
+        return restart(f)
     if case.startswith("claim-"):
         return reservation(f, case[6:])
     home = f.repo.parent
@@ -446,6 +493,6 @@ def exercise(case):
 
 
 if __name__ == "__main__":
-    cases = "claim-cancel claim-foreign claim-reassigned claim-merged claim-push-crash claim-closed claim-published-loss claim-published-cancel typed evidence-public-ask evidence-public-review-denied evidence-public-resolve-denied evidence-public-again evidence-public-resolved evidence-public-stranger evidence-public-http evidence-public-graphql evidence-public-partial evidence-public-server evidence-public-text evidence-public-running evidence-public-retry-denied evidence-public-new evidence-public-user evidence-public-discussion evidence-public-fix evidence-public-untrusted evidence-public evidence-public-retry evidence-public-edit evidence-public-unknown evidence-public-plain evidence-trust evidence-merge-only evidence-threads evidence-annotations evidence evidence-revoke evidence-no-fix evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-required evidence-policy evidence-input evidence-replay evidence-crash evidence-settled evidence-host evidence-decision evidence-lower evidence-fix evidence-user evidence-head evidence-free claim-workflow evidence-repeat evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
+    cases = "restart claim-cancel claim-foreign claim-reassigned claim-merged claim-push-crash claim-closed claim-published-loss claim-published-cancel typed evidence-public-ask evidence-public-review-denied evidence-public-resolve-denied evidence-public-again evidence-public-resolved evidence-public-stranger evidence-public-http evidence-public-graphql evidence-public-partial evidence-public-server evidence-public-text evidence-public-running evidence-public-retry-denied evidence-public-new evidence-public-user evidence-public-discussion evidence-public-fix evidence-public-untrusted evidence-public evidence-public-retry evidence-public-edit evidence-public-unknown evidence-public-plain evidence-trust evidence-merge-only evidence-threads evidence-annotations evidence evidence-revoke evidence-no-fix evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-required evidence-policy evidence-input evidence-replay evidence-crash evidence-settled evidence-host evidence-decision evidence-lower evidence-fix evidence-user evidence-head evidence-free claim-workflow evidence-repeat evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         list(pool.map(exercise, sys.argv[1:] or cases.split()))

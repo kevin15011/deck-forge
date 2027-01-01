@@ -187,7 +187,7 @@ priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
     let until = if limit < flow.opts.until { limit } else { flow.opts.until }
     let head = checked_head(tree,until)?
     let branch = work_branch(job)
-    if tree.branch != branch || branch == c.target { fail refused("protected_branch") }
+    if tree.branch != checkout_branch(job) || branch == c.target { fail refused("protected_branch") }
     let url = transport(flow.common,c,until)?
     let target = target_info(c,a.env,until,job)?
     if target.primary == branch { fail refused("protected_branch") }
