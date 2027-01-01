@@ -526,8 +526,9 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
         if current.config != a.config { fail wire_error("STALE") }
         if opts.rpc == "issue.approve" {
             let prior = db.query_params("SELECT work_id FROM issues WHERE repository=? AND issue=? ORDER BY generation DESC LIMIT 1", [value(c.repositoryId),value(a.issue)])?
-            if !prior.is_empty() { bind_issues(mut db, project, current.revision, c, true, c.manualPublication, field(prior.rows[0].vals[0])?)? }
-            let held = db.query_params("SELECT w.id,w.previous FROM issues i JOIN work_items w ON i.work_id=w.id WHERE i.repository=? AND i.issue=? AND i.number=? AND i.revision=? AND w.project_id=? AND w.state='attention' AND w.reason='review_mention' AND i.generation=(SELECT max(j.generation) FROM issues j WHERE j.repository=i.repository AND j.issue=i.issue)", [value(c.repositoryId),value(a.issue),.Int(a.number),.Int(a.expected),value(project)])?
+            let latest = if prior.is_empty() { "" } else { field(prior.rows[0].vals[0])? }
+            if !latest.is_empty() { bind_issues(mut db, project, current.revision, c, true, c.manualPublication, latest)? }
+            let held = db.query_params("SELECT w.id,w.previous FROM issues i JOIN work_items w ON i.work_id=w.id WHERE w.id=? AND i.number=? AND i.revision=? AND w.project_id=? AND w.state='attention' AND w.reason='review_mention'", [value(latest),.Int(a.number),.Int(a.expected),value(project)])?
             if !held.is_empty() {
                 let work = field(held.rows[0].vals[0])?
                 let previous = field(held.rows[0].vals[1])?
