@@ -29,7 +29,7 @@ priv struct Issue {
 priv struct Repository {
     activeIssues: Option<DraftPage> = .None, closedIssues: Option<DraftPage> = .None, recent: Option<DraftPage> = .None, hasIssuesEnabled: bool = true,
     id: str, owner: Entity, label: Option<Entity> = .None, issues: Option<IssueList> = .None,
-    ref: Option<TargetRef> = .None, defaultBranchRef: Option<BranchName> = .None,
+    startedLabel: Option<Entity> = .None, ref: Option<TargetRef> = .None, defaultBranchRef: Option<BranchName> = .None,
     viewerLogin: str = "", matches: Option<PullPage> = .None, actor: str = "", known: Option<Pull> = .None,
     issue: Option<Issue> = .None, pullRequests: Option<Links> = .None
 }
@@ -193,7 +193,10 @@ priv fn eligibility(c: Config, events: Vec<Event>, mut mentions: Vec<str>, own: 
     result
 }
 
-priv struct Evidence { actor: str = "", assigned: bool = false, own: str = "", text: str = "", mentions: Vec<str> = [], read_text: bool = false }
+priv struct Evidence {
+    claiming: bool = false, tip: str = "", label: str = "", marked: bool = false,
+    approval: str = "", application: str = "", removal: str = "",
+    actor: str = "", assigned: bool = false, own: str = "", text: str = "", mentions: Vec<str> = [], read_text: bool = false }
 @derive(std.Json)
 priv struct IssueText { issueId: str, title: str, body: str }
 
@@ -211,6 +214,7 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut 
             args.push("after=${pages.cursor}")
         }
         let query = if evidence.read_text { ISSUE_QUERY.replace("state labels", "state title body labels") } else { ISSUE_QUERY.clone() }
+        if evidence.claiming { query = query.replace(" ref(", " startedLabel:label(name:\"forge:started\"){id} ref(") }
         let repo = graphql(c, env, until, query, args)?
         require_node(repo.actor)?
         if (!item.viewer.is_empty() && item.viewer != repo.actor) ||
@@ -233,8 +237,25 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut 
             return if item.viewer.is_empty() && !evidence.assigned { "not_assigned" } else { "assignment_changed" }
         }
         evidence.assigned = true
-        if started { return "started_elsewhere" }
-        if repo.ref is .Some(_) { return "existing_branch" }
+        if evidence.claiming {
+            let tip = if repo.ref is .Some(ref) { ref.target.oid.clone() } else { "" }
+            if repo.ref is .Some(_) && !oid(tip) { fail incomplete() }
+            let label = if repo.startedLabel is .Some(node) { node.id.clone() } else { "" }
+            if !label.is_empty() { require_node(label)? }
+            if label == c.labelId { return "label_changed" }
+            if !pages.cursor.is_empty() && (tip != evidence.tip || label != evidence.label || started != evidence.marked) { fail incomplete() }
+            if started {
+                let matched = false
+                for l in issue.labels.nodes { if l.id == label && std.text.ascii_lower_str(l.name) == "forge:started" { matched = true } }
+                if !matched { fail incomplete() }
+            }
+            evidence.tip = tip
+            evidence.label = label
+            evidence.marked = started
+        } else {
+            if started { return "started_elsewhere" }
+            if repo.ref is .Some(_) { return "existing_branch" }
+        }
         for pr in issue.closedByPullRequestsReferences.nodes { if pr.id != evidence.own { return "associated_pr" } }
         for pr in prs.nodes {
             if pr.headRefName == branch && pr.id != evidence.own { return "associated_pr" }
@@ -257,6 +278,19 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut 
         if !next_page(mut pages, page.pageInfo, page.totalCount, events.len(), page.nodes.len())? { break }
     }
     let reason = eligibility(c, events, mut evidence.mentions, evidence.own)
+    if evidence.claiming && reason == "eligible" {
+        for event in events {
+            if event.label is .Some(l) {
+                if l.id == c.labelId { evidence.approval = event.id.clone() }
+                if l.id == evidence.label {
+                    if event.kind == "LabeledEvent" { evidence.application = event.id.clone() }
+                    else { evidence.removal = event.id.clone(); evidence.application = "" }
+                }
+            }
+        }
+        if evidence.marked != !evidence.application.is_empty() { fail incomplete() }
+        if evidence.mentions.is_empty() { return "eligible" }
+    }
     if reason == "eligible" && !evidence.mentions.is_empty() { return "review_mention" }
     // No exclusive claim has been verified yet.
     if reason == "eligible" { "claim_pending" } else { reason }

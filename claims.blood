@@ -1,0 +1,225 @@
+namespace deck_forge
+
+// The ref's OID is public. Only this database's recorded 201 proves acquisition.
+@derive(std.Json)
+priv struct Claim {
+    host: str, repository: str, issue: str, viewer: str, ref: str, base: str,
+    target: str, approval: str, label: str, removal: str
+}
+
+priv fn claim_host(path: str, binding: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if st.inode == 0 || !(st.kind is .File) { fail wire_error("STORAGE") }
+    digest("$binding:$path:${st.inode}")
+}
+
+@derive(std.Json)
+priv struct RefError { message: str }
+
+// Only the HTTP status, never gh diagnostics or a subsequent GET, grants ownership.
+priv fn claim_post(c: Config, env: Vec<str>, until: u64, claim: Claim, kind: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("gh")
+    cmd.cwd = "/"
+    cmd.env = .Some(env.clone())
+    let endpoint = if kind == "github.claim.create" { "repos/${c.owner}/${c.repository}/git/refs" } else { "graphql" }
+    cmd.args = ["api",endpoint,"--hostname","github.com","-H","X-Github-Next-Global-ID: 1","--method","POST","--include"]
+    let args: Vec<str> = if kind == "github.claim.create" { ["ref=${claim.ref}","sha=${claim.base}"] }
+        else if kind == "github.label.create" {
+            ["query=mutation ForgeLabel($$repo:ID!){createLabel(input:{repositoryId:$$repo,name:\"forge:started\",color:\"1D76DB\",description:\"Forge has started work on this issue.\"}){label{id}}}", "repo=${claim.repository}"]
+        } else {
+            ["query=mutation ForgeStarted($$issue:ID!,$$started:ID!){addLabelsToLabelable(input:{labelableId:$$issue,labelIds:[$$started]}){clientMutationId}}","issue=${claim.issue}","started=${claim.label}"]
+        }
+    for arg in args { cmd.args.push("-f"); cmd.args.push(arg.clone()) }
+    let left = until.saturating_sub(std.sync.wait_clock_ns())
+    if left == 0 { return "unknown" }
+    cmd.timeout_ns = if left < 5_000_000_000 { left } else { 5_000_000_000 }
+    let result = std.sys.run_bytes(cmd,1048576) catch { std.sys.IoError { .. } => return "unknown" }
+    if result.truncated || result.timed_out { return "unknown" }
+    let .Code { code } = result.status else { return "unknown" }
+    let raw = result.stdout.to_str() ?? ""
+    let parts = raw.replace("\r\n","\n").split("\n\n")
+    if parts.len() < 2 || !parts[0].starts_with("HTTP/") { return "unknown" }
+    let status = parts[0].split("\n")[0].split(" ")
+    if status.len() < 2 { return "unknown" }
+    if code == 0 && status[1] == "201" { return "confirmed" }
+    if status[1] == "422" && parts.len() == 2 {
+        let error: RefError = std.json.decode(parts[1]) catch { std.json.Bad { .. } => return "unknown" }
+        if error.message == "Reference already exists" { return "rejected" }
+    }
+    "unknown"
+}
+
+// The project driver serializes reconciliation. Never hold writer.lock across gh.
+priv fn claim_record(flow: Flow, job: Job, claim: Claim, kind: str, outcome: str, receipt: str = "") needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.with_lock(flow.lock,.ExclusiveNonBlocking,|| -> () {
+        let db = bsqlite.Database.open_rw(flow.path)?
+        defer bsqlite.Database.close(move db)
+        if outcome == "intent" { authorize(mut db,flow,job)? }
+        if claim.host != claim_host(flow.path,flow.binding_full)? { fail wire_error("STALE") }
+        let _ = db.exec("BEGIN")?
+        let key = "$kind:${job.id}"
+        let now = std.sys.Clock.wall().ns
+        if outcome == "intent" {
+            if db.exec_params("INSERT INTO attempts(operation_key,work_id,kind,expected,outcome,started) VALUES(?,?,?,?,'intent',?) ON CONFLICT(operation_key) DO UPDATE SET expected=excluded.expected,outcome='intent',started=excluded.started,finished=NULL,receipt='' WHERE attempts.outcome IN ('absent','rejected')",
+                [value(key),value(job.id),value(kind),value(std.json.encode(claim)),.Int(now)])? != 1 { fail wire_error("STALE") }
+        } else {
+            if db.exec_params("UPDATE attempts SET outcome=?,receipt=?,finished=? WHERE operation_key=? AND work_id=? AND outcome IN ('intent','unknown')",
+                [value(outcome),value(receipt),.Int(now),value(key),value(job.id)])? != 1 { fail wire_error("STALE") }
+        }
+        if kind == "github.claim.create" {
+            let state = if outcome == "intent" { "pending" } else if outcome == "confirmed" { "held" } else if outcome == "unknown" { "unknown" } else { "released" }
+            let _ = db.exec_params("UPDATE issues SET claim_state=?,claim_host=?,claim_ref=?,claim_base=?,approval_event_id=?,started_label_id=?,viewer_id=?,ownership=? WHERE work_id=?",
+                [value(state),value(claim.host),value(claim.ref),value(claim.base),value(claim.approval),value(claim.label),value(claim.viewer),value(if outcome == "confirmed" { "confirmed" } else { "candidate" }),value(job.id)])?
+            let _ = db.exec_params("UPDATE automation SET started_label_id=? WHERE project=?",[value(claim.label),value(flow.project)])?
+        } else if kind == "github.started.add" && outcome == "confirmed" {
+            let _ = db.exec_params("UPDATE issues SET claim_state='marked',started_event_id=? WHERE work_id=?",[value(receipt),value(job.id)])?
+        }
+        let _ = db.exec("COMMIT")?
+    })?
+}
+
+priv fn claim_policy(flow: Flow, job: Job, target: Target) needs { std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let c = flow.config
+    let branch = work_branch(job)
+    if !locator_part(c.owner) || !locator_part(c.repository) || branch == c.target || branch == target.primary { fail refused("claim_lost") }
+    for record in registrations(flow.common,flow.opts.until)? {
+        if branch_of(record) == branch { fail refused("existing_worktree") }
+    }
+    let db = bsqlite.Database.open(flow.path)?
+    defer bsqlite.Database.close(move db)
+    for item in load_items(mut db)? {
+        if item.common == flow.common && item.branch == branch { fail refused("existing_worktree") }
+    }
+    if ref_exists(flow.common,branch)? { fail refused("existing_branch") }
+    // Conventions must come from the verified revision, even on a stale clone.
+    let d = load_delivery(flow,job.id)?
+    if d.kind == "git.fetch" {
+        settle_git(flow,job,mut d)?
+        fail incomplete()
+    }
+    if !d.kind.is_empty() || !d.published.is_empty() || !d.pr.is_empty() { fail refused("claim_lost") }
+    if (commit(flow.common,target.base,flow.opts.until) ?? "") != target.base {
+        fetch_base(flow,job,mut d,target)?
+        fail incomplete()
+    }
+    let rules = project_rules(Options { state: flow.opts.state.clone(),target: "refs/heads/${c.target}" },flow.common,.Some(c.clone()),target.base)?
+    if rules.protected.contains(branch) || rules.protected.contains("refs/heads/$branch") ||
+        (rules.branch.source != "default" && render(rules.branch.value,"",job,c)? != branch) { fail refused("claim_lost") }
+}
+
+// Restart from durable facts after each effect. Label reads can settle a lost
+// label response. A ref read can only disprove ownership or establish absence.
+priv fn acquire(flow: Flow, job: Job, until: u64, cap: str) -> str needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    let .Some(issue) = job.issue else { fail invalid() }
+    let c = flow.config
+    let host = claim_host(flow.path,flow.binding_full)?
+    let created = false
+    let added = false
+    let checked = ""
+    // At most create label, create ref, apply label, confirm event, verify.
+    for step in 0..5 {
+        let db = bsqlite.Database.open(flow.path)?
+        defer bsqlite.Database.close(move db)
+        let row = db.query_params("SELECT coalesce(i.claim_state,''),coalesce(i.started_event_id,''),coalesce(r.expected,''),coalesce(r.receipt,''),coalesce(r.outcome,''),coalesce(l.outcome,''),coalesce(m.outcome,''),coalesce(i.claim_host,''),coalesce(i.revocation_reason,''),i.ownership,coalesce(i.claim_base,''),coalesce(i.claim_ref,''),coalesce(i.started_label_id,''),coalesce(i.approval_event_id,''),coalesce(m.receipt,'') FROM issues i LEFT JOIN attempts r ON r.operation_key='github.claim.create:'||i.work_id LEFT JOIN attempts l ON l.operation_key='github.label.create:'||i.work_id LEFT JOIN attempts m ON m.operation_key='github.started.add:'||i.work_id WHERE i.work_id=?",[value(job.id)])?
+        if row.is_empty() { fail wire_error("STALE") }
+        let v = row.rows[0].vals
+        let state = field(v[0])?
+        let owned = one_of(state,"held marked")
+        if !field(v[8])?.is_empty() || (!field(v[7])?.is_empty() && field(v[7])? != host) { return "claim_lost" }
+        if !owned && field(v[9])? != "candidate" { return "claim_lost" }
+        if !owned {
+            if !can_resume(mut db,job.id)? { return "capacity" }
+            let queue = db.query_params("SELECT eligible,dependencies FROM queue WHERE work_id=? AND action='prepare'",[value(job.id)])?
+            if queue.is_empty() || integer(queue.rows[0].vals[0])? > std.sys.Clock.wall().ns { return "deferred" }
+            if !dependencies_ready(mut db,field(queue.rows[0].vals[1])?)? { return "dependencies" }
+        }
+        if std.sync.wait_clock_ns() >= until { return "budget_exhausted" }
+        let e = Evidence { claiming: true, read_text: true }
+        let reason = recheck_issue(c,a.env,until,issue,mut e)?
+        if reason == "review_mention" {
+            for id in e.mentions { if !job.mentions.contains(id) { return reason } }
+        } else if reason != "eligible" { return reason }
+        let uncertain = one_of(state,"pending unknown")
+        if !owned && !e.tip.is_empty() && uncertain { return "claim_outcome_unknown" }
+        if !owned && e.marked { return "started_elsewhere" }
+        if !owned && !e.tip.is_empty() { return "existing_branch" }
+        let target = target_info(c,a.env,until,job)?
+        if target.actor != e.actor { return "account_changed" }
+        let claim = Claim { host: host.clone(),repository: c.repositoryId.clone(),issue: issue.id.clone(),viewer: e.actor.clone(),
+            ref: "refs/heads/${work_branch(job)}",base: target.base.clone(),target: c.target.clone(),approval: e.approval.clone(),label: e.label.clone(),removal: e.removal.clone() }
+        if owned {
+            let prior: Claim = std.json.decode(field(v[2])?) catch { std.json.Bad { .. } => return "claim_lost", _ => ? }
+            // A target advance does not surrender the original reservation.
+            // Slice 6 will verify ancestry before checkout/publication.
+            let moved = prior.base != claim.base
+            claim.base = prior.base.clone()
+            if field(v[9])? != "confirmed" || field(v[3])? != "201" || field(v[4])? != "confirmed" ||
+                field(v[10])? != prior.base || field(v[11])? != prior.ref || field(v[12])? != prior.label ||
+                field(v[13])? != prior.approval || e.tip != prior.base || std.json.encode(claim) != field(v[2])? { return "claim_lost" }
+            if moved { return "deferred" }
+        }
+        if checked != target.base || state == "marked" {
+            claim_policy(flow,job,target)?
+            checked = target.base.clone()
+        }
+        if !owned {
+            if uncertain { claim_record(flow,job,claim,"github.claim.create","absent")? }
+            if field(v[5])? == "intent" {
+                claim_record(flow,job,claim,"github.label.create",if e.label.is_empty() { "absent" } else { "confirmed" },e.label)?
+            }
+            if e.label.is_empty() {
+                if created || field(v[5])? == "confirmed" { return "claim_pending" }
+                claim_record(flow,job,claim,"github.label.create","intent")?
+                let _ = claim_post(c,a.env,until,claim,"github.label.create")
+                created = true
+                continue
+            }
+            claim_record(flow,job,claim,"github.claim.create","intent")?
+            let outcome = claim_post(c,a.env,until,claim,"github.claim.create")
+            claim_record(flow,job,claim,"github.claim.create",outcome,if outcome == "confirmed" { "201" } else { "" })?
+            if outcome == "rejected" { return "existing_branch" }
+            if outcome != "confirmed" { return "claim_outcome_unknown" }
+            continue
+        }
+        if state == "held" {
+            if field(v[6])? == "intent" {
+                if e.marked {
+                    claim_record(flow,job,claim,"github.started.add","confirmed",e.application)?
+                    continue
+                }
+                claim_record(flow,job,claim,"github.started.add","absent")?
+            } else if e.marked { return "claim_lost" }
+            if added { return "claim_pending" }
+            claim_record(flow,job,claim,"github.started.add","intent")?
+            let _ = claim_post(c,a.env,until,claim,"github.started.add")
+            added = true
+            continue
+        }
+        if !e.marked || field(v[1])? != e.application || field(v[14])? != e.application || field(v[6])? != "confirmed" { return "claim_lost" }
+        if std.sync.wait_clock_ns() >= until { return "budget_exhausted" }
+        if !job.plan.is_empty() { return "validation_pending" }
+        if job.due <= std.sys.Clock.wall().ns { offer_initial(flow,job,e.text,cap)? }
+        return "eligible"
+    }
+    "claim_pending"
+}
+
+priv fn suspend_claim(flow: Flow, job: Job, reason: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.with_lock(flow.lock,.ExclusiveNonBlocking,|| -> () {
+        let db = bsqlite.Database.open_rw(flow.path)?
+        defer bsqlite.Database.close(move db)
+        authorize(mut db,flow,job)?
+        let _ = db.exec("BEGIN")?
+        let _ = db.exec_params("DELETE FROM pending WHERE work_id=?",[value(job.id)])?
+        if reason == "claim_outcome_unknown" {
+            let _ = db.exec_params("UPDATE attempts SET outcome='unknown' WHERE work_id=? AND kind='github.claim.create' AND outcome='intent'",[value(job.id)])?
+            let _ = db.exec_params("UPDATE issues SET claim_state='unknown' WHERE work_id=? AND claim_state='pending'",[value(job.id)])?
+        }
+        if one_of(reason,"claim_lost assignment_changed label_missing label_removed not_open") {
+            let _ = db.exec_params("UPDATE issues SET revocation_reason=?,revoked_at=? WHERE work_id=? AND ownership='confirmed'",[value(reason),.Int(std.sys.Clock.wall().ns),value(job.id)])?
+        }
+        defer_work(mut db,job,reason)?
+        let _ = db.exec("COMMIT")?
+    })?
+}

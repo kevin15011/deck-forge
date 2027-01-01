@@ -34,7 +34,7 @@ priv fn valid_list(items: Vec<str>) -> bool {
 
 priv fn validate_config(c: Config) fails { Problem } {
     let t = c.thresholds
-    if !one_of(c.ownerType, "User Organization") || c.profileRevision < 1 ||
+    if std.text.ascii_lower_str(c.label) == "forge:started" || !one_of(c.ownerType, "User Organization") || c.profileRevision < 1 ||
         c.intervalMinutes < 5 || c.intervalMinutes > 1440 || c.capacity < 1 || c.capacity > GLOBAL_LIMIT ||
         t.cpuPercent < 1 || t.cpuPercent > 100 || t.memoryPercent < 1 || t.memoryPercent > 100 ||
         t.diskPercent < 1 || t.diskPercent > 100 || t.memoryKiB < 1 || t.diskKiB < 1 ||
