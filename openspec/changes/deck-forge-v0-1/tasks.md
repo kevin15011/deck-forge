@@ -31,9 +31,9 @@ See `assigned-issues-and-blockers.md`, section 16, for files, tests and order.
 
 - [x] 9F.1. Protocol 2 and the migration after schema 8, in both repositories
 - [x] 9F.2. Eligibility by assignment and approval label (GH-01)
-- [ ] 9F.3. Exclusive claim and `forge:started` (GH-02, RC-01)
+- [x] 9F.3. Exclusive claim and `forge:started` (GH-02, RC-01)
 - [x] 9F.4. Issues created with the viewer assigned (GH-03)
-- [ ] 9F.5. Complete validation evidence from GitHub (PR-02)
+- [x] 9F.5. Complete validation evidence from GitHub (PR-02)
 - [ ] 9F.6. Publication over the claim, and claim release (PR-03, RC-01)
 - [ ] 9F.7. Findings from eligible authors with one disposition each (AI-01, PR-01)
 - [ ] 9F.8. Readiness without reviewer or check lists (PR-02)
