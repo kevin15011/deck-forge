@@ -61,7 +61,7 @@ priv struct DeploymentPolicy { requiredDeploymentEnvironments: Vec<str> }
 priv struct Run { id: str, databaseId: Option<i64>, runAttempt: i64, workflow: Entity }
 @derive(std.Json)
 priv struct Suite { id: str, workflowRun: Option<Run>, app: Option<App>, commit: ObjectId }
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct Signature { isValid: bool }
 @derive(std.Json)
 priv struct SignedCommit { oid: str, signature: Option<Signature> }

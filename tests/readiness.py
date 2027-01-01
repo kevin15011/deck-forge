@@ -285,6 +285,11 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         observe("monitoring", check="SUCCESS", mode="status")
         clean(check="NEUTRAL")
         observe("monitoring", check="PENDING")
+        w.change("update delivery set unresolved_deadline=1")
+        actions, late = observe("monitoring", check="PENDING", other="PENDING")
+        assert late["notifiedAt"] and any(a["reason"] == "attention" for a in actions)
+        _, remaining = observe("monitoring", check="SUCCESS", other="PENDING")
+        assert "notifiedAt" not in remaining
         clean(check="SKIPPED")
         _, info = observe("monitoring", check="SUCCESS", mode="thread")
         assert not info["unresolvedThreads"] and not w.pending()["items"]

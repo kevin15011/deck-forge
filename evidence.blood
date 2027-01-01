@@ -150,11 +150,12 @@ priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit
         // Multiple workflows can emit the same context. Every distinct run
         // must pass, regardless of the order GitHub returns it in.
         if one_of(outcome,"SUCCESS NEUTRAL SKIPPED") { continue }
-        e.conditions.push("${node.id}:${node.context}")
         if (check && node.status != "COMPLETED") || one_of(outcome,"PENDING EXPECTED") {
+            e.conditions.push("pending:${node.id}")
             e.summary.pending += 1
             continue
         }
+        e.conditions.push("$outcome:${node.id}")
         e.summary.failed += 1
         if outcome == "ACTION_REQUIRED" { e.check_detail = "external_action_required"; continue }
         if !one_of(outcome,"FAILURE ERROR") {
@@ -289,7 +290,7 @@ priv fn policy(flow: Flow, mut obs: Poll, ref: PolicyRef, mut e: Assessment) nee
             if want.integrationId is .Some(n) && n != -1 && (n <= 0 || n != e.apps[i]) { continue }
             found = true
         }
-        if !found && missing.insert(want.context.clone()) { e.conditions.push(want.context.clone()); e.summary.missing += 1; e.summary.pending += 1 }
+        if !found && missing.insert(want.context.clone()) { e.conditions.push("missing:${want.context}"); e.summary.missing += 1; e.summary.pending += 1 }
     }
 }
 
@@ -305,7 +306,7 @@ priv fn verify_restrictions(flow: Flow, mut obs: Poll, r: EvidenceRepo, mut e: A
             if !(commit.signature is .Some(sig) && sig.isValid) {
                 e.blocked = true
                 e.restriction = "signature_required"
-                e.conditions.push(commit.oid.clone())
+                e.conditions.push("signature:${commit.oid}")
             }
         }
         if !head { fail incomplete() }
@@ -331,7 +332,7 @@ priv fn verify_restrictions(flow: Flow, mut obs: Poll, r: EvidenceRepo, mut e: A
         e.facts.push("deployment:$name:$id:$status")
         if status != "SUCCESS" {
             e.blocked = true
-            e.conditions.push(name.clone())
+            e.conditions.push("deployment:$name")
             if e.restriction.is_empty() { e.restriction = "deployment_required" }
         }
     }

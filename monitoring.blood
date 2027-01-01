@@ -180,8 +180,15 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     if e.summary.acceptable && key == d.evidence && d.summary.acceptable { e.summary.first = d.summary.first }
     d.evidence = key.clone()
     if !e.summary.acceptable && (e.candidates.is_empty() || e.summary.detail != "validation_pending") {
+        // Track one outstanding validation condition. A sibling starting or
+        // finishing must not renew its deadline or repeat its notice.
+        if e.conditions.is_empty() { e.conditions.push(e.summary.detail.clone()) }
         e.conditions.sort()
-        e.summary.condition = digest("${p.headRefOid}:${e.summary.detail}:${std.json.encode(e.conditions)}")
+        for condition in e.conditions {
+            let id = digest("${p.headRefOid}:$condition")
+            if e.summary.condition.is_empty() { e.summary.condition = id.clone() }
+            if d.summary.condition == id { e.summary.condition = id.clone(); break }
+        }
     }
     d.summary = e.summary.clone()
     d.next = "monitoring"
