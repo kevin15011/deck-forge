@@ -46,7 +46,8 @@ Forge SHALL revalidate this before planning, preparation, session admission, pub
 
 ### Requirement: Exclusive automatic work (GH-02)
 Forge SHALL acquire an eligible issue by atomically creating its deterministic remote work branch, and SHALL add the `forge:started` label before offering the issue for planning. A matching branch name, commit, account or label alone SHALL NOT establish ownership.
-Another installation's started label, an existing branch, worktree, session, processed record or associated PR in any state SHALL prevent admission. Scheduled and manual scans SHALL share one ledger and admit each issue at most once.
+Another installation's started label, an existing branch, worktree, session, processed record or associated PR in any state SHALL prevent admission. Scheduled and manual scans SHALL share one ledger and admit each issue at most once per authorization.
+After work ends without a publication and any claim has been confirmed released, Forge SHALL admit the issue again only when its approval label or the viewer's assignment was applied after that work ended. The new attempt SHALL be separate work and SHALL preserve the earlier record, session and checkout.
 
 #### Scenario: Overlapping scans
 - **GIVEN** an issue linked to an open, closed or merged PR
@@ -62,6 +63,17 @@ Another installation's started label, an existing branch, worktree, session, pro
 - **GIVEN** an installation that lost an acquisition
 - **WHEN** the issue is later released and is still eligible
 - **THEN** that installation can acquire it
+
+#### Scenario: Approved again after cancellation
+- **GIVEN** work cancelled before publication whose reservation and started label were confirmed removed
+- **WHEN** the user removes and applies the approval label again, or is assigned again
+- **THEN** the next scan admits the issue as new work without a manual reset
+- **AND** the earlier session, commits and checkout remain available
+
+#### Scenario: Cancelled without new approval
+- **GIVEN** cancelled work whose approval and assignment did not change afterwards
+- **WHEN** scans repeat
+- **THEN** the issue is not admitted again
 
 #### Scenario: Lost acquisition response
 - **GIVEN** a branch creation whose result is unknown

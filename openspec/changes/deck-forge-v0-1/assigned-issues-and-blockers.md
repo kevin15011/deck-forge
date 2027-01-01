@@ -250,6 +250,12 @@ A failed claim release remains visible and recoverable. It cannot silently free 
 
 This is a narrow change to the present exclusion of remote branch deletion in `openspec/changes/deck-forge-v0-1/proposal.md:17`. Deletion of implementation branches remains outside scope.
 
+### Starting again after a release
+
+A released issue restarts through fresh activity alone. Compare GitHub's immutable timeline: an approval `LabeledEvent` or an `AssignedEvent` for the viewer must postdate the recorded end of the earlier work. Unchanged approval never restarts it. The same rule applies to local candidates that lost authorization before acquiring a claim.
+
+Create a new work item with its own operation keys, claim generation and local checkout. The remote branch keeps its deterministic name because it is the exclusion mechanism. The earlier checkout, local branch and history stay untouched, so the new attempt uses a distinct local branch when the original name is taken. Published work, a PR, an unresolved effect, a running command or an unconfirmed release continues to prevent a restart.
+
 ### Recovery after a dead or wiped machine
 
 Provide this guidance in Deck when a claim is stranded:
@@ -458,6 +464,15 @@ Continue the existing secret screening, bounded excerpts, control-character remo
 
 **Residual risk:** An authorized App can repeat untrusted input in its own output. A session sharing the user's unrestricted account can also access GitHub independently. Input filtering materially reduces exposure but cannot provide process isolation for YOLO sessions.
 
+### Volume
+
+Long messages and busy conversations are ordinary. They must not stop the work or force a question to the user.
+
+- Resolve each author's permission once per observation. Bound lookups by distinct authors, separately from the evidence read budget.
+- Offer complete text within a bounded total. When everything does not fit, offer a deterministic first batch and continue with the next after its decisions are stored. Exceeding a batch is not a failure.
+- Mark a message truncated only when it exceeds the batch by itself. A truncated conversation comment or review without an inline thread may be `irrelevant`. Other rejections still require complete text.
+- Do not offer a finding again when the same source revision already has a stored `already_fixed`, `false_positive` or `irrelevant` decision. An edit creates a new revision.
+
 ## 11. Correction, explanation and resolution
 
 ### Decisions
@@ -531,7 +546,7 @@ A snapshot qualifies when:
 - GitHub mergeability and applicable policy are known.
 - All required validation and observed current checks are acceptable.
 - No actionable feedback, unresolved required conversation or outstanding mutation remains.
-- Every remaining restriction is established to be human approval or the final human merge action.
+- Every remaining restriction is established to be human approval or the final human merge action. Rules that only constrain how or by whom the merge is performed, such as linear history, push restrictions or a merge queue, belong to that final action. They do not hold readiness.
 
 Record the first qualifying observation. Require a second complete qualifying observation at least **five minutes later** with the same semantic evidence digest. Poll every minute during settlement.
 
