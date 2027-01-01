@@ -44,7 +44,7 @@ priv fn jobs(flow: Flow) -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqli
 }
 
 priv fn read_jobs(mut db: bsqlite.Database, flow: Flow, only: str = "") -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
-    let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads,coalesce(u.operation_key,''),coalesce(i.manual,''),coalesce(d.session_host,'') FROM workflow f LEFT JOIN delivery d ON d.work_id=f.work_id JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (?='' OR w.id=?) AND (w.state NOT IN ('detached','cleaned') OR f.stopped=0 OR u.kind IS NOT NULL) ORDER BY f.due,coalesce(d.observed,0),w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project),value(only),value(only)])?
+    let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads,coalesce(u.operation_key,''),coalesce(i.manual,''),coalesce(d.session_host,''),coalesce(i.viewer_id,'') FROM workflow f LEFT JOIN delivery d ON d.work_id=f.work_id JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (?='' OR w.id=?) AND (w.state NOT IN ('detached','cleaned') OR f.stopped=0 OR u.kind IS NOT NULL) ORDER BY f.due,coalesce(d.observed,0),w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project),value(only),value(only)])?
     let .Some(a) = flow.opts.automation else { fail invalid() }
     let list: Vec<Job> = []
     for row in rows.rows {
@@ -52,7 +52,7 @@ priv fn read_jobs(mut db: bsqlite.Database, flow: Flow, only: str = "") -> Vec<J
         let tree: Option<Work> = std.json.decode(field(v[15])?) catch { _ => fail wire_error("STORAGE") }
         let mentions: Vec<str> = std.json.decode(field(v[5])?) catch { _ => fail wire_error("STORAGE") }
         let manual = field(v[21])?
-        let issue: Option<IssueRef> = if manual.is_empty() { .Some(IssueRef { id: field(v[1])?, number: integer(v[2])? }) } else { .None }
+        let issue: Option<IssueRef> = if manual.is_empty() { .Some(IssueRef { id: field(v[1])?, number: integer(v[2])?, viewer: field(v[23])? }) } else { .None }
         let enabled = if manual.is_empty() { flow.scanning } else { flow.manual }
         let host = field(v[22])?
         let session = field(v[13])?
@@ -506,6 +506,22 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
         let issueId: Option<str> = if job.issue is .Some(issue) { .Some(issue.id.clone()) } else { .None }
         let number: Option<i64> = if job.issue is .Some(issue) { .Some(issue.number) } else { .None }
         let hold = automation_hold(job)
+        // Revalidate discovery before planning, even while acquisition is held.
+        if hold == "claim_pending" && job.current && job.state == "queued" && job.plan.is_empty() && holds.len() < 64 {
+            let .Some(a) = flow.opts.automation else { fail invalid() }
+            let .Some(issue) = job.issue else { fail invalid() }
+            let evidence = Evidence {}
+            let now = std.sync.wait_clock_ns()
+            let remaining = flow.opts.until.saturating_sub(now)
+            if remaining < 5_000_000_000 {
+                hold = "budget_exhausted"
+                partial = true
+            } else {
+                let end = if remaining > 11_000_000_000 { now+10_000_000_000 } else { flow.opts.until-1_000_000_000 }
+                hold = recheck_issue(flow.config, a.env, end, issue, mut evidence) catch { Problem { message, .. } => message.clone() }
+            }
+            if hold == "incomplete_evidence" { partial = true }
+        }
         if job.state != "attention" && !hold.is_empty() {
             blocked += 1
             if holds.len() < 64 { holds.push(HeldWork { issueId, number, workId: job.id.clone(), reason: hold.clone(), detail: hold.clone() }) } else { partial = true }

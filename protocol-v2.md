@@ -110,6 +110,7 @@ Each action identifies the issue by node ID and number. Queued counts local cand
 | legacy_id | GitHub returned an ID outside the requested next-generation format. |
 | incomplete_evidence | Missing or inconsistent data, invalid pagination, partial GraphQL failure, authentication, rate limit, timeout or capture limit. Retry with a new key. |
 | not_open, label_missing, label_removed, missing_history, ambiguous_history | The current issue and its ordered label events do not establish eligibility. |
+| account_changed | The signed-in GitHub account differs from the account observed earlier. |
 | not_assigned, assignment_changed | Assignment is absent or has changed. |
 | started_elsewhere, existing_branch | Another installation or existing branch prevents acquisition. |
 | claim_pending, claim_outcome_unknown, claim_lost, claim_release_pending | Claim reconciliation is needed before another automatic action. |
@@ -177,7 +178,7 @@ Actions include publishing, monitoring, validation_pending, fix_queued, fixing, 
 
 Every envelope uses v=2. Upgrade Deck if Forge rejects the hello version and upgrade Forge if Deck reports an incompatible peer. No fallback is allowed.
 
-Run summaries include approved and assignedToViewer counts and, when observed, viewerLogin. Until assignment observation is available, assignedToViewer counts only confirmed observations and remains zero. Issue creation receipts include the boolean assignedToViewer. False means assignment is unconfirmed, including historical receipts.
+Run summaries include approved and assignedToViewer counts and, when observed, viewerLogin. Only complete assignee lists count toward assignedToViewer. A partial scan cannot establish that no approved issue is assigned. Issue creation receipts include the boolean assignedToViewer. False means assignment is unconfirmed, including historical receipts.
 
 work.inspect.pr reports pendingChecks, failedChecks, unresolvedThreads, actionableFindings, correctionCount, correctionLimit, optional settlingUntil (UTC milliseconds), detail and the GitHub URL. validation_pending holds automatic readiness until current evidence can be established.
 
