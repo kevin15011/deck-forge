@@ -1,0 +1,329 @@
+namespace deck_forge
+
+// One remote operation per observation. A successful transport is never a receipt.
+@derive(std.Json)
+priv struct ResponseIntent {
+    kind: str, repository: str = "", pr: str = "", head: str = "", actor: str = "",
+    native: str = "", revision: str = "", disposition: str = "", thread: str = "",
+    conversation: str = "", reply: str = "", marker: str = "", payload: str = "",
+    reviewer: str = "", login: str = "", submitted: str = "",
+    run: i64 = 0, attempt: i64 = 0, workflow: str = "", misses: i64 = 0
+}
+priv struct ResponseEntry { key: str, intent: ResponseIntent, receipt: str }
+priv struct Conversation {
+    id: str, resolved: bool, reply: bool, resolve: bool, fingerprint: str = "",
+    discussion: bool = false, unverified: u64 = 0
+}
+
+priv fn response_history(flow: Flow, work: str) -> Vec<ResponseEntry> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let db = bsqlite.Database.open(flow.path)?
+    defer bsqlite.Database.close(move db)
+    let entries: Vec<ResponseEntry> = []
+    for row in db.query_params("SELECT operation_key,expected,receipt FROM attempts WHERE work_id=? AND kind IN ('github.reply','github.resolve','github.rereview','github.rerun') AND outcome IN ('intent','confirmed') ORDER BY rowid",[value(work)])?.rows {
+        let intent: ResponseIntent = std.json.decode(field(row.vals[1])?) catch { _ => fail wire_error("STORAGE") }
+        entries.push(ResponseEntry { key: field(row.vals[0])?, intent, receipt: field(row.vals[2])? })
+    }
+    entries
+}
+
+priv fn response_body(reason: str, head: str, marker: str) -> str fails { Problem } {
+    let text = strip_controls(reason).trim().replace("@","＠")
+    let lower = std.text.ascii_lower_str(text)
+    // Break the keyword itself, including mixed case and cross-repository references.
+    let start: u64 = 0
+    let safe = ""
+    for i in 0..lower.len() {
+        if lower.byte(i) >= 128 { continue }
+        let tail = lower[i..lower.len()]
+        if i > 0 && alphanumeric(lower.byte(i-1)) { continue }
+        if tail.starts_with("fix") || tail.starts_with("close") || tail.starts_with("resolve") {
+            safe.push(text[start..i+1])
+            safe.push("·")
+            start = i+1
+        }
+    }
+    safe.push(text[start..text.len()])
+    if text.is_empty() || reason.len() > 4096 || lower.contains("deck-forge:reply:") || secret(reason) || secret(text) || secret(safe) { fail refused("unsafe_feedback") }
+    "$safe\n\nVerified on $head.\n\n<!-- deck-forge:reply:$marker -->"
+}
+
+priv fn matching_reply(note: Record, intent: ResponseIntent) -> bool {
+    note.thread == intent.thread && note.author is .Some(author) && author.id == intent.actor &&
+        (note.body ?? "").contains("<!-- deck-forge:reply:${intent.marker} -->")
+}
+
+priv fn own_response(note: Record, e: Assessment) -> bool {
+    for entry in e.history {
+        if entry.intent.kind == "reply" && (note.id == entry.receipt || matching_reply(note,entry.intent)) { return true }
+    }
+    false
+}
+
+priv fn observe_conversation(mut e: Assessment, thread: Record, notes: Vec<Record>) fails { Problem } {
+    let .Some(resolved) = thread.isResolved else { fail incomplete() }
+    let conversation = Conversation { id: thread.id.clone(), resolved, reply: thread.viewerCanReply ?? true, resolve: thread.viewerCanResolve ?? true }
+    let revisions: Vec<str> = []
+    for note in notes {
+        if note.kind != "PullRequestReviewComment" { fail incomplete() }
+        let comment = note.clone()
+        comment.thread = thread.id.clone()
+        comment.path = thread.path.clone()
+        comment.isOutdated = thread.isOutdated
+        if !own_response(comment,e) {
+            revisions.push(digest(std.json.encode(comment)))
+            if comment.author is .Some(actor) && actor.kind == "User" {
+                let body = std.text.ascii_lower_str(comment.body ?? "")
+                for phrase in ["do not resolve","don't resolve","leave open","keep open","keep this open","discuss","before resolving","wait for me"] {
+                    if body.contains(phrase) { conversation.discussion = true }
+                }
+            }
+        }
+        e.comments.push(move comment)
+    }
+    conversation.unverified = revisions.len()
+    revisions.sort()
+    conversation.fingerprint = digest(std.json.encode(revisions))
+    e.threads.push(move conversation)
+}
+
+@derive(std.Json)
+priv struct Requested { users: Vec<Collaborator> }
+
+priv fn review_requests(flow: Flow, mut obs: Poll, d: Delivery, mut e: Assessment) needs { std.sys.Process } fails { Problem } {
+    let needed = e.review_decision == "CHANGES_REQUESTED" && d.corrections > 0
+    for entry in e.history {
+        if entry.intent.kind == "rereview" && entry.receipt.is_empty() { needed = true }
+    }
+    if !needed { return }
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    if obs.calls >= 29 { fail incomplete() }
+    obs.calls += 1
+    let cmd = std.sys.command("gh")
+    cmd.cwd = "/"
+    cmd.env = .Some(a.env.clone())
+    cmd.args = ["api","--hostname","github.com","-H","X-Github-Next-Global-ID: 1",
+        "repos/${flow.config.owner}/${flow.config.repository}/pulls/${d.number}/requested_reviewers?per_page=100"]
+    let left = obs.until.saturating_sub(std.sync.wait_clock_ns())
+    if left == 0 { fail incomplete() }
+    cmd.timeout_ns = if left < 5_000_000_000 { left } else { 5_000_000_000 }
+    let result = std.sys.run_bytes(cmd,262144) catch { _ => fail incomplete() }
+    if result.truncated || result.timed_out || !(result.status is .Code { code: 0 }) { fail incomplete() }
+    let raw = result.stdout.to_str() catch { _ => fail incomplete() }
+    let requested: Requested = std.json.decode(raw) catch { _ => fail incomplete() }
+    if requested.users.len() >= 100 { fail incomplete() }
+    e.requests = requested.users.clone()
+}
+
+priv fn response_receipt(intent: ResponseIntent, e: Assessment) -> str {
+    if intent.kind == "reply" {
+        let found = ""
+        for note in e.comments {
+            if !matching_reply(note,intent) { continue }
+            if !found.is_empty() || digest(note.body ?? "") != intent.payload { return "" }
+            found = note.id.clone()
+        }
+        return found
+    }
+    if intent.kind == "resolve" {
+        for thread in e.threads {
+            if thread.id == intent.thread && thread.resolved { return thread.id.clone() }
+        }
+    }
+    if intent.kind == "rereview" {
+        for user in e.requests { if user.node_id == intent.reviewer { return user.node_id.clone() } }
+        for note in e.comments {
+            if note.kind == "PullRequestReview" && note.author is .Some(actor) && actor.id == intent.reviewer &&
+                (note.submittedAt ?? "") > intent.submitted { return note.id.clone() }
+        }
+    }
+    if intent.kind == "rerun" {
+        for check in e.checks {
+            if check.checkSuite is .Some(suite) && suite.commit.oid == intent.head && suite.workflowRun is .Some(run) &&
+                run.id == intent.native && run.workflow.id == intent.workflow && (run.databaseId ?? 0) == intent.run &&
+                run.runAttempt > intent.attempt { return "${run.id}:${run.runAttempt}" }
+        }
+    }
+    ""
+}
+
+priv fn reconcile_responses(flow: Flow, job: Job, mut e: Assessment) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    for index in 0..e.history.len() {
+        let entry = e.history[index].clone()
+        if !entry.receipt.is_empty() { continue }
+        let intent = entry.intent.clone()
+        let receipt = response_receipt(intent,e)
+        if receipt.is_empty() { intent.misses += 1 }
+        std.sys.Fs.with_lock(flow.lock,.ExclusiveNonBlocking,|| -> () {
+            let db = bsqlite.Database.open_rw(flow.path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("BEGIN")?
+            if db.exec_params("UPDATE attempts SET expected=?,receipt=?,outcome=?,finished=? WHERE work_id=? AND operation_key=? AND outcome='intent'",
+                [value(std.json.encode(intent)),value(receipt),value(if receipt.is_empty() { "intent" } else { "confirmed" }),
+                if receipt.is_empty() { .Null } else { .Int(std.sys.Clock.wall().ns) },value(job.id),value(entry.key)])? != 1 { fail wire_error("STALE") }
+            if !receipt.is_empty() {
+                if intent.kind == "reply" {
+                    let _ = db.exec_params("UPDATE dispositions SET response_id=? WHERE work_id=? AND source_revision=?",[value(receipt),value(job.id),value(intent.revision)])?
+                } else if intent.kind == "resolve" {
+                    let _ = db.exec_params("UPDATE dispositions SET resolution_status='confirmed' WHERE work_id=? AND thread_id=? AND response_id IS NOT NULL",[value(job.id),value(intent.thread)])?
+                }
+            }
+            let _ = db.exec("COMMIT")?
+        })?
+        e.history[index].receipt = receipt.clone()
+        if receipt.is_empty() {
+            e.blocked = true
+            if intent.misses >= 3 { e.hold = "${intent.kind}_outcome_unknown" }
+        }
+    }
+}
+
+priv fn next_response(d: Delivery, mut e: Assessment) -> Option<ResponseIntent> {
+    for entry in e.history {
+        let intent = entry.intent
+        if entry.receipt.is_empty() { return .None }
+        if intent.thread.is_empty() { continue }
+        for thread in e.threads {
+            if thread.id != intent.thread || thread.resolved { continue }
+            if intent.kind == "resolve" || thread.fingerprint != intent.conversation {
+                e.hold = "renewed_objection"
+                return .None
+            }
+            if response_receipt(intent,e) != entry.receipt {
+                e.hold = "reply_changed"
+                return .None
+            }
+        }
+    }
+    if !e.hold.is_empty() || e.permissions_incomplete || (e.summary.strict && e.summary.behind) { return .None }
+    for run in e.retry_runs {
+        let used = false
+        for entry in e.history {
+            if entry.intent.kind == "rerun" && entry.intent.head == d.published && entry.intent.workflow == run.workflow.id && entry.intent.native == run.id { used = true }
+        }
+        if !used {
+            return .Some(ResponseIntent { kind: "rerun", native: run.id.clone(), workflow: run.workflow.id.clone(),
+                run: run.databaseId ?? 0, attempt: run.runAttempt })
+        }
+    }
+    if !e.candidates.is_empty() { return .None }
+    for response in e.responses {
+        let sent = false
+        for entry in e.history {
+            if entry.intent.kind == "reply" && entry.intent.revision == response.revision { sent = true }
+        }
+        if sent { continue }
+        let intent = response.clone()
+        for thread in e.threads {
+            if thread.id != intent.thread { continue }
+            if !thread.reply { e.hold = "reply_unavailable"; return .None }
+            intent.conversation = thread.fingerprint.clone()
+        }
+        return .Some(move intent)
+    }
+    for thread in e.threads {
+        if thread.resolved { continue }
+        for entry in e.history {
+            if entry.intent.kind != "reply" || entry.intent.thread != thread.id { continue }
+            if thread.unverified > 0 && !e.summary.conversations { e.hold = "unverified_conversation"; return .None }
+            if thread.discussion { e.hold = "discussion_requested"; return .None }
+            if !thread.resolve { e.hold = "resolve_unavailable"; return .None }
+            return .Some(ResponseIntent { kind: "resolve", thread: thread.id.clone(), conversation: thread.fingerprint.clone(), reply: entry.receipt.clone() })
+        }
+    }
+    if d.corrections > 0 && e.review_decision == "CHANGES_REQUESTED" {
+        for review in e.comments {
+            if review.kind != "PullRequestReview" || review.state != "CHANGES_REQUESTED" { continue }
+            let .Some(actor) = review.author else { continue }
+            if actor.kind != "User" || !locator_part(actor.login) || !(review.authorCanPushToRepository ?? false) { continue }
+            let skip = false
+            let last = (review.submittedAt ?? "").clone()
+            for user in e.requests { if user.node_id == actor.id { skip = true } }
+            for entry in e.history {
+                if entry.intent.reviewer == actor.id && entry.intent.head == d.published { skip = true }
+            }
+            for other in e.comments {
+                if other.kind != "PullRequestReview" || !(other.author is .Some(user) && user.id == actor.id) { continue }
+                if (other.submittedAt ?? "") > last { last = (other.submittedAt ?? "").clone() }
+                if one_of(other.state,"APPROVED CHANGES_REQUESTED") && (other.submittedAt ?? "") > (review.submittedAt ?? "") { skip = true }
+            }
+            if !skip {
+                return .Some(ResponseIntent { kind: "rereview", reviewer: actor.id.clone(), login: actor.login.clone(),
+                    native: review.id.clone(), submitted: last })
+            }
+        }
+    }
+    .None
+}
+
+priv fn send_response(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery, mut intent: ResponseIntent, actor: str) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Fs } fails { Problem, bsqlite.Error, std.sys.IoError } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    intent.actor = actor.clone()
+    intent.repository = flow.config.repositoryId.clone()
+    intent.pr = d.pr.clone()
+    intent.head = d.published.clone()
+    let endpoint = "graphql"
+    let data = "{}"
+    let key = "github.${intent.kind}:${job.id}:"
+    let repo = "repos/${flow.config.owner}/${flow.config.repository}"
+    if intent.kind == "reply" {
+        key.push(intent.revision)
+        intent.marker = nonce()?
+        let body = response_body(intent.payload,d.published,intent.marker)?
+        if body.contains(ch.cap) { fail refused("unsafe_feedback") }
+        intent.payload = digest(body)
+        let inline = !intent.thread.is_empty()
+        let operation = if inline { "addPullRequestReviewThreadReply" } else { "addComment" }
+        let input = if inline { "AddPullRequestReviewThreadReplyInput" } else { "AddCommentInput" }
+        let field_name = if inline { "pullRequestReviewThreadId" } else { "subjectId" }
+        let id = if inline { intent.thread.clone() } else { d.pr.clone() }
+        let query = "mutation ForgeReply($$input:$input!){$operation(input:$$input){clientMutationId}}"
+        data = "{\"query\":${std.json.encode(query)},\"variables\":{\"input\":{\"$field_name\":${std.json.encode(id)},\"body\":${std.json.encode(body)}}}}"
+        d.summary.detail = "addressing_feedback"
+    } else if intent.kind == "resolve" {
+        key.push(intent.thread)
+        let query = "mutation ForgeResolve($$input:ResolveReviewThreadInput!){resolveReviewThread(input:$$input){thread{id isResolved}}}"
+        data = "{\"query\":${std.json.encode(query)},\"variables\":{\"input\":{\"threadId\":${std.json.encode(intent.thread)}}}}"
+        d.summary.detail = "resolving_threads"
+    } else if intent.kind == "rerun" {
+        key.push("${d.published}:${intent.workflow}:${intent.native}")
+        endpoint = "$repo/actions/runs/${intent.run}/rerun-failed-jobs"
+        d.summary.detail = "retrying_check"
+    } else if intent.kind == "rereview" {
+        key.push("${d.published}:${intent.reviewer}")
+        endpoint = "$repo/pulls/${d.number}/requested_reviewers"
+        data = "{\"reviewers\":[${std.json.encode(intent.login)}]}"
+        d.summary.detail = "awaiting_rereview"
+    } else { fail invalid() }
+
+    let .Some(tree) = job.tree else { fail invalid() }
+    if checked_head(tree,flow.opts.until)? != d.published { fail refused("candidate_changed") }
+    clean_candidate(tree,flow.config.copyPaths,flow.opts.until)?
+    if publication_issue(flow,job,d.pr)? != d.issue { fail refused("production_changed") }
+    let latest = target_info(flow.config,a.env,flow.opts.until,job)?
+    if latest.base != d.target || latest.actor != actor { fail refused("authorization_changed") }
+    let pr = known_pull(flow,job,d)?
+    if pr.state != "OPEN" { fail incomplete() }
+    check_head(flow,job,d,pr)?
+    precedence(mut ch,job)?
+    std.sys.Fs.with_lock(flow.lock,.ExclusiveNonBlocking,|| -> () {
+        let db = bsqlite.Database.open_rw(flow.path)?
+        defer bsqlite.Database.close(move db)
+        authorize(mut db,flow,job)?
+        if pull_intent(mut db,job.id)?.actor != actor { fail refused("account_changed") }
+        if db.exec_params("INSERT OR IGNORE INTO attempts(operation_key,work_id,kind,expected,outcome,started) VALUES(?,?,?,?,'intent',?)",
+            [value(key),value(job.id),value("github.${intent.kind}"),value(std.json.encode(intent)),.Int(std.sys.Clock.wall().ns)])? != 1 { fail wire_error("STALE") }
+    })?
+    d.summary.acceptable = false
+    d.summary.first = 0
+    d.delay = 0
+    // The next complete read determines whether GitHub applied the operation.
+    let _ = github_post(a.env,flow.opts.until,endpoint,data) catch {
+        Problem { .. } => { d.summary.detail = "mutation_pending"; return },
+        std.sys.IoError { .. } => { d.summary.detail = "mutation_pending"; return },
+    }
+}
+
+priv fn pending_response(e: Assessment) -> bool {
+    for entry in e.history { if entry.receipt.is_empty() { return true } }
+    false
+}

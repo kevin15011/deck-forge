@@ -106,9 +106,12 @@ attention. Forge screens feedback before shortening long excerpts.
 A `no_fix` decision cannot clear failed checks, incomplete evidence or
 human objections. A branch behind its target stays pending.
 
-Corrections use the original session and update the existing PR. Human change
-requests, user intervention, exhausted budgets and unverified changes require
-attention. A ready PR still needs human review and merging. Forge keeps
+Corrections use the original session and update the existing PR. Forge posts
+evidence-backed explanations publicly, verifies replies before resolving
+conversations and requests another review when appropriate. It can retry
+failed jobs once for an identified infrastructure failure. A renewed objection,
+user intervention or an uncertain reply needs human attention. See
+[public feedback and recovery](protocol-v2.md#public-feedback-and-recovery). A ready PR still needs human review and merging. Forge keeps
 polling and revokes readiness when evidence stops satisfying policy.
 
 For automatic work, use a complete clone with one matching origin. Forge

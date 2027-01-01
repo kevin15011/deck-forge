@@ -80,6 +80,7 @@ priv struct Record {
     @std.Json(raw: true) editor: str = "", @std.Json(raw: true) lastEditedAt: str = "",
     submittedAt: Option<str> = .None, updatedAt: str = "", createdAt: str = "",
     completedAt: Option<str> = .None, startedAt: Option<str> = .None,
+    viewerCanReply: Option<bool> = .None, viewerCanResolve: Option<bool> = .None,
     isResolved: Option<bool> = .None, isOutdated: Option<bool> = .None, path: str = "",
     line: Option<i64> = .None, thread: str = "", pullRequestReview: Option<Entity> = .None
 }

@@ -11,6 +11,10 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
     fixture = Path(__file__).with_name("validation_fixture.py").read_text()
     rest = """if sys.argv[1:3] == ["api", "--hostname"]:
     assert sys.argv[3:6] == ["github.com", "-H", "X-Github-Next-Global-ID: 1"]
+    if sys.argv[6].startswith("repos/owner/repo/pulls/1/requested_reviewers"):
+        users = [dict(node_id="U_a")] if (home / "requested").exists() else []
+        print(json.dumps(dict(users=users)))
+        sys.exit(0)
     assert sys.argv[6].startswith("repos/owner/repo/collaborators/") and sys.argv[6].endswith("/permission")
     login = sys.argv[6].split("/")[-2]
     if login in ("offline", "owner"):
@@ -45,6 +49,102 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         assert not w.pending()["items"]
         return result
 
+    if case.startswith("evidence-public"):
+        data = dict(threads=1, public=True)
+        effects = home / "effects"
+        def log():
+            return [json.loads(line) for line in effects.read_text().splitlines()] if effects.exists() else []
+        if case.endswith("retry"):
+            data = dict(check="TIMED_OUT", workflow=True)
+            for _ in range(3):
+                observe("monitoring", **data)
+            assert log() == [["retry", 77]], log()
+            assert rows(f, "select outcome from attempts where kind='github.rerun'") == [("confirmed",)]
+            return
+        if case.endswith("untrusted"):
+            data = dict(mode="thread", classic=True, check="SUCCESS")
+        if case.endswith("discussion"):
+            data.update(discussion=True)
+        if case.endswith("fix"):
+            data.update(human=True, push=True, decision="CHANGES_REQUESTED")
+            observe("monitoring", **data)
+            item, = w.pending()["items"]
+            w.decide(correction(item))
+            observe("fixing", **data)
+            (path / "a").write_text("new guard")
+            f.git("commit", "-qam", "fix: guard", cwd=path)
+            w.deck.data.update(phase="completed", stopped=True)
+            tick()
+            tick()
+            assert w.state() == [("monitoring",0)] and not log()
+        if case.endswith("plain"):
+            data = dict(comments=[[dict(kind="Bot", id="BOT_1"), "report"]])
+        observe("monitoring", **data)
+        pending, = w.pending()["items"]
+        ids = correction(pending)["evidenceIds"]
+        if case.endswith("untrusted"):
+            assert len(ids) == 1 and w.deck.feedback[0]["source"] == "independent"
+            assert "excluded" not in str(w.deck.feedback) and "example.test" not in str(w.deck.feedback)
+        reason = "Guard in parser.rs line 9 handles @alice FIXES #42"
+        args = dict(workId=work, decisionId=pending["decisionId"], action="no_fix", reason="guarded",
+                    dispositions=[dict(id=i, action="already_fixed", reason=reason) for i in ids])
+        github.error(w.peer.call("work.decide", **dict(args, dispositions=[dict(id=i, action="already_fixed",
+                     reason="ghp_"+"X"*36) for i in ids])), "INVALID")
+        w.decide(args)
+        if case.endswith("user"):
+            w.deck.data["queued"].append("intervention")
+            observe("attention", **data)
+            assert not log()
+            return
+        observe("monitoring", **data)
+        assert len(log()) == 1, log()
+        op, payload = log()[0]
+        assert "@" not in payload["body"] and "fixes" not in payload["body"].lower()
+        assert "parser.rs" in payload["body"] and rows(f,"select published_oid from delivery")[0][0] in payload["body"]
+        if case.endswith("unknown"):
+            for _ in range(2):
+                observe("monitoring", **data, hide=True)
+            _, info = observe("attention", **data, hide=True)
+            assert info["detail"] == "reply_outcome_unknown" and len(log()) == 1
+            return
+        if case.endswith("new"):
+            observe("attention", **data, reopen=True)
+            assert len(log()) == 1
+            return
+        if case.endswith("edit"):
+            observe("attention", **data, edit=True)
+            assert len(log()) == 1
+            return
+        if case.endswith("plain"):
+            assert op == "addComment" and payload["subjectId"] == "PR_1"
+            _, first = clean(**data)
+            _, later = clean(**data, hide=True)
+            assert later["settlingUntil"] == first["settlingUntil"]
+            assert len(log()) == 1
+            return
+        if case.endswith("discussion"):
+            observe("attention", **data)
+            assert len(log()) == 1
+            return
+        if case.endswith("untrusted"):
+            observe("monitoring", **data)
+            assert log()[1:] == [["resolveReviewThread", {"threadId":"TH_1"}]]
+            clean(**data)
+            return
+        assert op == "addPullRequestReviewThreadReply" and payload["pullRequestReviewThreadId"] == "TH_busy0"
+        observe("monitoring", **data)
+        assert log()[1:] == [["resolveReviewThread", {"threadId":"TH_busy0"}]], log()
+        if case.endswith("fix"):
+            for _ in range(3):
+                _, info = observe("monitoring", **data)
+            assert info["detail"] == "awaiting_rereview" and len(log()) == 3
+            assert rows(f, "select outcome from attempts where kind='github.rereview'") == [("confirmed",)]
+            return
+        clean(**data)
+        assert rows(f,"select outcome from attempts where kind in ('github.reply','github.resolve')") == [("confirmed",)]*2
+        observe("attention", **data, reopen=True)
+        assert len(log()) == 2
+        return
     failure = dict(check="FAILURE", text="assertion failed")
     if case == "evidence-merge-only":
         update = dict(id="R_push", kind="UPDATE", parameters=None)
@@ -82,7 +182,9 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             w.decide(dict(workId=work, decisionId=pending["decisionId"], action="no_fix", reason="guarded",
                           dispositions=[dict(id=i, action="false_positive", reason="already guarded") for i in ids]))
         assert found == {(f"TH_busy{i}", f"note {j}") for i in range(40) for j in range(21 if i == 0 else 1)}
-        clean(threads=40)
+        observe("monitoring", threads=40)
+        assert not w.pending()["items"]
+        assert rows(f,"select count(*) from attempts where kind='github.reply' and outcome='intent'") == [(1,)]
         for fault in ("duplicate", "missing", "total", "cursor"):
             _, info = observe("monitoring", threads=1, fault=fault)
             assert info["evidenceState"] == "incomplete" and not w.pending()["items"], fault
@@ -442,7 +544,10 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         clean(check="SUCCESS", classic=True, strict=False, mergeState="BEHIND")
         observe("monitoring", check="SUCCESS", mode="thread", resolved=True)
         _, info = observe("monitoring", check="SUCCESS", mode="thread", classic=True)
-        assert info["unresolvedThreads"] == 1 and not w.pending()["items"]
+        assert info["unresolvedThreads"] == 1
+        item, = w.pending()["items"]
+        correction(item)
+        assert w.deck.feedback[0]["source"] == "independent"
         return
     if case == "evidence-review":
         _, pr = clean(check="SUCCESS")

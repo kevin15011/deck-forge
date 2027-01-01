@@ -12,6 +12,8 @@ priv struct Finding { threadId: str = "", nativeId: str, objectType: str, source
 @derive(std.Json)
 priv struct Feedback { pr: str, head: str, target: str, paths: Vec<str> = [], findings: Vec<Finding> = [] }
 priv struct Assessment {
+    history: Vec<ResponseEntry> = [], threads: Vec<Conversation> = [], responses: Vec<ResponseIntent> = [],
+    retry_runs: Vec<Run> = [], review_decision: str = "", requests: Vec<Collaborator> = [],
     summary: EvidenceSummary = EvidenceSummary {}, facts: Vec<str> = [], candidates: Vec<str> = [],
     observed: Vec<ObservedCheck> = [], requirements: Vec<Requirement> = [], apps: Vec<i64> = [],
     comments: Vec<Record> = [], checks: Vec<Record> = [], check_detail: str = "", merge_checks: bool = false,
@@ -160,6 +162,9 @@ priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit
         e.summary.failed += 1
         if outcome == "ACTION_REQUIRED" { e.check_detail = "external_action_required"; continue }
         if !one_of(outcome,"FAILURE ERROR") {
+            if !is_test && node.checkSuite is .Some(suite) && suite.workflowRun is .Some(run) && (run.databaseId ?? 0) > 0 {
+                e.retry_runs.push(run.clone())
+            }
             if e.check_detail.is_empty() { e.check_detail = "retrying_check" }
             continue
         }
@@ -409,33 +414,52 @@ priv fn reviews(flow: Flow, mut obs: Poll, d: Delivery, mut e: Assessment) needs
         e.comments.push(review.clone())
     }
     let comments = Connection { owner: "PullRequestReviewThread", name: "comments", fields: "id kind:__typename $AUTHOR body createdAt updatedAt commit{oid} pullRequestReview{id}" }
-    for thread in records(flow,mut obs,d.pr,Connection { owner: "PullRequest", name: "reviewThreads", fields: "id isResolved isOutdated path line ${nested_field(comments)}" })? {
+    for thread in records(flow,mut obs,d.pr,Connection { owner: "PullRequest", name: "reviewThreads", fields: "id viewerCanReply viewerCanResolve isResolved isOutdated path line ${nested_field(comments)}" })? {
         let .Some(resolved) = thread.isResolved else { fail incomplete() }
         if !(thread.isOutdated is .Some(_)) || thread.path.is_empty() { fail incomplete() }
-        if resolved { continue }
-        if e.summary.conversations {
+        if resolved {
+            let pending = false
+            for entry in e.history {
+                if entry.intent.thread == thread.id && entry.receipt.is_empty() { pending = true }
+            }
+            if !pending { continue }
+        }
+        if !resolved && e.summary.conversations {
             e.summary.unresolved += 1
             e.facts.push(digest(thread.id))
         }
-        for note in records(flow,mut obs,thread.id,comments,.Some(thread.nested.clone()))? {
-            if note.kind != "PullRequestReviewComment" { fail incomplete() }
-            let comment = note.clone()
-            comment.thread = thread.id.clone()
-            comment.path = thread.path.clone()
-            comment.isOutdated = thread.isOutdated
-            e.comments.push(move comment)
-        }
+        observe_conversation(mut e,thread,records(flow,mut obs,thread.id,comments,.Some(thread.nested.clone()))?)?
     }
     for note in e.comments {
+        if own_response(note,e) { continue }
+        let closed = false
+        for thread in e.threads {
+            if thread.id == note.thread && thread.resolved { closed = true }
+        }
+        if closed { continue }
         let .Some(author) = note.author else { continue }
         if (note.body ?? "").trim().is_empty() { continue }
         let trusted = trusted_message(flow,mut obs,note,author,mut e) catch {
             Problem { .. } => { e.permissions_incomplete = true; false },
         }
         if !trusted { continue }
+        for index in 0..e.threads.len() {
+            if e.threads[index].id == note.thread { e.threads[index].unverified -= 1 }
+        }
         require_node(note.id)?
         if note.updatedAt.is_empty() { fail incomplete() }
         let category = if note.kind == "IssueComment" { "comment" } else if note.thread.is_empty() { "review" } else { "thread" }
         candidate_finding(note,category,author.id,mut e,note.path,note.body ?? "")?
+    }
+    for thread in e.threads {
+        if thread.resolved || thread.unverified == 0 || !e.summary.conversations || e.permissions_incomplete { continue }
+        for note in e.comments {
+            if note.thread == thread.id && !own_response(note,e) {
+                let structural = note.clone()
+                structural.updatedAt = thread.fingerprint.clone()
+                candidate_finding(structural,"thread","independent",mut e,note.path,"Required conversation. Independently inspect the affected diff. Use already_fixed only with verified evidence, otherwise ask_user.")?
+                break
+            }
+        }
     }
 }

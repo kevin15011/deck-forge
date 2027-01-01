@@ -93,7 +93,7 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     let r = read_snapshot(flow,mut obs,d)?
     let p = r.pullRequest
     if p.headRefName != work_branch(job) { fail refused("remote_head_changed") }
-    let e = Assessment {}
+    let e = Assessment { history: response_history(flow,job.id)?, review_decision: (p.reviewDecision ?? "").clone() }
     e.facts.push("${r.id}:${p.id}:${r.ref.target.oid}:${p.headRefOid}:${p.mergeable}:${p.mergeStateStatus}:${p.isDraft}")
     d.summary.detail = "checks_incomplete"
     if p.potentialMergeCommit is .Some(tested) { checks(flow,mut obs,d,tested,true,mut e)? }
@@ -103,6 +103,7 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     verify_restrictions(flow,mut obs,r,mut e)?
     d.summary.detail = "reviews_incomplete"
     reviews(flow,mut obs,d,mut e)?
+    review_requests(flow,mut obs,d,mut e)?
     d.summary.detail = "snapshot_changed"
     if std.json.encode(read_snapshot(flow,mut obs,d)?) != std.json.encode(r) || std.sync.wait_clock_ns() >= obs.until { fail incomplete() }
     d.summary.detail = "mergeability_unknown"
@@ -154,16 +155,24 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     if !e.candidates.is_empty() {
         let db = bsqlite.Database.open(flow.path)?
         defer bsqlite.Database.close(move db)
-        let settled = Set.new<str>()
-        for row in db.query_params("SELECT source_revision FROM dispositions WHERE work_id=? AND disposition IN ('already_fixed','false_positive','irrelevant')",[value(job.id)])?.rows {
-            let _ = settled.insert(field(row.vals[0])?)
+        let settled = Map.new<str,ResponseIntent>()
+        for row in db.query_params("SELECT source_revision,disposition,reason FROM dispositions WHERE work_id=? AND disposition IN ('already_fixed','false_positive','irrelevant')",[value(job.id)])?.rows {
+            let revision = field(row.vals[0])?
+            settled.insert(revision.clone(),ResponseIntent { kind: "reply", revision, disposition: field(row.vals[1])?, payload: field(row.vals[2])? })
         }
         let checks: Vec<str> = []
         let messages: Vec<str> = []
         for raw in e.candidates {
             let item: Finding = std.json.decode(raw) catch { _ => fail incomplete() }
             if one_of(item.category,"check status") { checks.push(raw.clone()) }
-            else if !settled.contains(item.sourceRevision) { messages.push(raw.clone()) }
+            else if settled.remove(item.sourceRevision) is .Some(choice) {
+                if choice.disposition != "irrelevant" {
+                    let response = choice.clone()
+                    response.native = item.nativeId.clone()
+                    response.thread = item.threadId.clone()
+                    e.responses.push(move response)
+                }
+            } else { messages.push(raw.clone()) }
         }
         // A failed check may never be waived by a no_fix batch.
         for raw in messages { checks.push(raw.clone()) }

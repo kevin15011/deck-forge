@@ -22,6 +22,18 @@ if "ForgeEvidence(" in query:
                 pr["headRefOid"] = "d"*40
         marker.touch()
 elif "ForgePage(" in query:
+    effects = home / "effects"
+    log = [json.loads(line) for line in effects.read_text().splitlines()] if effects.exists() else []
+    def replies(parent):
+        if spec.get("hide"):
+            return []
+        return [dict(id=f"IC_forge{i}", kind="IssueComment" if parent == "PR_1" else "PullRequestReviewComment",
+                     author=dict(id="U_owner", login="owner", kind="User"), body=payload["body"],
+                     updatedAt="later", editor=None, lastEditedAt=None)
+                for i,(op,payload) in enumerate(log)
+                if op.startswith("add") and parent in (payload.get("subjectId"),payload.get("pullRequestReviewThreadId"))]
+    if key == "PR_1" and "page:comments(" in query:
+        nodes.extend(replies(key))
     if spec.get("runs") and key.startswith("SC_"):
         nodes.extend(dict(run, id=f"CR_{i}", context=f"build {i}") for i in range(2, spec["runs"]+1))
     if key.startswith("SC_"):
@@ -32,6 +44,9 @@ elif "ForgePage(" in query:
                 if item["conclusion"] == "PENDING":
                     item.update(status="IN_PROGRESS", conclusion=None, completedAt=None)
                 item["checkSuite"] = dict(item["checkSuite"], id="CS_" + item["id"], workflowRun=None)
+                if spec.get("workflow"):
+                    item["checkSuite"]["workflowRun"] = dict(id="WR_run", databaseId=77,
+                        runAttempt=1+len(log), workflow=dict(id="WF_main"))
         if spec.get("rerun"):
             nodes[1]["checkSuite"] = nodes[0]["checkSuite"]
         if key == "SC_test":
@@ -65,6 +80,8 @@ elif "ForgePage(" in query:
                 node["author"].update(login="stranger", id="U_stranger")
     if "page:reviews(" in query:
         for node in nodes:
+            if spec.get("human"):
+                node["author"]["login"] = "a"
             node.update(kind="PullRequestReview", authorCanPushToRepository=spec.get("push", False),
                         editor=None, lastEditedAt=None)
             if spec.get("edited"):
@@ -84,11 +101,22 @@ elif "ForgePage(" in query:
             items = [dict(id=f"RC_{parent}_{i}", kind="PullRequestReviewComment", body=f"note {i}",
                           author=dict(kind="Bot", id="BOT_1"), editor=None, lastEditedAt=None,
                           updatedAt="now", commit=dict(oid=head)) for i in range(count)]
+            if spec.get("public"):
+                items = items[:1]
+                if spec.get("discussion"):
+                    items[0].update(body="please do not resolve",author=dict(kind="User",login="writer",id="U_writer"))
+                if spec.get("edit"):
+                    items[0]["body"] = "changed"
+                if spec.get("reopen"):
+                    items.append(dict(items[0], id="RC_new", body="still wrong"))
+                items.extend(replies(parent))
         elif parent == "TH_1":
             login = "writer" if spec.get("trusted") else "stranger"
             items = [dict(id="RC_1", kind="PullRequestReviewComment", editor=None, lastEditedAt=None,
                           author=dict(kind="User", login=login, id="U_"+login), updatedAt="now",
                           body="trusted" if login == "writer" else "excluded https://example.test")]
+            if replies(parent):
+                return page(items + [dict(items[0],id="RC_2",commit=dict(oid=head),createdAt="now")] + replies(parent))
             return page(items, 2, "more")
         else:
             notes = spec.get("notes", []) if parent == "CR_1" else []
@@ -107,6 +135,9 @@ elif "ForgePage(" in query:
     if "page:reviewThreads(" in query:
         nodes.extend(dict(id=f"TH_busy{i}", isResolved=False, isOutdated=False, path="a", line=1)
                      for i in range(spec.get("threads", 0)))
+        for node in nodes:
+            if ["resolveReviewThread", {"threadId":node["id"]}] in log and not spec.get("reopen"):
+                node.update(isResolved=True)
     nested = re.search(r"nested:(comments|annotations)\(first:(\d+)", query)
     if nested and spec.get("fault") != "missing":
         for item in nodes:

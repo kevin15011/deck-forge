@@ -70,22 +70,27 @@ priv struct MutationResult { data: MutationData }
 
 // A receipt constrains the following lookup. Silence never means rejection.
 priv fn create_pull(env: Vec<str>, until: u64, input: PullInput) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let payload = "{\"query\":${std.json.encode(CREATE_PULL)},\"variables\":{\"input\":${std.json.encode(input)}}}"
+    let raw = github_post(env,until,"graphql",payload)?
+    let reply: MutationResult = std.json.decode(raw) catch { _ => fail incomplete() }
+    let id = reply.data.createPullRequest.pullRequest.id
+    require_node(id)?
+    id
+}
+
+priv fn github_post(env: Vec<str>, until: u64, endpoint: str, payload: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
     let cmd = std.sys.command(trusted_gh()?)
     cmd.cwd = "/"
     cmd.env = .Some(env.clone())
-    cmd.args = ["api","graphql","--hostname","github.com","-H","X-Github-Next-Global-ID: 1","--method","POST","--input","-"]
+    cmd.args = ["api",endpoint.clone(),"--hostname","github.com","-H","X-Github-Next-Global-ID: 1","--method","POST","--input","-"]
     let left = until.saturating_sub(std.sync.wait_clock_ns())
     if left == 0 { fail incomplete() }
     cmd.timeout_ns = if left > 30_000_000_000 { 30_000_000_000 } else { left }
-    let payload = "{\"query\":${std.json.encode(CREATE_PULL)},\"variables\":{\"input\":${std.json.encode(input)}}}"
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
     child.write_all(payload) catch { _ => {
         std.sys.IoChild.abort(move child)
         fail incomplete()
     } }
     let result = std.sys.IoChild.close(move child)?
-    let reply: MutationResult = std.json.decode(result.stdout) catch { _ => fail incomplete() }
-    let id = reply.data.createPullRequest.pullRequest.id
-    require_node(id)?
-    id
+    result.stdout.clone()
 }

@@ -23,6 +23,8 @@ priv fn validate_feedback(mut db: bsqlite.Database, job: Job, data: Feedback, ra
         for item in data.findings {
             if choice.id != item.id { continue }
             found = true
+            if item.source == "independent" && !one_of(choice.action,"already_fixed ask_user wait fix") { fail invalid() }
+            if choice.action == "irrelevant" && !db.query_params("SELECT 1 FROM dispositions WHERE work_id=? AND source_revision=? AND disposition='fix'",[value(job.id),value(item.sourceRevision)])?.is_empty() { fail invalid() }
             if one_of(choice.action,"already_fixed false_positive irrelevant") &&
                 (one_of(item.category,"check status") || (item.truncated &&
                     !(choice.action == "irrelevant" && item.threadId.is_empty() && one_of(item.category,"comment review")))) { fail invalid() }

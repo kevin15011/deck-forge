@@ -95,10 +95,27 @@ if store.exists():
             if mode == "after-add":
                 os.kill(os.getppid(), signal.SIGKILL)
         sys.exit()
+if "repos/owner/repo/actions/runs/77/rerun-failed-jobs" in sys.argv:
+    assert "POST" in sys.argv
+    with (home / "effects").open("a") as log:
+        print(json.dumps(["retry",77]),file=log)
+    sys.exit(1)
+if "repos/owner/repo/pulls/1/requested_reviewers" in sys.argv and "POST" in sys.argv:
+    assert json.load(sys.stdin) == {"reviewers":["a"]}
+    with (home / "effects").open("a") as log:
+        print(json.dumps(["request","a"]),file=log)
+    (home / "requested").touch()
+    sys.exit(1)
 assert sys.argv[1:5] == ["api", "graphql", "--hostname", "github.com"]
 assert sys.argv[5:7] == ["-H", "X-Github-Next-Global-ID: 1"]
 if "--input" in sys.argv:
     request = json.load(sys.stdin)
+    for operation in ("addComment", "addPullRequestReviewThreadReply", "resolveReviewThread"):
+        if operation+"(input:" in request["query"]:
+            assert request["query"].count("mutation ") == 1
+            with (home / "effects").open("a") as log:
+                print(json.dumps([operation, request["variables"]["input"]]), file=log)
+            sys.exit(1)  # effect persisted, response lost
     if "createIssue(input:" in request["query"]:
         mode = (home / "mode").read_text()
         payload = request["variables"]["input"]
