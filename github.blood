@@ -194,7 +194,7 @@ priv fn eligibility(c: Config, events: Vec<Event>, mut mentions: Vec<str>, own: 
 }
 
 priv struct Evidence {
-    claiming: bool = false, tip: str = "", label: str = "", marked: bool = false,
+    releasing: bool = false, removed: str = "", claiming: bool = false, tip: str = "", label: str = "", marked: bool = false,
     approval: str = "", application: str = "", removal: str = "",
     actor: str = "", assigned: bool = false, own: str = "", text: str = "", mentions: Vec<str> = [], read_text: bool = false }
 @derive(std.Json)
@@ -224,7 +224,7 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut 
         let .Some(prs) = repo.pullRequests else { fail incomplete() }
         require_node(issue.id)?
         if issue.id != item.id || issue.number != item.number { return "issue_changed" }
-        if issue.state != "OPEN" { return "not_open" }
+        if !evidence.releasing && issue.state != "OPEN" { return "not_open" }
         if !complete(issue.labels)? || !complete(prs)? || !complete(issue.closedByPullRequestsReferences)? { fail incomplete() }
         let present = false
         let started = false
@@ -232,8 +232,8 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut 
             if label.id == c.labelId { present = true }
             if std.text.ascii_lower_str(label.name) == "forge:started" { started = true }
         }
-        if !present { return "label_missing" }
-        if !assigned(issue.assignees, repo.actor)? {
+        if !evidence.releasing && !present { return "label_missing" }
+        if !evidence.releasing && !assigned(issue.assignees, repo.actor)? {
             return if item.viewer.is_empty() && !evidence.assigned { "not_assigned" } else { "assignment_changed" }
         }
         evidence.assigned = true
@@ -278,13 +278,14 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut 
         if !next_page(mut pages, page.pageInfo, page.totalCount, events.len(), page.nodes.len())? { break }
     }
     let reason = eligibility(c, events, mut evidence.mentions, evidence.own)
+    if evidence.releasing && one_of(reason,"missing_history label_removed ambiguous_history") { reason = "eligible" }
     if evidence.claiming && reason == "eligible" {
         for event in events {
             if event.label is .Some(l) {
                 if l.id == c.labelId { evidence.approval = event.id.clone() }
                 if l.id == evidence.label {
                     if event.kind == "LabeledEvent" { evidence.application = event.id.clone() }
-                    else { evidence.removal = event.id.clone(); evidence.application = "" }
+                    else { evidence.removed = evidence.application.clone(); evidence.removal = event.id.clone(); evidence.application = "" }
                 }
             }
         }

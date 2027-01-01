@@ -6,15 +6,16 @@ priv fn production_changed(old: Config, c: Config) -> bool {
         std.json.encode(old.copyPaths) != std.json.encode(c.copyPaths)
 }
 
-priv fn publication_issue(flow: Flow, job: Job, own: str) -> str needs { std.sys.Process } fails { Problem } {
+priv fn publication_issue(flow: Flow, job: Job, own: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let .Some(a) = flow.opts.automation else { fail invalid() }
-    let evidence = Evidence { read_text: true, own: own.clone() }
+    let evidence = Evidence { read_text: true, claiming: job.marked, own: own.clone() }
     bindings(flow.config,a.env,flow.opts.until,!job.manual.is_empty())?
     let .Some(source) = job.issue else { return digest(job.manual) }
     let reason = recheck_issue(flow.config,a.env,flow.opts.until,source,mut evidence)?
     if reason == "review_mention" {
         for id in evidence.mentions { if !job.mentions.contains(id) { fail refused(reason) } }
     } else if reason != "eligible" { fail refused(reason) }
+    check_claim(flow,job,evidence)?
     digest(evidence.text)
 }
 
@@ -199,8 +200,14 @@ priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
     d.candidate = head.clone()
     if issue != d.issue || production_changed(old,c) { fail refused("production_changed") }
     if !previous.is_empty() && previous != head { fail refused("candidate_changed") }
-    let manual = d.published.is_empty() && refs.head == head && previous == head && d.hook == head
-    if (!manual && refs.head != d.published) || (d.pr.is_empty() && !d.published.is_empty() && head != d.published) { fail refused("remote_head_changed") }
+    let prior = expected_head(job,d.published)
+    if job.marked {
+        let .Some(issue_ref) = job.issue else { fail invalid() }
+        if target.actor != issue_ref.viewer || head == job.base { fail refused("authorization_changed") }
+        ancestry(tree.path,job.base,head,until)?
+    }
+    let manual = !job.marked && d.published.is_empty() && refs.head == head && previous == head && d.hook == head
+    if (!manual && refs.head != prior) || (d.pr.is_empty() && !d.published.is_empty() && head != d.published) { fail refused("remote_head_changed") }
     if (commit(flow.common,target.base,until) ?? "") != target.base {
         fetch_base(flow,job,mut d,target)?
         return
@@ -222,11 +229,10 @@ priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
     if !candidate.finding.is_empty() && d.accepted != content_decision(head,c) { fail refused(candidate.finding) }
     if head != d.published && !manual && !c.skipPushHooks && hook_required(tree,a.env,until)? { fail refused("hook_required") }
     let intent = Intent { repository: c.repositoryId.clone(), branch: branch.clone(), target: c.target.clone(), base: d.target.clone(),
-        actor: target.actor.clone(), head: head.clone(), prior: d.published.clone(), marker: d.marker.clone(),
+        actor: target.actor.clone(), head: head.clone(), prior: prior.clone(), marker: d.marker.clone(),
         reference: issue_reference(job,closing), authorization: d.decision.clone(), payload: digest(std.json.encode(input)) }
     let latest = target_info(c,a.env,until,job)?
-    if latest.actor != target.actor || latest.base != target.base || latest.primary != target.primary ||
-        publication_issue(flow,job,d.pr)? != issue { fail refused("authorization_changed") }
+    if latest.actor != target.actor || latest.base != target.base || latest.primary != target.primary { fail refused("authorization_changed") }
     let remote = remote_refs(flow,c,branch)?
     if remote.head != refs.head { fail refused("remote_head_changed") }
     if remote.target != target.base { fail refused("target_moved") }
@@ -243,6 +249,7 @@ priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
     if checked_head(tree,until)? != head { fail refused("candidate_changed") }
     if transport(flow.common,c,until)? != url { fail refused("unsafe_transport") }
     clean_candidate(tree,manifests,until)?
+    if publication_issue(flow,job,d.pr)? != issue { fail refused("authorization_changed") }
     d.expected = std.json.encode(intent)
     d.config = std.json.encode(c)
     if manual {
@@ -254,7 +261,7 @@ priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
         start_effect(flow,job,d,intent,"git.push",d.key)?
         d.kind = "git.push"
         let pushed = network(flow.common,a.env,["push","--porcelain","--no-follow-tags","--recurse-submodules=no",
-            "--force-with-lease=$ref:${d.published}","--",url,"$head:$ref"],flow.opts.until) ?? ""
+            "--force-with-lease=$ref:$prior","--",url,"$head:$ref"],flow.opts.until) ?? ""
         settle_git(flow,job,mut d,pushed == "push_rejected")?
     } else {
         d.key = input.clientMutationId.clone()

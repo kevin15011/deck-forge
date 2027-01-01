@@ -9,6 +9,7 @@ priv struct Flow {
 priv struct HeldWork { issueId: Option<str>, number: Option<i64>, workId: str, reason: str, detail: str }
 
 priv struct Job {
+    base: str = "", application: str = "", revoked: str = "", claim_state: str = "",
     marked: bool = false, pending: bool = false, id: str, project: str, issue: Option<IssueRef>, manual: str, state: str, previous: str, mentions: Vec<str>,
     plan: str, fingerprint: str, failures: i64, preparations: i64,
     due: i64, command: str, stopped: bool, session: str, uncertain: str, tree: Option<Work>,
@@ -44,7 +45,7 @@ priv fn jobs(flow: Flow) -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqli
 }
 
 priv fn read_jobs(mut db: bsqlite.Database, flow: Flow, only: str = "") -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
-    let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads,coalesce(u.operation_key,''),coalesce(i.manual,''),coalesce(d.session_host,''),coalesce(i.viewer_id,''),coalesce(i.claim_state,'')='marked',EXISTS(SELECT 1 FROM pending p WHERE p.work_id=w.id AND p.kind='initial') FROM workflow f LEFT JOIN delivery d ON d.work_id=f.work_id JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (?='' OR w.id=?) AND (w.state NOT IN ('detached','cleaned') OR f.stopped=0 OR u.kind IS NOT NULL) ORDER BY f.due,coalesce(d.observed,0),w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project),value(only),value(only)])?
+    let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads,coalesce(u.operation_key,''),coalesce(i.manual,''),coalesce(d.session_host,''),coalesce(i.viewer_id,''),coalesce(i.claim_state,'')='marked',EXISTS(SELECT 1 FROM pending p WHERE p.work_id=w.id AND p.kind='initial'),coalesce(i.claim_base,''),coalesce(i.started_event_id,''),coalesce(i.revocation_reason,''),coalesce(i.claim_state,'') FROM workflow f LEFT JOIN delivery d ON d.work_id=f.work_id JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (?='' OR w.id=?) AND (w.state NOT IN ('detached','cleaned') OR f.stopped=0 OR u.kind IS NOT NULL OR i.claim_state IN ('held','marked','releasing')) ORDER BY f.due,coalesce(d.observed,0),w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project),value(only),value(only)])?
     let .Some(a) = flow.opts.automation else { fail invalid() }
     let list: Vec<Job> = []
     for row in rows.rows {
@@ -58,7 +59,7 @@ priv fn read_jobs(mut db: bsqlite.Database, flow: Flow, only: str = "") -> Vec<J
         let session = field(v[13])?
         let uncertain = field(v[14])?
         let foreign = !host.is_empty() && host != a.host && (!session.is_empty() || !uncertain.is_empty())
-        list.push(Job { marked: integer(v[24])? == 1, pending: integer(v[25])? == 1, foreign, pending_key: field(v[20])?, id: field(v[0])?, project: flow.project.clone(), issue, manual,
+        list.push(Job { base: field(v[26])?, application: field(v[27])?, revoked: field(v[28])?, claim_state: field(v[29])?, marked: integer(v[24])? == 1, pending: integer(v[25])? == 1, foreign, pending_key: field(v[20])?, id: field(v[0])?, project: flow.project.clone(), issue, manual,
             state: field(v[3])?, previous: field(v[4])?, mentions, plan: field(v[6])?, fingerprint: field(v[7])?,
             failures: integer(v[8])?, preparations: integer(v[9])?, due: integer(v[10])?, command: field(v[11])?,
             stopped: integer(v[12])? == 1, session, uncertain, tree, deferrals: integer(v[18])?, git_reads: integer(v[19])?, reason: field(v[17])?, current: !foreign && enabled && integer(v[16])? == 1 })
@@ -74,15 +75,11 @@ priv fn authorize(mut db: bsqlite.Database, flow: Flow, job: Job) needs { std.os
         db.query_params("SELECT id FROM work_items WHERE id=? AND state=? AND project_id=? AND (reserved=1 OR state IN ('queued','attention','publishing','monitoring','fix_queued','ready'))", [value(job.id),value(job.state),value(flow.project)])?.is_empty() { fail wire_error("STALE") }
 }
 
-// Issue planning is driven separately. Keep execution behind the publication
-// hold until the first push can lease the reserved branch. Observe admitted work.
+// Keep validation and feedback closed while allowing execution on a marked claim.
 priv fn automation_hold(job: Job) -> str {
     if one_of(job.state,"working fixing waiting_user closed merged") || !job.uncertain.is_empty() { return "" }
-    if job.manual.is_empty() {
-        if job.marked || one_of(job.state,"publishing monitoring ready fix_queued") { return "validation_pending" }
-        return "claim_pending"
-    }
     if one_of(job.state,"monitoring ready fix_queued") { return "validation_pending" }
+    if job.manual.is_empty() && (!job.marked || job.plan.is_empty() || !job.revoked.is_empty()) { return "claim_pending" }
     ""
 }
 
@@ -237,18 +234,20 @@ priv fn resume_work(mut ch: Channel, flow: Flow, job: Job) -> str needs { std.os
 // Manual text is immutable. Fetch only the admitted issue for GitHub work. A transient read leaves the prior step intact.
 priv fn evidence_for(flow: Flow, job: Job) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let .Some(a) = flow.opts.automation else { fail invalid() }
-    let evidence = Evidence { read_text: true }
+    let evidence = Evidence { read_text: true, claiming: job.marked }
     let end = std.sync.wait_clock_ns() + 10_000_000_000
     if end > flow.opts.until { end = flow.opts.until }
     let reason = try {
         bindings(flow.config, a.env, end, !job.manual.is_empty())?
         if job.issue is .Some(issue) {
-            recheck_issue(flow.config, a.env, end, issue, mut evidence)?
+            let result = recheck_issue(flow.config, a.env, end, issue, mut evidence)?
+            if one_of(result,"eligible review_mention") { check_claim(flow,job,evidence)? }
+            result
         } else {
             evidence.text = job.manual.clone()
             "eligible"
         }
-    } catch { Problem { message, .. } => message.clone() }
+    } catch { Problem { message, .. } => message.clone(), _ => ? }
     if reason == "review_mention" {
         reason = "eligible"
         for id in evidence.mentions { if !job.mentions.contains(id) { reason = "review_mention" } }
@@ -260,7 +259,7 @@ priv fn evidence_for(flow: Flow, job: Job) -> str needs { std.os.Libc, std.sys.C
         defer bsqlite.Database.close(move db)
         authorize(mut db, flow, job)?
         let _ = db.exec("BEGIN")?
-        if one_of(reason, "incomplete_evidence legacy_id") {
+        if one_of(reason, "incomplete_evidence legacy_id account_changed") {
             defer_work(mut db, job, reason)?
             let _ = db.exec("COMMIT")?
             return
@@ -270,7 +269,9 @@ priv fn evidence_for(flow: Flow, job: Job) -> str needs { std.os.Libc, std.sys.C
             let _ = db.exec("COMMIT")?
             return
         }
-        if reason == "review_mention" { advance(mut db, job.id, .Attention, reason)? }
+        if job.marked && lost_authority(reason) { revoke(mut db,job,reason,job.stopped)? }
+        else if reason == "remote_head_changed" { advance(mut db,job.id,.Attention,reason)? }
+        else if reason == "review_mention" { advance(mut db, job.id, .Attention, reason)? }
         else if reason != "eligible" { advance(mut db, job.id, .Detached, reason)? }
         else if evidence.text.len() > 32768 { advance(mut db, job.id, .Attention, "Issue too large")? }
         else {
@@ -397,7 +398,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
         for job in jobs(flow)? {
             if job.id != flow.opts.id { continue }
             if !job.current { fail wire_error("DISABLED") }
-            if !automation_hold(job).is_empty() && job.reason != "review_mention" { fail wire_error("STALE") }
+            if !automation_hold(job).is_empty() && !(job.marked && job.reason == "history_changed") && job.reason != "review_mention" { fail wire_error("STALE") }
             return resume_work(mut ch, flow, job)?
         }
         fail wire_error("NOT_FOUND")
@@ -408,6 +409,12 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
     for job in prior {
         let _ = initial_states.insert("${job.id}:${job.state}")
         if !job.foreign && job.state != "attention" && !job.uncertain.is_empty() && job.due <= std.sys.Clock.wall().ns { recover_session(mut ch, flow, job)? }
+    }
+    for job in jobs(flow)? {
+        if job.current && job.marked && job.revoked.is_empty() && std.sync.wait_clock_ns()+5_000_000_000 < flow.opts.until && job.due <= std.sys.Clock.wall().ns &&
+            (!job.stopped || one_of(job.state,"monitoring ready fix_queued attention")) && job.uncertain.is_empty() {
+            reconcile_claim(flow,job)?
+        }
     }
     for job in jobs(flow)? {
         if !job.foreign && !job.session.is_empty() && (!job.stopped || one_of(job.state,"working fixing waiting_user")) && job.due <= std.sys.Clock.wall().ns {
@@ -458,6 +465,10 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
                     let .Some(reading) = sample else { fail invalid() }
                     if !gate(reading, std.sys.Clock.wall().ns, flow.config.thresholds).is_empty() { continue }
                     if stage == "queued" {
+                        if job.marked && (missed >= 5 || evidence_for(flow,job)?.is_empty()) {
+                            missed += 1
+                            continue
+                        }
                         if reserve_planned(flow, job, reading)? { started += 1 }
                         break
                     }
@@ -481,7 +492,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
         }
         if !long_step && still_enabled(flow)? {
             for job in jobs(flow)? {
-                if job.current && job.state == "queued" && job.manual.is_empty() && !automation_hold(job).is_empty() &&
+                if job.current && job.state == "queued" && job.manual.is_empty() && job.plan.is_empty() && !automation_hold(job).is_empty() &&
                     (job.pending || job.due <= std.sys.Clock.wall().ns) {
                     if missed >= 5 { break }
                     let now = std.sync.wait_clock_ns()
@@ -494,12 +505,12 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
                         Problem { message, .. } => if one_of(message,"incomplete_evidence legacy_id repository_changed owner_changed label_changed existing_worktree existing_branch claim_lost history_changed") { message.clone() } else { "incomplete_evidence" },
                         _ => ?,
                     }
-                    claims.insert(job.id.clone(),reason.clone())
+                    claims.insert(job.id.clone(),if reason == "history_changed" { "attention" } else { reason.clone() })
                     if reason == "eligible" {
                         if job.plan.is_empty() && job.due <= std.sys.Clock.wall().ns { break }
                     } else {
                         suspend_claim(flow,job,reason)?
-                        if reason != "validation_pending" { missed += 1 }
+                        missed += 1
                     }
                     continue
                 }
@@ -516,6 +527,21 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
             }
         }
     }
+    if flow.scanning {
+        for job in jobs(flow)? {
+            if !job.current || !job.stopped || !job.uncertain.is_empty() || !one_of(job.claim_state,"held marked releasing") ||
+                !one_of(job.state,"detached cleaned merged closed") { continue }
+            if missed >= 5 || std.sync.wait_clock_ns()+5_000_000_000 >= flow.opts.until {
+                claims.insert(job.id.clone(),"budget_exhausted")
+                break
+            }
+            release_claim(flow,job) catch {
+                Problem { wire: "STORAGE", .. } => fail wire_error("STORAGE"),
+                Problem { .. } => { missed += 1; claims.insert(job.id.clone(),"incomplete_evidence") },
+                _ => ?,
+            }
+        }
+    }
     let active = enabled && still_enabled(flow)?
     if enabled && !active { refresh_bindings(flow)? }
     let next: i64 = 0
@@ -526,7 +552,8 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
     for job in jobs(flow)? {
         let d = load_delivery(flow,job.id)?
         let finalized = one_of(job.state,"closed merged")
-        if finalized {
+        let releasing = one_of(job.state,"detached cleaned merged closed") && one_of(job.claim_state,"held marked releasing")
+        if finalized && !releasing {
             if initial_states.contains("${job.id}:${job.state}") { continue }
         }
         let issueId: Option<str> = if job.issue is .Some(issue) { .Some(issue.id.clone()) } else { .None }
@@ -540,11 +567,13 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
         } else if job.pending && job.marked { hold = "" }
         else if job.state == "queued" && job.manual.is_empty() && job.deferrals > 0 &&
             one_of(job.reason,"claim_outcome_unknown started_elsewhere existing_branch claim_lost account_changed assignment_changed") { hold = job.reason.clone() }
-        if job.state != "attention" && !hold.is_empty() {
+        if releasing { hold = "claim_release_pending" }
+        if !job.revoked.is_empty() && !job.stopped { hold = "assignment_changed" }
+        if !hold.is_empty() && (job.state != "attention" || !job.revoked.is_empty()) {
             blocked += 1
-            if holds.len() < 64 { holds.push(HeldWork { issueId, number, workId: job.id.clone(), reason: hold.clone(), detail: hold.clone() }) } else { partial = true }
-            if job.current && job.state == "queued" {
-                let retry = if job.due/1000000 > earliest { job.due/1000000 } else { earliest+59000 }
+            if holds.len() < 64 { holds.push(HeldWork { issueId, number, workId: job.id.clone(), reason: hold.clone(), detail: claim_detail(hold) }) } else { partial = true }
+            if (job.current && (job.state == "queued" || releasing || job.marked)) || !job.stopped {
+                let retry = if job.due/1000000 > earliest { job.due/1000000 } else if !job.stopped { earliest } else { earliest+59000 }
                 if next == 0 || retry < next { next = retry }
             }
             continue

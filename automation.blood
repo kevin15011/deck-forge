@@ -256,7 +256,7 @@ priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: st
 }
 
 @derive(std.Json)
-priv struct Action { issueId: str, number: i64, reason: str }
+priv struct Action { issueId: str, number: i64, reason: str, detail: str = "" }
 
 // Read a short-lived projection. No database handle survives into gh.
 priv fn known_issues(path: str, repository: str) -> Map<str,str> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
@@ -550,6 +550,7 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
                 }
             }
             if entry.reason == "eligible" { entry.reason = "claim_pending" }
+            if one_of(entry.reason,"started_elsewhere existing_branch") { entry.detail = claim_detail(entry.reason) }
             decisions.push(move entry)
         }
         if !opts.dry && a.last != 0 && a.reason.is_empty() && current.last == a.resume {

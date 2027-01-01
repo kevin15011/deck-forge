@@ -86,7 +86,7 @@ priv fn finish_step(flow: Flow, job: Job, d: Delivery, detail: str, outcome: str
         }
         if !d.next.is_empty() && detail == "evaluated" {
             apply_observation(mut db,job,d,now)?
-        } else if one_of(detail,"remote_unavailable incomplete_evidence legacy_id target_moved local_read") {
+        } else if one_of(detail,"remote_unavailable incomplete_evidence legacy_id target_moved local_read account_changed") {
             if detail == "local_read" {
                 let _ = db.exec_params("UPDATE workflow SET git_reads=git_reads+1 WHERE work_id=?",[value(job.id)])?
             }
@@ -96,7 +96,8 @@ priv fn finish_step(flow: Flow, job: Job, d: Delivery, detail: str, outcome: str
         } else {
             let due = if detail == "monitoring" { now + 60_000_000_000 } else { 0 }
             let _ = db.exec_params("UPDATE workflow SET git_reads=0,deferrals=0,due=? WHERE work_id=?",[.Int(due),value(job.id)])?
-            if one_of(detail,"repository_changed owner_changed label_changed label_removed label_missing issue_changed not_open missing_history") {
+            if job.marked && lost_authority(detail) { revoke(mut db,job,detail,job.stopped)? }
+            else if one_of(detail,"repository_changed owner_changed label_changed label_removed label_missing issue_changed not_open missing_history") {
                 advance(mut db,job.id,.Detached,detail)?
             } else if detail == "monitoring" {
                 if job.state == "publishing" {
@@ -123,7 +124,7 @@ priv fn fetch_base(flow: Flow, job: Job, mut d: Delivery, target: Target) needs 
     if branch == c.target || branch == target.primary { fail refused("protected_branch") }
     let refs = remote_refs(flow,c,branch)?
     if refs.target != target.base { fail refused("target_moved") }
-    if !refs.head.is_empty() && job.state == "preparing" { fail refused("remote_head_changed") }
+    if refs.head != job.base && job.state == "preparing" { fail refused("remote_head_changed") }
     let url = transport(flow.common,c,flow.opts.until)?
     let intent = Intent { repository: c.repositoryId.clone(), branch, target: c.target.clone(), base: target.base.clone(), actor: target.actor.clone() }
     d.key = "fetch:${job.id}:${target.base}"

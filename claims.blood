@@ -26,6 +26,11 @@ priv fn claim_post(c: Config, env: Vec<str>, until: u64, claim: Claim, kind: str
     let args: Vec<str> = if kind == "github.claim.create" { ["ref=${claim.ref}","sha=${claim.base}"] }
         else if kind == "github.label.create" {
             ["query=mutation ForgeLabel($$repo:ID!){createLabel(input:{repositoryId:$$repo,name:\"forge:started\",color:\"1D76DB\",description:\"Forge has started work on this issue.\"}){label{id}}}", "repo=${claim.repository}"]
+        } else if kind == "github.started.remove" {
+            ["query=mutation ForgeUnmark($$issue:ID!,$$started:ID!){removeLabelsFromLabelable(input:{labelableId:$$issue,labelIds:[$$started]}){clientMutationId}}","issue=${claim.issue}","started=${claim.label}"]
+        } else if kind == "github.claim.remove" {
+            ["query=mutation ForgeRelease($$repo:ID!,$$ref:String!,$$base:GitObjectID!,$$zero:GitObjectID!){updateRefs(input:{repositoryId:$$repo,refUpdates:[{name:$$ref,beforeOid:$$base,afterOid:$$zero}]}){clientMutationId}}",
+                "repo=${claim.repository}","ref=${claim.ref}","base=${claim.base}","zero=0000000000000000000000000000000000000000"]
         } else {
             ["query=mutation ForgeStarted($$issue:ID!,$$started:ID!){addLabelsToLabelable(input:{labelableId:$$issue,labelIds:[$$started]}){clientMutationId}}","issue=${claim.issue}","started=${claim.label}"]
         }
@@ -151,6 +156,7 @@ priv fn acquire(flow: Flow, job: Job, until: u64, cap: str) -> str needs { std.o
         if owned {
             let prior: Claim = std.json.decode(field(v[2])?) catch { std.json.Bad { .. } => return "claim_lost", _ => ? }
             // A target advance does not surrender the original reservation.
+            if prior.approval != claim.approval { return "label_removed" }
             claim.base = prior.base.clone()
             if field(v[9])? != "confirmed" || field(v[3])? != "201" || field(v[4])? != "confirmed" ||
                 field(v[10])? != prior.base || field(v[11])? != prior.ref || field(v[12])? != prior.label ||
@@ -188,7 +194,10 @@ priv fn acquire(flow: Flow, job: Job, until: u64, cap: str) -> str needs { std.o
                 }
                 claim_record(flow,job,claim,"github.started.add","absent")?
             } else if e.marked { return "claim_lost" }
-            if added { return "claim_pending" }
+            if added {
+                if job.deferrals >= 2 { return "label_rejected" }
+                return "claim_pending"
+            }
             claim_record(flow,job,claim,"github.started.add","intent")?
             let _ = claim_post(c,a.env,until,claim,"github.started.add")
             added = true
@@ -196,7 +205,6 @@ priv fn acquire(flow: Flow, job: Job, until: u64, cap: str) -> str needs { std.o
         }
         if !e.marked || field(v[1])? != e.application || field(v[14])? != e.application || field(v[6])? != "confirmed" { return "claim_lost" }
         if std.sync.wait_clock_ns() >= until { return "budget_exhausted" }
-        if !job.plan.is_empty() { return "validation_pending" }
         if job.due <= std.sys.Clock.wall().ns { offer_initial(flow,job,e.text,cap)? }
         return "eligible"
     }
@@ -216,11 +224,40 @@ priv fn suspend_claim(flow: Flow, job: Job, reason: str) needs { std.os.Libc, st
             let _ = db.exec_params("UPDATE attempts SET outcome='unknown' WHERE work_id=? AND kind='github.claim.create' AND outcome='intent'",[value(job.id)])?
             let _ = db.exec_params("UPDATE issues SET claim_state='unknown' WHERE work_id=? AND claim_state='pending'",[value(job.id)])?
         }
-        if one_of(reason,"claim_lost assignment_changed label_missing label_removed not_open") {
-            let _ = db.exec_params("UPDATE issues SET revocation_reason=?,revoked_at=? WHERE work_id=? AND ownership='confirmed'",[value(reason),.Int(std.sys.Clock.wall().ns),value(job.id)])?
-        }
-        if reason == "history_changed" { advance(mut db,job.id,.Attention,reason)? }
+        if lost_authority(reason) && !db.query_params("SELECT work_id FROM issues WHERE work_id=? AND ownership='confirmed' AND claim_state IN ('held','marked')",[value(job.id)])?.is_empty() {
+            revoke(mut db,job,reason,job.stopped)?
+        } else if reason == "history_changed" { advance(mut db,job.id,.Attention,reason)? }
         else { defer_work(mut db,job,reason)? }
         let _ = db.exec("COMMIT")?
     })?
+}
+
+// Reconstruct authority from the durable receipt and the current issue, never
+// from a matching remote OID alone. A release also needs the original host.
+priv fn owned_claim(flow: Flow, job: Job) -> Claim needs { std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let .Some(issue) = job.issue else { fail invalid() }
+    let db = bsqlite.Database.open(flow.path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT r.expected,i.claim_host,i.claim_ref,i.claim_base,i.started_label_id,i.approval_event_id FROM issues i $OFFER_RECEIPTS WHERE i.work_id=? AND i.ownership='confirmed' AND r.work_id=i.work_id AND r.kind='github.claim.create' AND r.outcome='confirmed' AND r.receipt='201' AND (i.started_event_id IS NULL OR (m.work_id=i.work_id AND m.kind='github.started.add' AND m.outcome='confirmed' AND m.receipt=i.started_event_id))",[value(job.id)])?
+    if rows.is_empty() { fail refused("claim_lost") }
+    let v = rows.rows[0].vals
+    let c: Claim = std.json.decode(field(v[0])?) catch { std.json.Bad { .. } => fail refused("claim_lost"), _ => ? }
+    if c.host != claim_host(flow.path,flow.binding_full)? || c.host != field(v[1])? ||
+        c.ref != "refs/heads/${work_branch(job)}" || c.ref != field(v[2])? || c.base != field(v[3])? || !oid(c.base) ||
+        c.label != field(v[4])? || c.approval != field(v[5])? || c.repository != flow.config.repositoryId ||
+        c.issue != issue.id || c.viewer != issue.viewer || c.target != flow.config.target { fail refused("claim_lost") }
+    c
+}
+
+priv fn expected_head(job: Job, published: str) -> str {
+    if published.is_empty() { job.base.clone() } else { published.clone() }
+}
+
+priv fn check_claim(flow: Flow, job: Job, e: Evidence) needs { std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    if !job.marked { return }
+    let claim = owned_claim(flow,job)?
+    if job.application.is_empty() || !job.revoked.is_empty() || job.base != claim.base || !e.marked || e.label != claim.label ||
+        e.application != job.application || e.removal != claim.removal || e.actor != claim.viewer { fail refused("claim_lost") }
+    if claim.approval != e.approval { fail refused("label_removed") }
+    if e.tip != expected_head(job,load_delivery(flow,job.id)?.published) { fail refused("remote_head_changed") }
 }

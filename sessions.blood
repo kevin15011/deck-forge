@@ -97,7 +97,8 @@ priv fn observe_session(mut ch: Channel, flow: Flow, job: Job, resume: bool = fa
     let phase = if info.command is .Some(command) && one_of(command.phase, "failed interrupted cancelled unknown") {
         command.phase.clone()
     } else { info.phase.clone() }
-    let stopped = (info.activeAttempt is .Some(active) && active.stopped) && !info.pendingInput && !one_of(info.phase, "running queued waiting_approval")
+    let stopped = (info.activeAttempt is .Some(active) && active.stopped) && !info.pendingInput && !one_of(info.phase, "running queued waiting_approval") &&
+        !(info.command is .Some(active_command) && one_of(active_command.phase,"running queued waiting_approval"))
     // Terminal lifecycle takes precedence over a no-progress hold. A PR
     // observation by itself can never establish that the command stopped.
     if !resume && job.current && stopped && (job.state == "fixing" || (job.state == "waiting_user" && job.previous == "fixing")) {
@@ -135,7 +136,9 @@ priv fn observe_session(mut ch: Channel, flow: Flow, job: Job, resume: bool = fa
             let _ = db.exec("COMMIT")?
             return result
         }
-        if one_of(job.state, "working fixing waiting_user") {
+        if job.marked && (!job.revoked.is_empty() || (!newer && !revised && (info.command is .Some(c) && c.phase == "cancelled"))) {
+            revoke(mut db,job,if job.revoked.is_empty() { "cancelled" } else { job.revoked.clone() },stopped)?
+        } else if one_of(job.state, "working fixing waiting_user") {
             let waiting = !revised && !newer && (phase == "waiting_approval" || (info.pendingInput && !one_of(phase, "interrupted failed cancelled unknown")))
             if waiting {
                 if one_of(job.state,"working fixing") { advance(mut db, job.id, .WaitingUser, "Waiting for user")? }
