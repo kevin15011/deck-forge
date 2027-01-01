@@ -249,6 +249,10 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             _, info = observe("monitoring", **data)
             assert info["detail"] == "awaiting_rereview" and len(log()) == 2, log()
             assert not rows(f, "select 1 from attempts where kind='github.rereview'")
+            # An older rejection by the same person can share its timestamp.
+            old = f.git("rev-parse", "HEAD^", cwd=path).decode().strip()
+            observe("monitoring", **data, olderRejection=old)
+            assert len(log()) == 2, log()
             return
         if case.endswith("review-denied"):
             for _ in range(2):

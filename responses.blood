@@ -294,7 +294,8 @@ priv fn next_response(flow: Flow, d: Delivery, mut e: Assessment) -> Option<Resp
             for other in e.comments {
                 if other.kind != "PullRequestReview" || !(other.author is .Some(user) && user.id == actor.id) { continue }
                 if (other.submittedAt ?? "") > last { last = (other.submittedAt ?? "").clone() }
-                if one_of(other.state,"APPROVED CHANGES_REQUESTED") && (other.submittedAt ?? "") > (review.submittedAt ?? "") { skip = true }
+                if one_of(other.state,"APPROVED CHANGES_REQUESTED") &&
+                    ((other.submittedAt ?? "") > (review.submittedAt ?? "") || (other.commit is .Some(at) && at.oid == d.published)) { skip = true }
             }
             if !skip && line(git(flow.common,["merge-base",reviewed.oid.clone(),d.published.clone()],flow.opts.until) ?? "") == reviewed.oid {
                 return .Some(ResponseIntent { kind: "rereview", reviewer: actor.id.clone(), login: actor.login.clone(),

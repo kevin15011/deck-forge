@@ -334,6 +334,8 @@ elif "ForgeEvidence(" in query or "ForgePage(" in query:
             nodes.append(dict(id="RV_1", author=dict(kind="User", id="U_a") if human else dict(kind="Bot", id="BOT_1"),
                 commit=dict(oid=spec.get("reviewHead", head)), submittedAt="now", updatedAt="now", body=spec.get("body", ""),
                 state="CHANGES_REQUESTED" if human else spec["review"]))
+            if "olderRejection" in spec:
+                nodes.append(dict(nodes[0], id="RV_older", commit=dict(oid=spec["olderRejection"])))
             for i, (state, body) in enumerate(spec.get("tied", [])):
                 nodes.append(dict(nodes[0], id=f"RV_extra{i}", state=state, body=body))
         data["node"] = dict(id=key, page=page(nodes, 5 if mode == "missing" else None))
