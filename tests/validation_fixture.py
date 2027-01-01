@@ -1,0 +1,44 @@
+"""Additional response shapes inside the temporary GitHub CLI fixture."""
+if "ForgeEvidence(" in query:
+    pr = repo["pullRequest"]
+    pr.update(updatedAt=spec.get("timestamp", "now"), reviewDecision=spec.get("decision"))
+    if spec.get("strict", spec.get("mergeState") == "BEHIND") or spec.get("classic"):
+        repo["ref"]["branchProtectionRule"] = dict(
+            requiresStatusChecks=True, requiresStrictStatusChecks=spec.get("strict", True),
+            requiredStatusChecks=[dict(context="build", app=None)], requiredStatusCheckContexts=["build"],
+            requiresApprovingReviews=True, requiredApprovingReviewCount=1, requiresCodeOwnerReviews=False,
+            requiresConversationResolution=True, dismissesStaleReviews=False, requireLastPushApproval=False,
+            requiresCommitSignatures=False, requiresLinearHistory=False, restrictsPushes=False, lockBranch=False,
+            requiresDeployments=False, requiredDeploymentEnvironments=None)
+    if mode == "moving":
+        marker = home / "first-snapshot"
+        if marker.exists():
+            pr["headRefOid"] = "d"*40
+        marker.touch()
+elif "ForgePage(" in query:
+    if key.startswith("SC_"):
+        for item in nodes:
+            if item["kind"] == "StatusContext":
+                item["state"] = spec.get("status", "PENDING")
+            if "checkSuite" in item:
+                if item["conclusion"] == "PENDING":
+                    item.update(status="IN_PROGRESS", conclusion=None, completedAt=None)
+                item["checkSuite"] = dict(item["checkSuite"], id="CS_" + item["id"], workflowRun=None)
+        if spec.get("rerun"):
+            nodes[1]["checkSuite"] = nodes[0]["checkSuite"]
+        if key == "SC_test":
+            nodes[0].update(conclusion=spec.get("tested", "FAILURE"), context=spec.get("tested_name", "build"))
+        if spec.get("reverse"):
+            nodes.reverse()
+    if key == "CS_CR_1":
+        assert "checkType:LATEST" in query
+        nodes.append(dict(id="CR_2", context="build"))
+    if key == "REF_1":
+        nodes.extend(spec.get("rules", []))
+    if "page:comments(" in query and key == "PR_1" and spec.get("comment"):
+        nodes.append(dict(id="IC_a", author=dict(id="U_a", kind="User"), body=spec["comment"],
+                          createdAt="now", updatedAt="now"))
+    if "page:reviewThreads(" in query and nodes:
+        nodes[0].update(isOutdated=True, isResolved=spec.get("resolved", False))
+    if key != "TH_1" and mode != "missing":
+        data["node"]["page"] = page(nodes)

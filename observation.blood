@@ -7,11 +7,18 @@ priv struct App { id: str, databaseId: Option<i64> }
 priv struct Requirement { context: str, app: Option<App> = .None, integrationId: Option<i64> = .None }
 @derive(std.Json)
 priv struct Protection {
+    requiresApprovingReviews: bool, requiredApprovingReviewCount: Option<i64>, requiresCodeOwnerReviews: bool,
+    requiresConversationResolution: bool, dismissesStaleReviews: bool, requireLastPushApproval: bool,
+    requiresCommitSignatures: bool, requiresLinearHistory: bool, restrictsPushes: bool, lockBranch: bool,
+    requiresDeployments: bool, requiredDeploymentEnvironments: Option<Vec<str>>,
     requiresStatusChecks: bool, requiresStrictStatusChecks: bool,
     requiredStatusChecks: Option<Vec<Requirement>>, requiredStatusCheckContexts: Option<Vec<str>>
 }
 @derive(std.Json)
-priv struct UpdatePolicy { requiredStatusCheckContexts: Option<Vec<str>> }
+priv struct UpdatePolicy {
+    requiredStatusCheckContexts: Option<Vec<str>>, requiredApprovingReviewCount: Option<i64>,
+    requiresCodeOwnerReviews: bool, requiresConversationResolution: bool, requiresLinearHistory: bool, requiresSignatures: bool
+}
 @derive(std.Json)
 priv struct PolicyRef {
     id: str, target: ObjectId, branchProtectionRule: Option<Protection>, refUpdateRule: Option<UpdatePolicy>
@@ -38,12 +45,25 @@ priv struct PageNode { id: str, page: EvidencePage }
 @derive(std.Json)
 priv struct GraphPage { node: PageNode, repository: Entity }
 @derive(std.Json)
-priv struct Parameters { requiredStatusChecks: Option<Vec<Requirement>>, strictRequiredStatusChecksPolicy: Option<bool> }
+priv struct StatusPolicy { requiredStatusChecks: Vec<Requirement>, strictRequiredStatusChecksPolicy: bool }
+@derive(Copy, std.Json)
+priv struct ReviewPolicy {
+    requiredApprovingReviewCount: i64, requireCodeOwnerReview: bool, requiredReviewThreadResolution: bool,
+    requireLastPushApproval: bool, dismissStaleReviewsOnPush: bool
+}
 @derive(std.Json)
-priv struct Suite { app: Option<App>, commit: ObjectId }
+priv struct WorkflowPolicy { workflows: Vec<WorkflowReference> }
+@derive(std.Json)
+priv struct WorkflowReference { path: str, repositoryId: i64, ref: Option<str>, sha: Option<str> }
+@derive(std.Json)
+priv struct DeploymentPolicy { requiredDeploymentEnvironments: Vec<str> }
+@derive(std.Json)
+priv struct Run { id: str, databaseId: Option<i64>, runAttempt: i64, workflow: Entity }
+@derive(std.Json)
+priv struct Suite { id: str, workflowRun: Option<Run>, app: Option<App>, commit: ObjectId }
 @derive(std.Json)
 priv struct Record {
-    id: str = "", kind: str = "", parameters: Option<Parameters> = .None,
+    id: str = "", kind: str = "", @std.Json(raw: true) parameters: str = "",
     context: str = "", status: str = "", conclusion: Option<str> = .None, state: str = "",
     checkSuite: Option<Suite> = .None, isRequired: Option<bool> = .None,
     title: Option<str> = .None, summary: Option<str> = .None, text: Option<str> = .None, message: str = "", annotationLevel: str = "",
@@ -51,7 +71,7 @@ priv struct Record {
     submittedAt: Option<str> = .None, updatedAt: str = "", createdAt: str = "",
     completedAt: Option<str> = .None, startedAt: Option<str> = .None,
     isResolved: Option<bool> = .None, isOutdated: Option<bool> = .None, path: str = "",
-    line: Option<i64> = .None, pullRequestReview: Option<Entity> = .None
+    line: Option<i64> = .None, thread: str = "", pullRequestReview: Option<Entity> = .None
 }
 
 @derive(Copy)
@@ -70,7 +90,7 @@ priv fn evidence_read(flow: Flow, mut obs: Poll, query: str, args: Vec<str>) -> 
 }
 
 priv fn read_snapshot(flow: Flow, mut obs: Poll, d: Delivery) -> EvidenceRepo needs { std.sys.Process } fails { Problem } {
-    let query = "query ForgeEvidence($$owner:String!,$$name:String!,$$target:String!,$$number:Int!,$$oid:GitObjectID!){repository(owner:$$owner,name:$$name){id ref(qualifiedName:$$target){id target{oid} branchProtectionRule{requiresStatusChecks requiresStrictStatusChecks requiredStatusCheckContexts requiredStatusChecks{context app{id databaseId}}} refUpdateRule{requiredStatusCheckContexts}} head:object(oid:$$oid){... on Commit{oid statusCheckRollup{id}}} pullRequest(number:$$number){id number state merged isDraft headRepository{id} baseRepository{id} headRefName baseRefName headRefOid baseRefOid mergeable mergeStateStatus reviewDecision updatedAt potentialMergeCommit{oid statusCheckRollup{id}}}}}"
+    let query = "query ForgeEvidence($$owner:String!,$$name:String!,$$target:String!,$$number:Int!,$$oid:GitObjectID!){repository(owner:$$owner,name:$$name){id ref(qualifiedName:$$target){id target{oid} branchProtectionRule{requiresApprovingReviews requiredApprovingReviewCount requiresCodeOwnerReviews requiresConversationResolution dismissesStaleReviews requireLastPushApproval requiresCommitSignatures requiresLinearHistory restrictsPushes lockBranch requiresDeployments requiredDeploymentEnvironments requiresStatusChecks requiresStrictStatusChecks requiredStatusCheckContexts requiredStatusChecks{context app{id databaseId}}} refUpdateRule{requiredStatusCheckContexts requiredApprovingReviewCount requiresCodeOwnerReviews requiresConversationResolution requiresLinearHistory requiresSignatures}} head:object(oid:$$oid){... on Commit{oid statusCheckRollup{id}}} pullRequest(number:$$number){id number state merged isDraft headRepository{id} baseRepository{id} headRefName baseRefName headRefOid baseRefOid mergeable mergeStateStatus reviewDecision updatedAt potentialMergeCommit{oid statusCheckRollup{id}}}}}"
     let raw = evidence_read(flow,mut obs,query,["-f","target=refs/heads/${flow.config.target}","-F","number=${d.number}","-f","oid=${d.published}"])?
     let repo = std.json.Cursor.new(raw).field("repository") catch { _ => fail incomplete() }
     let policy = repo.field("ref") catch { _ => fail incomplete() }
@@ -89,7 +109,7 @@ priv fn read_snapshot(flow: Flow, mut obs: Poll, d: Delivery) -> EvidenceRepo ne
     let p = r.pullRequest
     if r.id != flow.config.repositoryId || p.id != d.pr || p.number != d.number || p.state != "OPEN" || p.merged ||
         p.baseRepository.id != r.id || p.headRepository.id != r.id || p.headRefOid != d.published ||
-        p.baseRefName != d.pr_target || !oid(p.baseRefOid) || r.ref.target.oid != d.target ||
+        p.baseRefName != d.pr_target || p.baseRefOid != d.target || !oid(d.target) || r.ref.target.oid != d.target ||
         r.head.oid != d.published || p.updatedAt.is_empty() { fail incomplete() }
     r.clone()
 }
@@ -103,7 +123,8 @@ priv fn records(flow: Flow, mut obs: Poll, id: str, connection: Connection) -> V
     let fields = connection.fields
     let pr = connection.pr
     let variable = if pr.is_empty() { "" } else { ",$$pr:ID!" }
-    let query = "query ForgePage($$owner:String!,$$name:String!,$$id:ID!,$$after:String$variable){repository(owner:$$owner,name:$$name){id} node(id:$$id){id ... on $owner {page:${field_name}(first:100,after:$$after){totalCount pageInfo{hasNextPage endCursor} nodes{$fields}}}}}"
+    let filter = if field_name == "checkRuns" { ",filterBy:{checkType:LATEST}" } else { "" }
+    let query = "query ForgePage($$owner:String!,$$name:String!,$$id:ID!,$$after:String$variable){repository(owner:$$owner,name:$$name){id} node(id:$$id){id ... on $owner {page:${field_name}(first:100,after:$$after$filter){totalCount pageInfo{hasNextPage endCursor} nodes{$fields}}}}}"
     let pages = Pages { seen: Set.new<str>() }
     let ids = Set.new<str>()
     let result: Vec<Record> = []
