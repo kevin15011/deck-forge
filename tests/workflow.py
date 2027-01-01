@@ -85,13 +85,13 @@ class Workflow:
     def pending(self, **args):
         return github.ok(self.peer.call("work.list", view="pending", **args))
 
-    def instructions(self, item):
+    def instructions(self, item, paths=None):
         data = github.ok(self.peer.call("work.context", workId=item["workId"]))
         assert data["item"] == item
         if "untrustedFeedback" in data:
             feedback = data["untrustedFeedback"]
             self.deck.feedback = feedback["findings"]
-            assert feedback["paths"] == ["a"]
+            assert feedback["paths"] == (paths or ["a"])
             return dict(workId=item["workId"], decisionId=item["decisionId"], action="fix", summary="fixture",
                         instructions=["correct the defect"], acceptance=["tests pass"], priority=0, dependencies=[],
                         likelyPaths=["a"], evidenceIds=[finding["id"] for finding in self.deck.feedback])

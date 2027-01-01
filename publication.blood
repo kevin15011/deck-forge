@@ -214,7 +214,7 @@ priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
     let manifests = tree.copy_ignored.clone()
     for name in old.copyPaths { manifests.push(name.clone()) }
     for name in c.copyPaths { manifests.push(name.clone()) }
-    let candidate = verify_history(tree,head,manifests,rules,until)?
+    let candidate = verify_history(tree,head,manifests,rules,until,job.marked)?
     if d.marker.is_empty() { d.marker = nonce()? }
     let closing = target.primary == c.target
     let input = pull_input(job,c,rules,d.marker,closing,mut candidate,head)?

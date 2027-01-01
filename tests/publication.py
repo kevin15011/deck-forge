@@ -19,6 +19,11 @@ def reservation(f, case):
     tree, = f.cli("list")
     path = Path(tree["path"])
     (path / "a").write_text("change")
+    if case == "workflow":
+        workflow = path / ".github/workflows/test.yml"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("name: test")
+        f.git("add", str(workflow), cwd=path)
     f.git("commit", "-qam", "feat: implement", cwd=path)
     head = f.git("rev-parse", "HEAD", cwd=path).decode().strip()
     w.deck.data.update(phase="cancelled" if case == "cancel" else "completed", stopped=True)
@@ -56,6 +61,16 @@ def reservation(f, case):
         assert w.state() == [("monitoring", 0)] and not w.pending()["items"], (w.state(), rows(f, "select reason from work_items"), rows(f, "select kind,outcome from attempts"))
         assert rows(f, "select published_oid,pr_id from delivery") == [(head, "PR_1")]
         assert json.loads(rows(f, "select expected from attempts where kind='git.push'")[0][0])["prior"] == base
+        if case == "workflow":
+            from readiness import exercise_pr
+            w.raw = True
+
+            def tick():
+                w.change("update workflow set due=0")
+                return w.step()
+
+            exercise_pr("evidence-review", f, w, tick, None, path, tree["id"], ref)
+            return w.peer.close()
         if case == "published-cancel":
             # The validation gate is closed. Model an already admitted correction.
             w.change("update work_items set state='fixing',previous='monitoring',reserved=1")
@@ -431,6 +446,6 @@ def exercise(case):
 
 
 if __name__ == "__main__":
-    cases = "claim-cancel claim-foreign claim-reassigned claim-merged claim-push-crash claim-closed claim-published-loss claim-published-cancel typed evidence-trust evidence evidence-revoke evidence-no-fix evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-policy evidence-input evidence-replay evidence-crash evidence-settled evidence-host evidence-decision evidence-lower evidence-fix evidence-user evidence-head evidence-free evidence-review evidence-repeat evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
+    cases = "claim-cancel claim-foreign claim-reassigned claim-merged claim-push-crash claim-closed claim-published-loss claim-published-cancel typed evidence-trust evidence evidence-revoke evidence-no-fix evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-policy evidence-input evidence-replay evidence-crash evidence-settled evidence-host evidence-decision evidence-lower evidence-fix evidence-user evidence-head evidence-free claim-workflow evidence-repeat evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         list(pool.map(exercise, sys.argv[1:] or cases.split()))

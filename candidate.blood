@@ -97,7 +97,7 @@ priv fn ancestry(root: str, base: str, head: str, until: u64) needs { std.sys.Pr
     if line(invoke(root,["merge-base",base.clone(),head.clone()],true,until)?) != base { fail refused("history_changed") }
 }
 
-priv fn changed_blobs(tree: Work, revisions: Vec<str>, manifests: Vec<str>, until: u64, mut result: Candidate) -> Vec<Change> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn changed_blobs(tree: Work, revisions: Vec<str>, manifests: Vec<str>, until: u64, claimed: bool, mut result: Candidate) -> Vec<Change> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let changes: Vec<Change> = []
     let paths = Set.new<str>()
     let count: u64 = 0
@@ -121,7 +121,7 @@ priv fn changed_blobs(tree: Work, revisions: Vec<str>, manifests: Vec<str>, unti
                 let label = if secret(path) { "[redacted]" } else { path.clone() }
                 fail refused("copied_file $rev $label")
             }
-            if lower.starts_with(".github/workflows/") || lower.starts_with(".github/actions/") || lower == ".gitmodules" {
+            if lower == ".gitmodules" || (!claimed && (lower.starts_with(".github/workflows/") || lower.starts_with(".github/actions/"))) {
                 finding(mut result,"protected_path",path,rev)
             }
             if meta[1] != "000000" {
@@ -153,7 +153,7 @@ priv fn scan_object(tree: Work, change: Change, mut result: Candidate, until: u6
     if secret(data) { finding(mut result,"secret_detected",change.path,change.revision) }
 }
 
-priv fn verify_history(tree: Work, head: str, manifests: Vec<str>, rules: Rules, until: u64) -> Candidate needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn verify_history(tree: Work, head: str, manifests: Vec<str>, rules: Rules, until: u64, claimed: bool) -> Candidate needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     clean_candidate(tree,manifests,until)?
     if tree.base == head { fail refused("no_commit") }
     ancestry(tree.path,tree.base,head,until)?
@@ -163,7 +163,7 @@ priv fn verify_history(tree: Work, head: str, manifests: Vec<str>, rules: Rules,
     if !git(tree.path,["rev-list","--merges","--max-count=1",range.clone(),"--"],until)?.is_empty() { fail refused("merge_commit") }
     if git(tree.path,["diff","--no-ext-diff","--no-textconv","--no-renames","--name-only","-z",range,"--"],until)?.is_empty() { fail refused("empty_diff") }
     let result = Candidate {}
-    let changes = changed_blobs(tree,revisions,manifests,until,mut result)?
+    let changes = changed_blobs(tree,revisions,manifests,until,claimed,mut result)?
     let seen = Set.new<str>()
     for change in changes {
         if seen.insert(change.blob.clone()) { scan_object(tree,change,mut result,until)? }

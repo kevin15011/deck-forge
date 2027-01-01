@@ -126,7 +126,7 @@ priv fn feedback_for(flow: Flow, job: Job, d: Delivery, e: Assessment) -> Feedba
     paths.sort()
     for path in paths {
         let lower = std.text.ascii_lower_str(path)
-        if lower.starts_with(".github/workflows/") || lower.starts_with(".github/actions/") || lower == ".gitmodules" { fail refused("unsafe_path") }
+        if lower == ".gitmodules" { fail refused("unsafe_path") }
         if !printable(path) || sensitive(path) || secret(path) || path.starts_with("-") { fail refused("unsafe_path") }
     }
     let data = Feedback { pr: d.pr.clone(), head: d.published.clone(), target: d.target.clone(), paths: paths.clone() }

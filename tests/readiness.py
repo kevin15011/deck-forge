@@ -23,7 +23,7 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
     responder.write_text(script.replace("print(json.dumps(response))", fixture + "\nprint(json.dumps(response))"))
 
     def correction(item):
-        args = w.instructions(item)
+        args = w.instructions(item, [".github/workflows/test.yml", "a"] if case == "evidence-review" else None)
         args["dispositions"] = [dict(id=i, action="fix", reason="reproduced") for i in args["evidenceIds"]]
         return args
 
