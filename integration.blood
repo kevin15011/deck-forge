@@ -66,9 +66,15 @@ priv fn check_conflict(tree: Work, d: Delivery, until: u64) needs { std.sys.Proc
     }
 }
 
+priv fn merge_parents(tree: Work, head: str, d: Delivery, until: u64) -> bool needs { std.sys.Process } {
+    let m = d.merge
+    !m.prior.is_empty() && m.prior == d.published &&
+        line(git(tree.path,["rev-list","--parents","-1",head.clone()],until) ?? "") == "$head ${m.prior} ${m.base}"
+}
+
 priv fn verify_merge(tree: Work, head: str, d: Delivery, until: u64) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let m = d.merge
-    if m.prior != d.published || line(git(tree.path,["rev-list","--parents","-1",head.clone()],until)?) != "$head ${m.prior} ${m.base}" {
+    if !merge_parents(tree,head,d,until) {
         fail refused("merge_commit")
     }
     let changes = split_paths(git(tree.path,["diff","--no-ext-diff","--no-textconv","--no-renames","--name-only","-z",m.tree.clone(),head.clone(),"--"],until)?)

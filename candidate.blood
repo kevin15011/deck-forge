@@ -89,7 +89,7 @@ priv fn clean_candidate(tree: Work, manifests: Vec<str>, until: u64, integrated:
         if !entry.starts_with("H ") { fail refused("dirty_checkout") }
         let parts = entry.split("\t")
         if parts.len() != 2 { fail refused("unsafe_path") }
-        if copied(parts[1],manifests) && (integrated.is_empty() ||
+        if (copied(parts[1],tree.copy_ignored) || copied(parts[1],manifests)) && (integrated.is_empty() ||
             !git(path,["diff","--cached","--no-ext-diff","--no-textconv","--name-only",integrated.clone(),"--",parts[1].clone()],until)?.is_empty()) {
             fail refused("copied_file")
         }

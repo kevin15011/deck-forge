@@ -117,6 +117,8 @@ priv fn finish_step(flow: Flow, job: Job, observed: Delivery, detail: str, outco
                 if d.state == "CLOSED" || d.state == "MERGED" {
                     advance(mut db,job.id,if d.state == "CLOSED" { .Closed } else { .Merged },"remote_finalized")?
                 }
+            } else if detail == "fetch_target" && job.state == "ready" {
+                advance(mut db,job.id,.Monitoring,detail)?
             } else if one_of(detail,"fetch_target verify_candidate push_pending pr_pending") {
                 let _ = db.exec_params("UPDATE work_items SET reason=? WHERE id=?",[value(detail),value(job.id)])?
             } else if job.state != "attention" { advance(mut db,job.id,.Attention,detail)? }

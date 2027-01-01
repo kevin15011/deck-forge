@@ -41,7 +41,7 @@ printf 1 >> "$HOME/merges"
             XDG_RUNTIME_DIR=f"{home}/runtime", GH_TOKEN="fixture", GITHUB_TOKEN="fixture"))
         w.peer.start()
     hook.chmod(0o755)
-    conflict = case in ("conflict", "repeat", "edit", "secret", "extra", "no-progress", "parents")
+    conflict = case in ("ours", "conflict", "repeat", "edit", "secret", "extra", "no-progress", "parents")
     initial = f.git("rev-parse", "HEAD")
 
     def git(*args):
@@ -53,7 +53,7 @@ printf 1 >> "$HOME/merges"
     def advance(index):
         file = upstream / ("a" if conflict else "remote")
         file.write_text(f"upstream {index}")
-        if case == "ignored":
+        if case in ("ignored", "copied"):
             (upstream / "secret").write_text("target")
             f.git("add", "-f", "secret", cwd=upstream)
         if not conflict:
@@ -85,6 +85,14 @@ printf 1 >> "$HOME/merges"
         assert target.read_text().strip() == prior
         assert f.git("rev-parse", "HEAD") == initial
 
+    if case == "copied":
+        (path / "secret").unlink()  # Leave room for the target's tracked copy.
+    if case == "ready":
+        (home / "checks").write_text(json.dumps(dict(check="SUCCESS", strict=True)))
+        tick()
+        w.change("update delivery set settling_until=1")
+        tick()
+        assert w.state() == [("ready", 0)]
     count = dict(bound=4, repeat=3).get(case, 1)
     for index in range(count):
         prior = git("rev-parse", "HEAD")
@@ -112,6 +120,9 @@ printf 1 >> "$HOME/merges"
             assert (path / "a").read_text() == "person"
             return
         tick()  # fetch the missing target
+        if case == "ready":
+            assert w.state() == [("monitoring", 0)], info()
+            assert rows(f, "select settling_until,evidence_digest from delivery") == [(None, "")]
         if case == "blocked":
             w.change("update delivery set settling_until=1 where settling_until is not null")
         if case == "ignored":
@@ -154,7 +165,7 @@ printf 1 >> "$HOME/merges"
             assert info()["pr"]["detail"] == "resolving_conflicts"
             assert len(w.deck.data["sessions"]) == 1
             if case != "no-progress":
-                (path / "a").write_text("ghp_" + "SYNTHETIC" * 4 if case == "secret" else f"resolved {index}")
+                (path / "a").write_text("ghp_" + "SYNTHETIC" * 4 if case == "secret" else "change" if case == "ours" else f"resolved {index}")
                 git("commit", "-qam", "fix: resolve")
                 if case == "extra":
                     git("commit", "--allow-empty", "-qm", "extra")

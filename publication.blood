@@ -130,7 +130,7 @@ priv fn monitor(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
             update_base(mut ch,flow,job,mut d,target)?
             return
         }
-        let next = next_response(d,mut e)
+        let next = next_response(flow,d,mut e)
         if !e.hold.is_empty() {
             if e.hold_id.is_empty() { d.next = "attention" }
             else {

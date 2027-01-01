@@ -60,6 +60,12 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         assert not w.pending()["items"]
         return result
 
+    if case == "evidence-unstable":
+        _, pr = observe("monitoring", mergeState="UNSTABLE", check="SUCCESS")
+        assert pr["evidenceState"] == "incomplete" and "settlingUntil" not in pr, pr
+        _, pr = observe("monitoring", mergeState="UNSTABLE", check="PENDING")
+        assert pr["pendingChecks"] == 1
+        return
     if case.startswith("evidence-base-"):
         import base_updates
         base_updates.exercise(case[14:], f, w, tick, path, work, target)
@@ -76,7 +82,9 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             tick()
             assert w.state() == [("monitoring", 0)], rows(f, "select reason from work_items")
             assert target.read_text().strip() == f.git("rev-parse", "HEAD", cwd=path).decode().strip()
-        return
+        if case != "evidence-base-copied":
+            return
+        case = "evidence-public"  # Exercise feedback and response with the target's tracked copy.
 
     if case.startswith("evidence-public"):
         data = dict(threads=1, public=True)
@@ -102,7 +110,9 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             data = dict(mode="thread", classic=True, check="SUCCESS")
         if case.endswith("discussion"):
             data.update(discussion=True)
-        if case.endswith(("fix","review-denied")):
+        if case.endswith(("fix","review-denied","current-review")):
+            if not case.endswith("current-review"):
+                data["reviewHead"] = target.read_text().strip()
             data.update(human=True, push=True, decision="CHANGES_REQUESTED")
             observe("monitoring", **data)
             item, = w.pending()["items"]
@@ -235,6 +245,11 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         assert op == "addPullRequestReviewThreadReply" and payload["pullRequestReviewThreadId"] == "TH_busy0"
         observe("monitoring", **data)
         assert log()[1:] == [["resolveReviewThread", {"threadId":"TH_busy0"}]], log()
+        if case.endswith("current-review"):
+            _, info = observe("monitoring", **data)
+            assert info["detail"] == "awaiting_rereview" and len(log()) == 2, log()
+            assert not rows(f, "select 1 from attempts where kind='github.rereview'")
+            return
         if case.endswith("review-denied"):
             for _ in range(2):
                 _, info = observe("monitoring", **data, result="http")

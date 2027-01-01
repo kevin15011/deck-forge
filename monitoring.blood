@@ -125,6 +125,7 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     } else if p.mergeable != "MERGEABLE" || !one_of(p.mergeStateStatus,"CLEAN HAS_HOOKS UNSTABLE BLOCKED BEHIND DRAFT") {
         fail incomplete()
     }
+    if p.mergeStateStatus == "UNSTABLE" && e.summary.failed == 0 && e.summary.pending == 0 { fail incomplete() }
     let explained = true
     for rule in e.summary.restrictions {
         if !one_of(rule,"REQUIRED_LINEAR_HISTORY UPDATE MERGE_QUEUE REQUIRED_SIGNATURES REQUIRED_DEPLOYMENTS") { explained = false }
@@ -224,7 +225,7 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
 priv fn feedback_for(flow: Flow, job: Job, d: Delivery, e: Assessment) -> Feedback needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
     let .Some(tree) = job.tree else { fail invalid() }
     if checked_head(tree,flow.opts.until)? != d.published { fail refused("candidate_changed") }
-    clean_candidate(tree,flow.config.copyPaths,flow.opts.until)?
+    clean_candidate(tree,flow.config.copyPaths,flow.opts.until,d.merge.base)?
     let paths = split_paths(git(tree.path,["diff","--no-ext-diff","--no-textconv","--no-renames","--name-only","-z","${d.target}...${d.published}","--"],flow.opts.until)?)
     if paths.is_empty() || paths.len() > 200 { fail incomplete() }
     paths.sort()

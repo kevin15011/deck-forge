@@ -216,7 +216,7 @@ priv fn reconcile_responses(flow: Flow, job: Job, mut e: Assessment) needs { std
     }
 }
 
-priv fn next_response(d: Delivery, mut e: Assessment) -> Option<ResponseIntent> {
+priv fn next_response(flow: Flow, d: Delivery, mut e: Assessment) -> Option<ResponseIntent> needs { std.sys.Process } {
     if pending_response(e) || !e.hold.is_empty() || e.permissions_incomplete || (e.summary.strict && e.summary.behind) { return .None }
     for thread in e.threads {
         if thread.resolved { continue }
@@ -279,6 +279,8 @@ priv fn next_response(d: Delivery, mut e: Assessment) -> Option<ResponseIntent> 
         for review in e.comments {
             if review.kind != "PullRequestReview" || review.state != "CHANGES_REQUESTED" { continue }
             let .Some(actor) = review.author else { continue }
+            let .Some(reviewed) = review.commit else { continue }
+            if !oid(reviewed.oid) || reviewed.oid == d.published { continue }
             if actor.kind != "User" || !locator_part(actor.login) || !(review.authorCanPushToRepository ?? false) { continue }
             let skip = false
             let last = (review.submittedAt ?? "").clone()
@@ -294,7 +296,7 @@ priv fn next_response(d: Delivery, mut e: Assessment) -> Option<ResponseIntent> 
                 if (other.submittedAt ?? "") > last { last = (other.submittedAt ?? "").clone() }
                 if one_of(other.state,"APPROVED CHANGES_REQUESTED") && (other.submittedAt ?? "") > (review.submittedAt ?? "") { skip = true }
             }
-            if !skip {
+            if !skip && line(git(flow.common,["merge-base",reviewed.oid.clone(),d.published.clone()],flow.opts.until) ?? "") == reviewed.oid {
                 return .Some(ResponseIntent { kind: "rereview", reviewer: actor.id.clone(), login: actor.login.clone(),
                     native: review.id.clone(), submitted: last })
             }
@@ -377,7 +379,7 @@ priv fn send_response(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery, mu
 
     let .Some(tree) = job.tree else { fail invalid() }
     if checked_head(tree,flow.opts.until)? != d.published { fail refused("candidate_changed") }
-    clean_candidate(tree,flow.config.copyPaths,flow.opts.until)?
+    clean_candidate(tree,flow.config.copyPaths,flow.opts.until,d.merge.base)?
     if publication_issue(flow,job,d.pr)? != d.issue { fail refused("production_changed") }
     let latest = target_info(flow.config,a.env,flow.opts.until,job)?
     if latest.base != d.target || latest.actor != actor { fail refused("authorization_changed") }

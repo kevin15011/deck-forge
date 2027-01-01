@@ -70,7 +70,7 @@ priv fn check_completed(mut db: bsqlite.Database, job: Job, until: u64) needs { 
     let _ = db.exec_params("UPDATE workflow SET git_reads=0,due=0 WHERE work_id=?", [value(job.id)])?
     if job.state == "fixing" || job.previous == "fixing" {
         let d = delivery(mut db,job.id)?
-        if status.head == d.published || (git(tree.path,["diff","--no-ext-diff","--no-textconv","--name-only",d.published.clone(),status.head.clone(),"--"],until) ?? "").is_empty() {
+        if status.head == d.published || (!merge_parents(tree,status.head,d,until) && (git(tree.path,["diff","--no-ext-diff","--no-textconv","--name-only",d.published.clone(),status.head.clone(),"--"],until) ?? "").is_empty()) {
             d.summary.detail = "no_progress"
             let _ = db.exec_params("UPDATE delivery SET evidence_summary=? WHERE work_id=?",[value(std.json.encode(d.summary)),value(job.id)])?
             advance(mut db,job.id,.Attention,"no_progress")?
