@@ -37,7 +37,7 @@ See `assigned-issues-and-blockers.md`, section 16, for files, tests and order.
 - [x] 9F.6. Publication over the claim, and claim release (PR-03, RC-01)
 - [ ] 9F.6b. Restart a released issue after fresh approval or assignment (GH-02)
 - [x] 9F.7. Findings from eligible authors with one disposition each (AI-01, PR-01)
-- [ ] 9F.8. Readiness without reviewer or check lists (PR-02)
+- [x] 9F.8. Readiness without reviewer or check lists (PR-02)
 - [ ] 9F.9. Replies and resolved conversations (PR-01)
 - [ ] 9F.10. Correction budget based on progress (PR-01)
 - [ ] 9F.11. Base integration and conflicts (PR-01)
