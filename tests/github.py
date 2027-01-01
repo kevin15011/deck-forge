@@ -248,11 +248,13 @@ def personal(f):
     first = ok(scan(peer, "first"))
     assert first["approved"] == first["assignedToViewer"] == 1 and first["viewerLogin"] == "signed-in"
     assert first["queued"] == 1 and first["actions"][0]["reason"] == "claim_pending"
+    mode.write_text("ref")
     held = ok(scan(peer, "held", "reconcile"))
-    assert held["started"] == 0 and held["actions"][0]["reason"] == "claim_pending"
+    assert held["started"] == 0 and held["actions"][0]["reason"] == "existing_branch"
     assert rows(f, "select viewer_id from issues") == [("U_owner",)]
     for scenario, reason in [("unassigned","assignment_changed"), ("different","account_changed")]:
         mode.write_text(scenario)
+        rows(f, "update workflow set due=0")
         changed = ok(scan(peer, scenario, "reconcile"))
         assert changed["actions"][0]["reason"] == reason and changed["started"] == 0, changed
         assert not ok(peer.call("work.list",view="pending"))["items"]

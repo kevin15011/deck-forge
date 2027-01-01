@@ -78,6 +78,8 @@ sys.exit(code)
     source.write_text(source.read_text().replace("trusted_gh()?", '"gh"'))
     # Model a verified claim and trusted review source in the isolated probe
     # so downstream workflow and recovery cases still reach their boundaries.
+    source = folder / "decisions.blood"
+    source.write_text(source.read_text().replace("$OFFER_CLAIM", "(? IS NOT NULL)"))
     source = folder / "github.blood"
     source.write_text(source.read_text().replace('if reason == "eligible" { "claim_pending" } else { reason }','reason'))
     source = folder / "evidence.blood"
