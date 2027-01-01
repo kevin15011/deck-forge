@@ -9,6 +9,66 @@ import time
 
 home = Path(os.environ["HOME"])
 assert os.environ["GH_PROMPT_DISABLED"] == "1"
+store = home / "shared"
+if store.exists():
+    mode = (home / "mode").read_text()
+    ref, label_file, started = (store / name for name in ("ref", "label", "started"))
+    if "--method" in sys.argv:
+        assert sys.argv[1] == "api" and sys.argv[3:5] == ["--hostname", "github.com"]
+        assert sys.argv[sys.argv.index("--method")+1] == "POST"
+        args = dict(arg.split("=", 1) for arg in sys.argv if "=" in arg)
+        if sys.argv[2] == "repos/owner/repo/git/refs":
+            assert "--include" in sys.argv and args == dict(ref="refs/heads/deck/issue-1-forge", sha=(home/"base").read_text())
+            assert label_file.exists()
+            if (store / "race").exists():
+                (store / (home.name + ".ready")).touch()
+                deadline = time.monotonic() + 3
+                while not all((store / (name + ".ready")).exists() for name in ("a", "b")):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+            if mode == "before-ref":
+                os.kill(os.getppid(), signal.SIGKILL)
+                sys.exit()
+            try:
+                with ref.open("x") as f:
+                    f.write(args["sha"])
+            except FileExistsError:
+                print('HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"message":"Reference already exists"}')
+                sys.exit(1)
+            if mode == "other-422":
+                print('HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"message":"Validation failed"}')
+                sys.exit(1)
+            if mode == "after-ref":
+                os.kill(os.getppid(), signal.SIGKILL)
+                sys.exit()
+            if mode == "lost":
+                sys.exit(1)
+            print("HTTP/2.0 201 Created\r\n\r\n{}")
+        elif "createLabel(" in args["query"]:
+            assert "forge:started" in args["query"] and args["repo"] == "R_repo"
+            if label_file.exists():
+                sys.exit(1)
+            if mode == "before-label":
+                os.kill(os.getppid(), signal.SIGKILL)
+                sys.exit()
+            label_file.touch()
+            if mode == "after-label":
+                os.kill(os.getppid(), signal.SIGKILL)
+                sys.exit()
+            if mode == "label-race":
+                sys.exit(1)
+        else:
+            assert "addLabelsToLabelable(" in args["query"] and ref.exists()
+            assert args["issue"] == "I_1" and args["started"] == "LA_started"
+            if mode == "reject":
+                sys.exit(1)
+            if mode == "before-add":
+                os.kill(os.getppid(), signal.SIGKILL)
+                sys.exit()
+            started.write_text("E_started")
+            if mode == "after-add":
+                os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit()
 assert sys.argv[1:5] == ["api", "graphql", "--hostname", "github.com"]
 assert sys.argv[5:7] == ["-H", "X-Github-Next-Global-ID: 1"]
 if "--input" in sys.argv:
@@ -104,14 +164,14 @@ if mode == "merged":
     published[0]["state"] = "MERGED"
 if "ForgeIssue" in query:
     assert "viewer{id login}" in query and "assignees(first:100)" in query
-    viewer = "U_other" if mode == "different" or (mode == "switched" and "ForgeIssue(" in query) else "U_owner"
+    viewer = "U_other" if mode in ("different","colleague") or (mode == "switched" and "ForgeIssue(" in query) else "U_owner"
     data["viewer"] = dict(id=viewer, login="signed-in")
     users = [dict(id="U_owner")]
     if mode == "other":
         users = [dict(id="U_other")]
     if mode == "unassigned" or (mode == "removed" and "ForgeIssue(" in query):
         users = []
-    if mode == "several":
+    if mode in ("several","colleague"):
         users.insert(0, dict(id="U_other"))
     if mode == "duplicate_assignee":
         users *= 2
@@ -313,6 +373,26 @@ else:
     assert "labels(first:100)" in query and "nodes{id name}" in query
     repo["ref"] = dict(target=dict(oid="a"*40)) if mode == "ref" else None
     repo["issue"]["assignees"] = assignees
+    if store.exists():
+        if mode == "renew":
+            event["id"] = "E_renewed"
+        if ref.exists():
+            repo["ref"] = dict(target=dict(oid=ref.read_text()))
+            if mode == "withdraw":
+                repo["issue"]["assignees"] = page([])
+            if mode == "unapprove":
+                repo["issue"]["labels"] = page([])
+        repo["startedLabel"] = dict(id="LA_started") if label_file.exists() else None
+        if started.exists():
+            if mode == "marked":
+                if (store / "read").exists():
+                    os.kill(os.getppid(), signal.SIGKILL)
+                    sys.exit()
+                (store / "read").touch()
+            mark = dict(id="LA_started", name="forge:started")
+            repo["issue"]["labels"] = page([label, mark])
+            events.append(dict(event, id=started.read_text(), label=mark))
+            repo["issue"]["timelineItems"] = page(events)
     if mode == "started":
         repo["issue"]["labels"] = page([label, dict(id="LA_started", name="forge:started")])
     if published:
@@ -323,6 +403,10 @@ else:
         repo["issue"]["timelineItems"] = page(events)
     if "state title body" in query:
         repo["issue"].update(title="--help", body="edited" if mode == "edited" else "SYNTHETIC_VALUE\x1b[2J")
+if store.exists() and "ForgeTarget(" in query:
+    data["viewer"] = dict(id="U_other" if mode == "colleague" else "U_owner")
+    if mode == "move" and ref.exists():
+        repo["ref"]["target"]["oid"] = "b"*40
 if mode == "ok" and not published and (home / "respond").exists():
     name = query.split("(")[0].removeprefix("query Forge").lower()
     if name in ("bindings", "issue", "target", "pulls"):
