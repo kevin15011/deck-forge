@@ -86,9 +86,18 @@ branches, open pull requests and request corrections with the selected
 profile.** Schema 9 preserves settings and existing work while retiring
 approver, reviewer and check lists. Protocol 2 requires both peers to update.
 
-In this intermediate build, issue discovery records local candidates only.
-`claim_pending` holds planning and automatic publication until exclusive
-ownership can be verified. Admitted sessions remain under observation.
+Discovery queues local candidates. Before planning, Forge reserves
+`deck/issue-N-forge` at the target commit and confirms `forge:started`.
+Publication requires that exact reservation. A human push blocks publication.
+If authorization changes, Forge observes any admitted command until it stops,
+preserves local work and releases only a verified unused reservation.
+`claim_release_pending` means cleanup still needs confirmation.
+
+If the original computer is no longer working on the issue, remove approval
+first. Keep an existing PR and its branch. Without a PR, rename the branch
+to a recovery name to preserve any commits. Remove `forge:started` if present,
+then assign and approve again.
+
 `validation_pending` holds PR readiness and feedback until validation
 and author permissions can be verified.
 
@@ -117,9 +126,10 @@ The agent implements, validates and commits explicit task paths. Forge checks
 the full unpublished history, including intermediate files and commit
 messages. Its local credential patterns catch some accidental disclosures.
 They cannot detect arbitrary secrets. Review findings in `work.inspect`.
-Forge never runs project hooks. A local, global or system pre-push hook requires a manual push of
-the exact inspected commit or explicit `skipPushHooks` approval for projects
-relying on CI.
+Forge never runs project hooks. A local, global or system pre-push hook
+blocks automatic publication unless the project explicitly approves
+`skipPushHooks` and relies on CI. For manual work, you can also push
+the exact inspected commit yourself.
 
 Use `issue.approve` to review incidental mentions. For `work.resume`, use
 the current configuration revision and the inspected observation digest
