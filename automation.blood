@@ -206,8 +206,7 @@ priv fn host_binding(host_digest: str, project_id: str, inode: str) -> str {
 }
 
 priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: str, binding: str, inode: str = "") -> Snapshot needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
-    let version = scalar(db.query("PRAGMA user_version")?)
-    if version < 0 || version > 9 { fail wire_error("STORAGE") }
+    let version = schema_version(mut db)?
     if version >= 3 && !opts.key.is_empty() && (!opts.dry || opts.rpc == "work.create") {
         let replay = replay_receipt(mut db, opts)?
         if !replay.is_empty() { return Snapshot { replay } }
@@ -466,7 +465,7 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
         let _ = db.exec("BEGIN")?
         let result = apply_scan(mut db, scoped, a, common, original, c, actions)?
         if !connected() || std.sync.wait_clock_ns() >= opts.until { fail wire_error("UNSAFE") }
-        let _ = db.exec("COMMIT") catch { _ => fail wire_error("UNKNOWN_OUTCOME") }
+        commit_receipt(mut db)?
         result
     })?
 }

@@ -73,6 +73,11 @@ priv fn wire_error(code: str) -> Problem {
     Problem { code: 3, message: code.clone(), wire: code.clone() }
 }
 
+// Even a read-only snapshot can contend before Forge takes writer.lock.
+priv fn database_code(e: bsqlite.Error) -> str {
+    if e is .Busy { "BUSY" } else { "STORAGE" }
+}
+
 // Still under writer.lock. Discard any unfinished transaction before checking
 // the key so an uncommitted intent cannot masquerade as an external effect.
 priv fn local_failure(mut db: bsqlite.Database, opts: Options, code: str) -> Problem needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -120,7 +125,7 @@ priv fn serve(mut ch: Channel, msg: Incoming, end: u64) needs { std.os.Libc, std
             let code = if kind is .WouldBlock { "BUSY" } else { "STORAGE" }
             return transmit(rejection(msg.id, code), end)?
         },
-        _ => return transmit(rejection(msg.id, "STORAGE"), end)?,
+        e => return transmit(rejection(msg.id, database_code(e)), end)?,
     }
     if result.contains(ch.cap) { fail invalid() }
     transmit(reply(msg.id, result), end)?
@@ -137,6 +142,11 @@ priv fn mutation_result(item: Work, operation: str) -> str {
 
 priv fn plan_result(plan: Plan, fingerprint: str) -> str {
     "{\"planId\":\"${plan.id}\",\"expiresAt\":${plan.expires_ns/1000000},\"observedDigest\":\"$fingerprint\",\"actions\":[\"remove\"],\"risks\":[${std.json.encode(plan)}]}"
+}
+
+// Once the response is ready, a failed commit cannot prove non-application.
+priv fn commit_receipt(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Problem } {
+    let _ = db.exec("COMMIT") catch { _ => fail wire_error("UNKNOWN_OUTCOME") }
 }
 
 priv fn begin_receipt(mut db: bsqlite.Database, opts: Options, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {

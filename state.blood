@@ -87,9 +87,16 @@ priv fn migrate_nine(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Prob
     let _ = db.exec("PRAGMA user_version=9; COMMIT")?
 }
 
-priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+priv fn schema_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
-    if version < 0 || version > 9 { fail refused("Unknown schema. Check the Forge version.") }
+    if version < 0 || version > 9 {
+        fail Problem { code: 3, wire: "STORAGE", message: "Unknown schema. Check the Forge version." }
+    }
+    version
+}
+
+priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let version = schema_version(mut db)?
     if observe { return }
     let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?
     let mode = db.query("PRAGMA journal_mode")?

@@ -326,6 +326,38 @@ def schema_six(f):
     w.peer.close()
 
 
+def damaged_database(f):
+    f.state.mkdir(mode=0o700)
+    (f.state / "forge.db").write_bytes(b"invalid database header")
+    peer = github.start(f)
+    reply = peer.call("config.get")
+    github.error(reply, "STORAGE")
+    assert not reply["error"]["retryable"]
+    peer.close()
+
+
+def database_contention(f):
+    w = Workflow(f)
+    w.auto = False
+    w.step()
+    item, = w.pending()["items"]
+    args = w.instructions(item)
+    # Hold SQLite's locking range directly, leaving Forge's writer.lock free.
+    with w.db.open("r+b") as db:
+        fcntl.lockf(db, fcntl.LOCK_EX, 512, 0x40000000)
+        for reply in (github.scan(w.peer, "locked"), w.peer.call("config.get"),
+                      w.peer.call("run", trigger="reconcile", dryRun=False, key="tick"),
+                      w.peer.call("work.list", view="pending"), w.peer.call("work.decide", **args)):
+            github.error(reply, "BUSY")
+            assert reply["error"]["retryable"] and reply["error"]["retryAfterMs"] > 0
+    assert w.pending()["items"] == [item]
+    github.ok(w.peer.call("work.decide", **args))
+    assert not w.pending()["items"]
+    rows(f, "pragma user_version=999")
+    github.error(w.peer.call("config.get"), "STORAGE")
+    w.peer.close()
+
+
 def race_decision(f):
     w = Workflow(f)
     w.auto = False
@@ -976,7 +1008,7 @@ def mixed_capacity(f):
     w.peer.close()
 
 
-corrections = [revoked_running, reapproved_running, reassigned_running, cancelled_after_reassignment, rebind_waiting, rebind_running, rebind_held, manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, race_decision, lost_reply, changed_create, changed_turn, unknown_operation, schema_five, schema_six, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
+corrections = [damaged_database, database_contention, revoked_running, reapproved_running, reassigned_running, cancelled_after_reassignment, rebind_waiting, rebind_running, rebind_held, manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, race_decision, lost_reply, changed_create, changed_turn, unknown_operation, schema_five, schema_six, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
                toggle_queued, unreadable, pending_changes, changed_before, known_work]
 
 

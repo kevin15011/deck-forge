@@ -232,7 +232,7 @@ priv fn resume_work(mut ch: Channel, flow: Flow, job: Job) -> str needs { std.os
         }
         let _ = db.exec_params("UPDATE workflow SET failures=0,preparations=0,git_reads=0,deferrals=0,due=0 WHERE work_id=?", [value(job.id)])?
         let answer = resume_answer(mut db, flow, job, job.previous)?
-        let _ = db.exec("COMMIT")?
+        commit_receipt(mut db)?
         answer
     })?
 }
@@ -627,7 +627,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
         defer bsqlite.Database.close(move db)
         let _ = db.exec("BEGIN")?
         save_answer(mut db, flow.opts, id, result)?
-        let _ = db.exec("COMMIT")?
+        commit_receipt(mut db)?
     })?
     result
 }

@@ -133,7 +133,7 @@ priv fn observe_session(mut ch: Channel, flow: Flow, job: Job, resume: bool = fa
             advance(mut db, job.id, if job.previous == "fixing" { .Fixing } else { .Working }, "", true)?
             let _ = db.exec_params("UPDATE workflow SET git_reads=0,due=0,command=?,stopped=0 WHERE work_id=?", [value(last),value(job.id)])?
             let result = resume_answer(mut db, flow, job, if job.previous == "fixing" { "fixing" } else { "working" })?
-            let _ = db.exec("COMMIT")?
+            commit_receipt(mut db)?
             return result
         }
         if job.marked && (!job.revoked.is_empty() || (!newer && !revised && (info.command is .Some(c) && c.phase == "cancelled"))) {

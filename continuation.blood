@@ -75,7 +75,7 @@ priv fn resume_publication(flow: Flow, job: Job) -> str needs { std.os.Libc, std
             advance(mut db,job.id,.Publishing,"pr_pending",true)?
             let _ = db.exec_params("UPDATE workflow SET due=0 WHERE work_id=?",[value(job.id)])?
             let result = resume_answer(mut db,flow,job,"publishing")?
-            let _ = db.exec("COMMIT")?
+            commit_receipt(mut db)?
             result
         })?
     }
@@ -131,7 +131,7 @@ priv fn accept_decision(flow: Flow, job: Job, d: Delivery, tree: Work) -> str ne
         }
         advance(mut db,job.id,if job.previous != "publishing" { .Monitoring } else { .Publishing },"",true)?
         let result = resume_answer(mut db,flow,job,if job.previous == "publishing" { "publishing" } else { "monitoring" })?
-        let _ = db.exec("COMMIT")?
+        commit_receipt(mut db)?
         result
     })?
 }
