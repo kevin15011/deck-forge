@@ -1,10 +1,16 @@
 import json
+from pathlib import Path
 from ledger import rows
 import github
 
 
 def exercise_pr(case, f, w, tick, update_pr, path, work, target):
     home = f.repo.parent
+    responder = home / "respond"
+    script = responder.read_text()
+    fixture = Path(__file__).with_name("validation_fixture.py").read_text()
+    responder.write_text(script.replace("print(json.dumps(response))", fixture + "\nprint(json.dumps(response))"))
+
     def observe(expected, **data):
         (home / "checks").write_text(json.dumps(data))
         pending = w.pending()["items"]
@@ -21,15 +27,19 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
     if case == "evidence-revoke":
         observe("ready", check="SUCCESS")
         observe("monitoring", check="SUCCESS", mode="partial")
-        lag = dict(check="SUCCESS", baseRefOid="c"*40)
+        lag = dict(check="SUCCESS", baseRefOid=(home / "base").read_text())
         observe("ready", **lag)
         observe("ready", **lag)
         (home / "base").write_text("b"*40)
         observe("monitoring", **lag)
         _, info = observe("ready", **lag)
         assert info["targetOid"] == "b"*40
-        observe("monitoring", check="SUCCESS", baseRefOid="d"*40)
         observe("ready", check="SUCCESS", baseRefOid="d"*40)
+        observe("ready", check="SUCCESS", baseRefOid="d"*40)
+        observe("ready", check="SUCCESS")
+        _, info = observe("monitoring", **lag, mergeState="BEHIND", strict=True)
+        assert info["detail"] == "branch_behind"
+        observe("ready", **lag, mergeState="BEHIND", strict=False)
         # A third failed local diff read must settle in attention.
         w.change("update workflow set git_reads=2")
         observe("attention", **failure)
@@ -140,11 +150,16 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         assert info["correctionCount"] == 1
         return
     if case == "evidence":
+        observe("ready", check="SUCCESS", mergeState="HAS_HOOKS")
+        observe("monitoring", check="SUCCESS")
         observe("ready", check="SUCCESS")
         _, info = observe("monitoring", check="SUCCESS", mergeState="BEHIND")
         assert info["detail"] == "branch_behind"
-        for check in ("CANCELLED", "STALE", "PENDING", "TIMED_OUT", "NEUTRAL", "SKIPPED", ""):
+        for check in ("CANCELLED", "STALE", "PENDING", "TIMED_OUT", ""):
             observe("monitoring", check=check)
+        observe("ready", check="NEUTRAL")
+        observe("monitoring", check="SKIPPED")
+        observe("ready", check="SKIPPED")
         for mode in ("partial", "unknown", "missing", "policy", "merge", "required"):
             observe("monitoring", check="SUCCESS", mode=mode)
         observe("ready", check="SUCCESS")
@@ -154,17 +169,80 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         observe("monitoring")
         observe("ready", check="SUCCESS", mode="wrong-app")
         observe("monitoring", check="SUCCESS", mode="status")
-        observe("monitoring", check="NEUTRAL")
+        observe("ready", check="NEUTRAL")
         observe("monitoring", check="PENDING")
-        observe("monitoring", check="SKIPPED")
+        observe("ready", check="SKIPPED")
         observe("attention", check="SUCCESS", mode="thread")
         return
     if case == "evidence-free":
+        _, zero = observe("monitoring")
+        assert zero["pendingChecks"] == 0 and zero["detail"] == "validation_pending", zero
         observe("monitoring")
         observe("monitoring")
         w.change("""update delivery set evidence_summary=json_set(evidence_summary,'$.first',1)""")
         observe("monitoring")
         observe("monitoring", check="PENDING")
+
+        def snapshot(**data):
+            observe("monitoring", **data)
+            (key, raw), = rows(f, "select evidence_digest,evidence_summary from delivery")
+            return key, json.loads(raw)
+
+        for mode in ("policy", "partial", "missing", "unknown", "moving", "moving-target"):
+            key, summary = snapshot(mode=mode)
+            assert not key and summary["state"] == "incomplete" and summary["detail"], (mode, summary)
+        key, summary = snapshot()
+        assert key and summary["acceptable"]
+        lagged, summary = snapshot(mode="base-refresh", baseRefOid="c"*40)
+        assert lagged == key and summary["acceptable"] and not summary["behind"]
+        rules = [dict(id="R_1", kind="REQUIRED_STATUS_CHECKS", parameters=dict(
+            requiredStatusChecks=[dict(context=name, integrationId=None) for name in ("build", "lint")],
+            strictRequiredStatusChecksPolicy=False))]
+        missing, summary = snapshot(rules=rules)
+        assert summary["missing"] == 2 and not summary["acceptable"]
+        rules[0]["parameters"]["requiredStatusChecks"].reverse()
+        assert snapshot(rules=rules, timestamp="later", comment="unrelated")[0] == missing
+        rules[0]["parameters"]["strictRequiredStatusChecksPolicy"] = True
+        assert snapshot(rules=rules)[0] != missing
+        policy = [
+            dict(id="R_pr", kind="PULL_REQUEST", parameters=dict(requiredApprovingReviewCount=1,
+                 requireCodeOwnerReview=True, requiredReviewThreadResolution=True,
+                 requireLastPushApproval=False, dismissStaleReviewsOnPush=True)),
+            dict(id="R_work", kind="WORKFLOWS", parameters=dict(workflows=[
+                dict(repositoryId=1, path="workflow.yml", ref="main", sha=None)])),
+            dict(id="R_deploy", kind="REQUIRED_DEPLOYMENTS",
+                 parameters=dict(requiredDeploymentEnvironments=["staging"])),
+        ]
+        key, summary = snapshot(rules=policy)
+        assert summary["approval"] and summary["conversations"]
+        assert set(summary["restrictions"]) == {"WORKFLOWS", "REQUIRED_DEPLOYMENTS"}
+        assert snapshot(rules=list(reversed(policy)))[0] == key
+        policy[1]["parameters"]["workflows"][0]["ref"] = "release"
+        assert snapshot(rules=policy)[0] != key
+        _, summary = snapshot(mode="status", check="SUCCESS", status="ERROR")
+        assert summary["failed"] == 1 and not summary["pending"]
+        checks = dict(check="SUCCESS", other="NEUTRAL", rules=rules)
+        first, summary = snapshot(**checks)
+        assert summary["missing"] == 1
+        assert snapshot(**checks, reverse=True, timestamp="later")[0] == first
+        assert snapshot(**dict(checks, other="SKIPPED"))[0] != first
+        _, summary = snapshot(check="SUCCESS", mergeState="BEHIND", classic=True)
+        assert summary["strict"] and summary["behind"] and not summary["acceptable"]
+        _, summary = snapshot(check="SUCCESS", mode="merge", tested="SUCCESS", tested_name="lint", classic=True)
+        assert summary["missing"] == 1
+        _, summary = snapshot(check="FAILURE", mode="merge", tested="SUCCESS", classic=True)
+        assert summary["failed"] == 1
+        _, summary = snapshot(check="SUCCESS", mergeState="BLOCKED", decision="REVIEW_REQUIRED")
+        assert summary["state"] == "incomplete"
+        for outcome in ("CANCELLED", "STALE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"):
+            _, summary = snapshot(check=outcome)
+            assert summary["failed"] == 1 and not summary["acceptable"]
+        observe("ready", check="FAILURE", other="SUCCESS", duplicate=True, rerun=True)
+        observe("monitoring", check="SUCCESS", classic=True, strict=False, mergeState="BEHIND")
+        observe("ready", check="SUCCESS", classic=True, strict=False, mergeState="BEHIND")
+        observe("monitoring", check="SUCCESS", mode="thread", resolved=True)
+        _, info = observe("attention", check="SUCCESS", mode="thread")
+        assert info["unresolvedThreads"] == 1
         return
     if case == "evidence-review":
         _, pr = observe("ready", check="SUCCESS")

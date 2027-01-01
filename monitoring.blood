@@ -23,7 +23,8 @@ priv fn save_evidence(mut db: bsqlite.Database, flow: Flow, job: Job, d: Deliver
         // A failure can happen after assess replaced the in-memory digest.
         // Only the last committed digest can identify the cached proposal.
         let saved = delivery(mut db,job.id)?
-        let summary = EvidenceSummary { state: "incomplete", detail: detail.clone(),
+        let reason = if detail == "incomplete_evidence" && d.summary.state == "collecting" { d.summary.detail.clone() } else { detail.clone() }
+        let summary = EvidenceSummary { state: "incomplete", detail: reason,
             unresolved: saved.summary.unresolved, feedback: saved.summary.feedback.clone() }
         let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,findings='' WHERE work_id=?",[value(std.json.encode(summary)),value(job.id)])?
     }
@@ -47,20 +48,53 @@ priv fn apply_observation(mut db: bsqlite.Database, job: Job, d: Delivery, now: 
 priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.sys.Process, std.sys.Clock } fails { Problem } {
     let limit = std.sync.wait_clock_ns()+60_000_000_000
     let obs = Poll { until: if limit < flow.opts.until { limit } else { flow.opts.until } }
+    d.summary.state = "collecting"
+    d.summary.detail = "snapshot_incomplete"
     let r = read_snapshot(flow,mut obs,d)?
     let p = r.pullRequest
     if p.headRefName != work_branch(job) { fail refused("remote_head_changed") }
     let e = Assessment {}
-    e.facts.push("${r.id}:${p.id}:${p.baseRefOid}:${r.ref.target.oid}:${p.headRefOid}:${p.mergeable}:${p.mergeStateStatus}:${p.isDraft}")
-    checks(flow,mut obs,d,r.head,mut e)?
-    if p.potentialMergeCommit is .Some(tested) { checks(flow,mut obs,d,tested,mut e)? }
+    e.facts.push("${r.id}:${p.id}:${r.ref.target.oid}:${p.headRefOid}:${p.mergeable}:${p.mergeStateStatus}:${p.isDraft}")
+    d.summary.detail = "checks_incomplete"
+    if p.potentialMergeCommit is .Some(tested) { checks(flow,mut obs,d,tested,true,mut e)? }
+    checks(flow,mut obs,d,r.head,false,mut e)?
+    d.summary.detail = "policy_unreadable"
     policy(flow,mut obs,r.ref,mut e)?
+    d.summary.detail = "reviews_incomplete"
     reviews(flow,mut obs,d,mut e)?
+    d.summary.detail = "snapshot_changed"
     if std.json.encode(read_snapshot(flow,mut obs,d)?) != std.json.encode(r) || std.sync.wait_clock_ns() >= obs.until { fail incomplete() }
-    if p.mergeable == "CONFLICTING" || p.mergeStateStatus == "DIRTY" { e.hold = "merge_conflict" }
-    if p.mergeStateStatus == "BLOCKED" && (p.reviewDecision ?? "") != "REVIEW_REQUIRED" && e.summary.failed == 0 && e.candidates.is_empty() { e.blocked = true }
-    if p.mergeable != "MERGEABLE" || !one_of(p.mergeStateStatus,"CLEAN UNSTABLE BLOCKED HAS_HOOKS") || p.isDraft { e.blocked = true }
-    if (p.reviewDecision ?? "") == "CHANGES_REQUESTED" && e.candidates.is_empty() { e.blocked = true }
+    d.summary.detail = "mergeability_unknown"
+    let decision = p.reviewDecision ?? ""
+    e.facts.push("review:$decision")
+    e.summary.behind = p.mergeStateStatus == "BEHIND"
+    if !decision.is_empty() && !one_of(decision,"APPROVED REVIEW_REQUIRED CHANGES_REQUESTED") { fail incomplete() }
+    if p.mergeable == "CONFLICTING" || p.mergeStateStatus == "DIRTY" {
+        e.hold = "merge_conflict"
+    } else if p.mergeable != "MERGEABLE" || !one_of(p.mergeStateStatus,"CLEAN HAS_HOOKS UNSTABLE BLOCKED BEHIND DRAFT") {
+        fail incomplete()
+    }
+    let approval_only = decision == "REVIEW_REQUIRED" && e.summary.approval && e.summary.restrictions.is_empty()
+    if p.mergeStateStatus == "BLOCKED" && !approval_only && decision != "CHANGES_REQUESTED" &&
+        !p.isDraft && e.summary.failed == 0 && e.summary.pending == 0 && e.summary.unresolved == 0 {
+        fail incomplete()
+    }
+    e.summary.detail = "validation_pending"
+    e.summary.state = "pending"
+    if approval_only { e.summary.detail = "approval_required" }
+    if decision == "REVIEW_REQUIRED" && !approval_only { e.blocked = true; e.summary.detail = "approval_unconfirmed" }
+    if decision == "CHANGES_REQUESTED" { e.blocked = true; e.summary.detail = "awaiting_rereview" }
+    if p.isDraft || p.mergeStateStatus == "DRAFT" { e.blocked = true; e.summary.detail = "draft" }
+    if e.summary.unresolved > 0 { e.blocked = true; e.summary.detail = "resolving_threads" }
+    if e.summary.pending > 0 { e.summary.detail = "checks_pending" }
+    if e.summary.missing > 0 { e.summary.detail = "required_check_missing" }
+    if e.summary.failed > 0 { e.summary.state = "failed"; e.summary.detail = "ci_failure" }
+    if !e.check_detail.is_empty() { e.summary.detail = e.check_detail.clone() }
+    if e.summary.strict && e.summary.behind { e.blocked = true; e.summary.detail = "branch_behind" }
+    e.summary.acceptable = !e.blocked && e.hold.is_empty() && e.summary.failed == 0 &&
+        e.summary.pending == 0 && e.candidates.is_empty()
+    // The legacy monitor must not publish a zero-check result before settlement.
+    if e.observed.is_empty() { e.blocked = true }
     e.facts.sort()
     e.candidates.sort()
     // A successful sibling check changes readiness evidence, but not
@@ -68,18 +102,8 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     e.summary.feedback = digest("${p.id}:${p.headRefOid}:${d.target}:${std.json.encode(e.candidates)}")
     let key = digest("${std.json.encode(e.facts)}:${e.summary.feedback}")
     let now = std.sys.Clock.wall().ns
-    e.summary.detail = "checks_pending"
-    e.summary.state = "pending"
-    if e.observed.is_empty() && e.summary.pending == 0 {
-        e.summary.first = if key == d.evidence && d.summary.first > 0 { d.summary.first } else { now }
-        e.summary.pending += 1
-        e.summary.detail = "checks_missing"
-    }
-    if e.blocked { e.summary.detail = "mergeability_unknown" }
-    if e.summary.failed > 0 { e.summary.state = "failed"; e.summary.detail = "ci_failure" }
     if d.due == 0 { d.due = now + 60*60_000_000_000 }
-    if e.running && now < d.due { e.blocked = true; e.summary.detail = "checks_pending" }
-    if p.mergeStateStatus == "BEHIND" { e.summary.detail = "branch_behind" }
+    if e.running && now < d.due { e.blocked = true }
     if e.summary.feedback != d.summary.feedback { d.proposal = ""; d.fix = "" }
     d.evidence = key.clone()
     d.summary = e.summary.clone()
