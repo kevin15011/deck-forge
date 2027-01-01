@@ -181,6 +181,7 @@ priv fn acquire(flow: Flow, job: Job, until: u64, cap: str, mut boundary: str) -
             // A target advance does not surrender the original reservation.
             if prior.approval != claim.approval { return "label_removed" }
             claim.base = prior.base.clone()
+            claim.target = prior.target.clone()
             if field(v[9])? != "confirmed" || field(v[3])? != "201" || field(v[4])? != "confirmed" ||
                 field(v[10])? != prior.base || field(v[11])? != prior.ref || field(v[12])? != prior.label ||
                 field(v[13])? != prior.approval || e.tip != prior.base || std.json.encode(claim) != field(v[2])? { return "claim_lost" }
@@ -281,7 +282,7 @@ priv fn owned_claim(flow: Flow, job: Job) -> Claim needs { std.sys.Fs } fails { 
     if c.host != claim_host(flow.path,flow.binding_full)? || c.host != field(v[1])? ||
         c.ref != "refs/heads/${work_branch(job)}" || c.ref != field(v[2])? || c.base != field(v[3])? || !oid(c.base) ||
         c.label != field(v[4])? || c.approval != field(v[5])? || c.repository != flow.config.repositoryId ||
-        c.issue != issue.id || c.viewer != issue.viewer || c.target != flow.config.target { fail refused("claim_lost") }
+        c.issue != issue.id || c.viewer != issue.viewer { fail refused("claim_lost") }
     c
 }
 
@@ -295,5 +296,12 @@ priv fn check_claim(flow: Flow, job: Job, e: Evidence) needs { std.sys.Fs } fail
     if job.application.is_empty() || !job.revoked.is_empty() || job.base != claim.base || !e.marked || e.label != claim.label ||
         e.application != job.application || e.removal != claim.removal || e.actor != claim.viewer { fail refused("claim_lost") }
     if claim.approval != e.approval { fail refused("label_removed") }
-    if e.tip != expected_head(job,load_delivery(flow,job.id)?.published) { fail refused("remote_head_changed") }
+    let d = load_delivery(flow,job.id)?
+    if e.tip == expected_head(job,d.published) { return }
+    // A manual first push may already be visible when the user acknowledges
+    // the hook hold. Later publication requires the recorded acknowledgement.
+    let accepting = flow.opts.rpc == "work.resume" && job.reason == "hook_required" &&
+        !d.decision.is_empty() && flow.opts.observed == d.decision
+    if !d.published.is_empty() || d.candidate.is_empty() || e.tip != d.candidate ||
+        (!accepting && d.hook != d.candidate) { fail refused("remote_head_changed") }
 }

@@ -223,7 +223,7 @@ priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
         if target.actor != issue_ref.viewer || head == job.base { fail refused("authorization_changed") }
         ancestry(tree.path,job.base,head,until)?
     }
-    let manual = !job.marked && d.published.is_empty() && refs.head == head && previous == head && d.hook == head
+    let manual = d.published.is_empty() && refs.head == head && previous == head && d.hook == head
     if (!manual && refs.head != prior) || (d.pr.is_empty() && !d.published.is_empty() && head != d.published) { fail refused("remote_head_changed") }
     if (commit(flow.common,target.base,until) ?? "") != target.base {
         fetch_base(flow,job,mut d,target)?

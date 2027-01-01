@@ -73,6 +73,15 @@ def reservation(f, case):
     head = f.git("rev-parse", "HEAD", cwd=path).decode().strip()
     w.deck.data.update(phase="cancelled" if case == "cancel" else "completed", stopped=True)
     w.step()
+    if case == "hook":
+        hook = f.repo / ".git/hooks/pre-push"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        w.step()
+        info = github.ok(w.peer.call("work.inspect", workId=tree["id"]))
+        assert info["reason"] == "hook_required", info
+        f.git("fetch", "-q", str(path), f"HEAD:refs/heads/{tree['branch']}", cwd=home / "origin")
+        w.step(op="work.resume", workId=tree["id"], expectedState="attention", observedDigest=info["observedDigest"])
     if case == "push-crash":
         kill = home / "kill"
         kill.write_text("push-effect")
@@ -93,6 +102,40 @@ def reservation(f, case):
     for _ in range(4):
         w.change("update workflow set due=0")
         w.step()
+    if case == "hook":
+        assert w.state() == [("monitoring", 0)], rows(f, "select state,reason from work_items")
+        assert not (home / "pushes").exists() and ref.read_text().strip() == head
+        return w.peer.close()
+    if case == "mention":
+        w.mode.write_text("mention")
+        w.change("update workflow set due=0")
+        w.step()
+        assert rows(f, "select reason from work_items") == [("review_mention",)]
+        mark = home / "shared/started"
+        original = mark.read_text()
+        mark.write_text("E_foreign")
+        github.error(w.peer.call("issue.approve", key="foreign", issueId="I_1", number=1, expectedRevision=2), "STALE")
+        mark.write_text(original)
+        github.ok(w.peer.call("issue.approve", key="own", issueId="I_1", number=1, expectedRevision=2))
+        assert w.state() == [("monitoring", 0)]
+        return w.peer.close()
+    if case == "target":
+        config = github.ok(w.peer.call("config.get"))["config"]
+        for rev, name in [(2, "release"), (4, "main")]:
+            github.ok(w.peer.call("config.set", key="config-"+name, expectedRevision=rev, config=dict(config, target=name)))
+            github.ok(w.peer.call("enabled.set", key="enable-"+name, expectedRevision=rev+1, enabled=True))
+            w.change("update workflow set due=0")
+            w.step()
+            info = github.ok(w.peer.call("work.inspect", workId=tree["id"]))
+            assert w.state() == [("attention", 0)] and info["reason"] == "production_changed", info
+        args = dict(workId=tree["id"], expectedState="attention", observedDigest=info["observedDigest"])
+        github.error(w.peer.call("work.resume", key="stale", expectedRevision=6, **args), "STALE")
+        args["observedDigest"] = github.ok(w.peer.call("work.inspect", workId=tree["id"]))["observedDigest"]
+        w.step(op="work.resume", **args)
+        w.step()
+        assert w.state() == [("monitoring", 0)]
+        assert ref.read_text().strip() == head and (home / "shared/started").exists()
+        return w.peer.close()
     started = home / "shared/started"
     if case in ("cancel", "reassigned", "foreign"):
         assert not (home / "pushes").exists() and not (home / "pr").exists()
@@ -493,7 +536,7 @@ def exercise(case):
 
 
 if __name__ == "__main__":
-    cases = "evidence-unstable evidence-public-current-review claim-base restart claim-cancel claim-foreign claim-reassigned claim-merged claim-push-crash claim-closed claim-published-loss claim-published-cancel typed evidence-public-ask evidence-public-review-denied evidence-public-resolve-denied evidence-public-again evidence-public-resolved evidence-public-stranger evidence-public-http evidence-public-graphql evidence-public-partial evidence-public-server evidence-public-text evidence-public-running evidence-public-retry-denied evidence-public-new evidence-public-user evidence-public-discussion evidence-public-fix evidence-public-untrusted evidence-public evidence-public-retry evidence-public-edit evidence-public-unknown evidence-public-plain evidence-trust evidence-merge-only evidence-threads evidence-annotations evidence evidence-revoke evidence-no-fix evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-required evidence-policy evidence-input evidence-replay evidence-drift evidence-crash evidence-settled evidence-host evidence-decision evidence-lower evidence-fix evidence-user evidence-head evidence-free claim-workflow evidence-repeat evidence-steps evidence-objection evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
+    cases = "evidence-unstable evidence-public-current-review claim-mention claim-target claim-hook claim-base restart claim-cancel claim-foreign claim-reassigned claim-merged claim-push-crash claim-closed claim-published-loss claim-published-cancel typed evidence-public-ask evidence-public-review-denied evidence-public-resolve-denied evidence-public-again evidence-public-resolved evidence-public-stranger evidence-public-http evidence-public-graphql evidence-public-partial evidence-public-server evidence-public-text evidence-public-running evidence-public-retry-denied evidence-public-new evidence-public-user evidence-public-discussion evidence-public-fix evidence-public-untrusted evidence-public evidence-public-retry evidence-public-edit evidence-public-unknown evidence-public-plain evidence-trust evidence-merge-only evidence-threads evidence-annotations evidence evidence-revoke evidence-no-fix evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-required evidence-policy evidence-input evidence-replay evidence-drift evidence-crash evidence-settled evidence-host evidence-decision evidence-lower evidence-fix evidence-user evidence-head evidence-free claim-workflow evidence-repeat evidence-steps evidence-objection evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
     cases += "".join(f" evidence-base-{case}" for case in (
         "ours", "ready", "copied", "blocked", "ruleset", "environment", "fallback", "conflict", "crash", "repeat", "move", "bound", "parents", "extra", "dirty", "ignored", "foreign", "secret", "edit", "no-progress"))
     with concurrent.futures.ThreadPoolExecutor(8) as pool:

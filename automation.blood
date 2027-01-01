@@ -403,12 +403,22 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
         if !before.enabled { fail wire_error("DISABLED") }
         let item = IssueRef { id: a.issue.clone(), number: a.number }
         let evidence = Evidence {}
+        let flow = Flow { path: path.clone(), lock: "", project: project.clone(), common: common.clone(),
+            binding: request.binding.clone(), binding_full: a.binding.clone(), opts: scoped.clone(),
+            config: c.clone(), revision: before.revision, scanning: true, manual: before.manual }
+        let claimed: Option<Job> = .None
         let saved = {
             let db = bsqlite.Database.open(path)?
             defer bsqlite.Database.close(move db)
-            let rows = db.query_params("SELECT work_id,coalesce(viewer_id,'') FROM issues WHERE repository=? AND issue=? ORDER BY generation DESC LIMIT 1", [value(c.repositoryId),value(item.id)])?
+            let rows = db.query_params("SELECT work_id,coalesce(viewer_id,''),coalesce(claim_state,'') FROM issues WHERE repository=? AND issue=? ORDER BY generation DESC LIMIT 1", [value(c.repositoryId),value(item.id)])?
             if rows.is_empty() { "" } else {
                 evidence.actor = field(rows.rows[0].vals[1])?
+                if field(rows.rows[0].vals[2])? == "marked" {
+                    let list = read_jobs(mut db,flow,field(rows.rows[0].vals[0])?)?
+                    if list.len() != 1 || !list[0].marked || list[0].foreign { fail wire_error("STALE") }
+                    claimed = .Some(list[0].clone())
+                    evidence.claiming = true
+                }
                 field(rows.rows[0].vals[0])?
             }
         }
@@ -433,6 +443,9 @@ priv fn automate(opts: Options, common: str, request: Automation) -> str needs {
         bindings(c, a.env, until) catch { _ => fail wire_error("GITHUB_UNAVAILABLE") }
         let reason = recheck_issue(c, a.env, until, item, mut evidence) catch { _ => fail wire_error("GITHUB_UNAVAILABLE") }
         if reason != "review_mention" { fail wire_error("STALE") }
+        if claimed is .Some(job) {
+            check_claim(flow,job,evidence) catch { Problem { .. } => fail wire_error("STALE"), _ => ? }
+        }
         a.actor = evidence.actor.clone()
         a.mentions = evidence.mentions.clone()
         actions.push(Action { issueId: a.issue.clone(), number: a.number, reason: "eligible" })
