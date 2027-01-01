@@ -83,19 +83,38 @@ priv fn claim_record(flow: Flow, job: Job, claim: Claim, kind: str, outcome: str
     })?
 }
 
+// A local name alone cannot prove this is the earlier issue checkout.
+priv fn branch_conflict(mut db: bsqlite.Database, common: str, repository: str, issue: str, branch: str, generation: i64, records: Vec<str>, items: Vec<Work>, until: u64) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let path = ""
+    let retained = false
+    for item in items {
+        if item.common != common || item.branch != branch { continue }
+        if generation == 0 || db.query_params("SELECT work_id FROM issues WHERE work_id=? AND repository=? AND issue=? AND generation<? AND release_status='removed' AND claim_state='released'",[value(item.id),value(repository),value(issue),.Int(generation)])?.is_empty() { return "existing_worktree" }
+        if item.phase == "cleaned" {
+            if !item.removing_head.is_empty() && (commit(common,"refs/heads/$branch",until) ?? "") == item.removing_head { retained = true }
+        } else if item.phase == "active" && ((inspect(item,until) ?? .None) is .Some(_)) {
+            path = item.path.clone()
+            retained = true
+        } else { return "existing_worktree" }
+    }
+    for record in records {
+        if branch_of(record) == branch && (path.is_empty() || !record.starts_with("worktree $path\0")) { return "existing_worktree" }
+    }
+    if generation > 0 && !retained && ref_exists(common,branch)? { return "existing_branch" }
+    ""
+}
+
 priv fn claim_policy(flow: Flow, job: Job, target: Target) needs { std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let c = flow.config
     let branch = work_branch(job)
     if !locator_part(c.owner) || !locator_part(c.repository) || branch == c.target || branch == target.primary { fail refused("claim_lost") }
-    for record in registrations(flow.common,flow.opts.until)? {
-        if branch_of(record) == branch { fail refused("existing_worktree") }
-    }
+    let .Some(issue) = job.issue else { fail invalid() }
     let db = bsqlite.Database.open(flow.path)?
     defer bsqlite.Database.close(move db)
-    for item in load_items(mut db)? {
-        if item.common == flow.common && item.branch == branch { fail refused("existing_worktree") }
-    }
-    if ref_exists(flow.common,branch)? { fail refused("existing_branch") }
+    let items = load_items(mut db)?
+    let conflict = branch_conflict(mut db,flow.common,c.repositoryId,issue.id,branch,job.generation,registrations(flow.common,flow.opts.until)?,items,flow.opts.until)?
+    if !conflict.is_empty() { fail refused(conflict) }
+    if ref_exists(flow.common,checkout_branch(job))? { fail refused("existing_branch") }
     // Conventions must come from the verified revision, even on a stale clone.
     let d = load_delivery(flow,job.id)?
     if d.kind == "git.fetch" {
@@ -114,7 +133,7 @@ priv fn claim_policy(flow: Flow, job: Job, target: Target) needs { std.sys.Clock
 
 // Restart from durable facts after each effect. Label reads can settle a lost
 // label response. A ref read can only disprove ownership or establish absence.
-priv fn acquire(flow: Flow, job: Job, until: u64, cap: str) -> str needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
+priv fn acquire(flow: Flow, job: Job, until: u64, cap: str, mut boundary: str) -> str needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let .Some(a) = flow.opts.automation else { fail invalid() }
     let .Some(issue) = job.issue else { fail invalid() }
     let c = flow.config
@@ -126,7 +145,7 @@ priv fn acquire(flow: Flow, job: Job, until: u64, cap: str) -> str needs { std.o
     for step in 0..5 {
         let db = bsqlite.Database.open(flow.path)?
         defer bsqlite.Database.close(move db)
-        let row = db.query_params("SELECT coalesce(i.claim_state,''),coalesce(i.started_event_id,''),coalesce(r.expected,''),coalesce(r.receipt,''),coalesce(r.outcome,''),coalesce(l.outcome,''),coalesce(m.outcome,''),coalesce(i.claim_host,''),coalesce(i.revocation_reason,''),i.ownership,coalesce(i.claim_base,''),coalesce(i.claim_ref,''),coalesce(i.started_label_id,''),coalesce(i.approval_event_id,''),coalesce(m.receipt,'') FROM issues i LEFT JOIN attempts r ON r.operation_key='github.claim.create:'||i.work_id LEFT JOIN attempts l ON l.operation_key='github.label.create:'||i.work_id LEFT JOIN attempts m ON m.operation_key='github.started.add:'||i.work_id WHERE i.work_id=?",[value(job.id)])?
+        let row = db.query_params("SELECT coalesce(i.claim_state,''),coalesce(i.started_event_id,''),coalesce(r.expected,''),coalesce(r.receipt,''),coalesce(r.outcome,''),coalesce(l.outcome,''),coalesce(m.outcome,''),coalesce(i.claim_host,''),coalesce(i.revocation_reason,''),i.ownership,coalesce(i.claim_base,''),coalesce(i.claim_ref,''),coalesce(i.started_label_id,''),coalesce(i.approval_event_id,''),coalesce(m.receipt,''),coalesce((SELECT p.end_event FROM issues p WHERE p.repository=i.repository AND p.issue=i.issue AND p.generation=i.generation-1),'') FROM issues i LEFT JOIN attempts r ON r.operation_key='github.claim.create:'||i.work_id LEFT JOIN attempts l ON l.operation_key='github.label.create:'||i.work_id LEFT JOIN attempts m ON m.operation_key='github.started.add:'||i.work_id WHERE i.work_id=?",[value(job.id)])?
         if row.is_empty() { fail wire_error("STALE") }
         let v = row.rows[0].vals
         let state = field(v[0])?
@@ -140,8 +159,11 @@ priv fn acquire(flow: Flow, job: Job, until: u64, cap: str) -> str needs { std.o
             if !dependencies_ready(mut db,field(queue.rows[0].vals[1])?)? { return "dependencies" }
         }
         if std.sync.wait_clock_ns() >= until { return "budget_exhausted" }
-        let e = Evidence { claiming: true, read_text: true }
+        let prior_end = field(v[15])?
+        if job.generation > 0 && prior_end.is_empty() { return "incomplete_evidence" }
+        let e = Evidence { claiming: true, read_text: true, capture_loss: !owned, boundary: prior_end.clone() }
         let reason = recheck_issue(c,a.env,until,issue,mut e)?
+        boundary = e.last_event.clone()
         if reason == "review_mention" {
             for id in e.mentions { if !job.mentions.contains(id) { return reason } }
         } else if reason != "eligible" { return reason }
@@ -211,7 +233,18 @@ priv fn acquire(flow: Flow, job: Job, until: u64, cap: str) -> str needs { std.o
     "claim_pending"
 }
 
-priv fn suspend_claim(flow: Flow, job: Job, reason: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem, std.sys.IoError, bsqlite.Error } {
+// The list and the claim driver can both observe withdrawal. A scan that
+// raced a committed acquisition must leave it to owned-claim reconciliation.
+priv fn end_candidate(mut db: bsqlite.Database, project: str, id: str, reason: str, boundary: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
+    if !one_of(reason,"assignment_changed label_missing label_removed not_open") || boundary.is_empty() { return false }
+    if db.exec_params("UPDATE issues SET end_event=?,release_status='unclaimed',revocation_reason=?,revoked_at=? WHERE work_id=? AND ownership='candidate' AND (claim_state IS NULL OR claim_state='released') AND EXISTS(SELECT 1 FROM work_items w JOIN workflow f ON f.work_id=w.id WHERE w.id=issues.work_id AND w.project_id=? AND w.state='queued' AND w.reserved=0 AND f.stopped=1) AND NOT EXISTS(SELECT 1 FROM attempts WHERE work_id=issues.work_id AND outcome IN ('intent','held','unknown'))",
+        [value(boundary),value(reason),.Int(std.sys.Clock.wall().ns),value(id),value(project)])? != 1 { return false }
+    let _ = db.exec_params("DELETE FROM queue WHERE work_id=?",[value(id)])?
+    advance(mut db,id,.Detached,reason)?
+    true
+}
+
+priv fn suspend_claim(flow: Flow, job: Job, reason: str, boundary: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem, std.sys.IoError, bsqlite.Error } {
     std.sys.Fs.with_lock(flow.lock,.ExclusiveNonBlocking,|| -> () {
         let db = bsqlite.Database.open_rw(flow.path)?
         defer bsqlite.Database.close(move db)
@@ -227,7 +260,7 @@ priv fn suspend_claim(flow: Flow, job: Job, reason: str) needs { std.os.Libc, st
         if lost_authority(reason) && !db.query_params("SELECT work_id FROM issues WHERE work_id=? AND ownership='confirmed' AND claim_state IN ('held','marked')",[value(job.id)])?.is_empty() {
             revoke(mut db,job,reason,job.stopped)?
         } else if reason == "history_changed" { advance(mut db,job.id,.Attention,reason)? }
-        else { defer_work(mut db,job,reason)? }
+        else if !end_candidate(mut db,flow.project,job.id,reason,boundary)? { defer_work(mut db,job,reason)? }
         let _ = db.exec("COMMIT")?
     })?
 }

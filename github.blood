@@ -2,7 +2,7 @@ namespace deck_forge
 
 priv const BIND_QUERY: str = "query ForgeBindings($$owner:String!,$$name:String!,$$label:String!) { repository(owner:$$owner,name:$$name){id owner{kind:__typename id} label(name:$$label){id} } }"
 priv const LIST_QUERY: str = "query ForgeIssues($$owner:String!,$$name:String!,$$label:String!,$$after:String) { viewer{id login} repository(owner:$$owner,name:$$name){id owner{kind:__typename id} label(name:$$label){id} issues(first:100,after:$$after,states:[OPEN],labels:[$$label],orderBy:{field:CREATED_AT,direction:ASC}){totalCount pageInfo{hasNextPage endCursor} nodes{id number assignees(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id}}}}}  }"
-priv const ISSUE_QUERY: str = "query ForgeIssue($$owner:String!,$$name:String!,$$label:String!,$$number:Int!,$$branch:String!,$$ref:String!,$$after:String) { viewer{id login} repository(owner:$$owner,name:$$name){id owner{kind:__typename id} label(name:$$label){id} ref(qualifiedName:$$ref){target{oid}} pullRequests(headRefName:$$branch,states:[OPEN,CLOSED,MERGED],first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id headRefName}} issue(number:$$number){id number state labels(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id name}} assignees(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id}} closedByPullRequestsReferences(includeClosedPrs:true,first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id}} timelineItems(first:100,after:$$after,itemTypes:[LABELED_EVENT,UNLABELED_EVENT,CROSS_REFERENCED_EVENT,CONNECTED_EVENT]){totalCount pageInfo{hasNextPage endCursor} nodes{kind:__typename ... on LabeledEvent{id createdAt label{id} } ... on UnlabeledEvent{id createdAt label{id}} ... on CrossReferencedEvent{id source{kind:__typename ... on PullRequest{id}}} ... on ConnectedEvent{id source{kind:__typename ... on PullRequest{id}} subject{kind:__typename ... on PullRequest{id}}}}}}}  }"
+priv const ISSUE_QUERY: str = "query ForgeIssue($$owner:String!,$$name:String!,$$label:String!,$$number:Int!,$$branch:String!,$$ref:String!,$$after:String) { viewer{id login} repository(owner:$$owner,name:$$name){id owner{kind:__typename id} label(name:$$label){id} ref(qualifiedName:$$ref){target{oid}} pullRequests(headRefName:$$branch,states:[OPEN,CLOSED,MERGED],first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id headRefName}} issue(number:$$number){id number state labels(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id name}} assignees(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id}} closedByPullRequestsReferences(includeClosedPrs:true,first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id}} timelineItems(first:100,after:$$after,itemTypes:[ASSIGNED_EVENT,UNASSIGNED_EVENT,LABELED_EVENT,UNLABELED_EVENT,CROSS_REFERENCED_EVENT,CONNECTED_EVENT]){totalCount pageInfo{hasNextPage endCursor} nodes{kind:__typename ... on AssignedEvent{id assignee{... on User{id}}} ... on UnassignedEvent{id assignee{... on User{id}}} ... on LabeledEvent{id createdAt label{id} } ... on UnlabeledEvent{id createdAt label{id}} ... on CrossReferencedEvent{id source{kind:__typename ... on PullRequest{id}}} ... on ConnectedEvent{id source{kind:__typename ... on PullRequest{id}} subject{kind:__typename ... on PullRequest{id}}}}}}}  }"
 
 @derive(std.Json)
 priv struct Entity { name: str = "", login: str = "", id: str = "", kind: str = "", headRefName: str = "" }
@@ -17,7 +17,7 @@ priv struct IssueList { totalCount: u64, pageInfo: Page, nodes: Vec<IssueRef> }
 @derive(std.Json)
 priv struct Event {
     kind: str, id: str, createdAt: str = "", label: Option<Entity> = .None,
-    source: Option<Entity> = .None, subject: Option<Entity> = .None
+    assignee: Option<Entity> = .None, source: Option<Entity> = .None, subject: Option<Entity> = .None
 }
 @derive(std.Json)
 priv struct History { totalCount: u64, pageInfo: Page, nodes: Vec<Event> }
@@ -158,6 +158,7 @@ priv fn eligibility(c: Config, events: Vec<Event>, mut mentions: Vec<str>, own: 
     let result = "missing_history"
     let last = ""
     for event in events {
+        if one_of(event.kind,"AssignedEvent UnassignedEvent") { continue }
         if event.kind == "CrossReferencedEvent" || event.kind == "ConnectedEvent" {
             if event.kind == "ConnectedEvent" {
                 let .Some(subject) = event.subject else { return "incomplete_evidence" }
@@ -194,6 +195,7 @@ priv fn eligibility(c: Config, events: Vec<Event>, mut mentions: Vec<str>, own: 
 }
 
 priv struct Evidence {
+    boundary: str = "", last_event: str = "", capture_loss: bool = false,
     releasing: bool = false, removed: str = "", claiming: bool = false, tip: str = "", label: str = "", marked: bool = false,
     approval: str = "", application: str = "", removal: str = "",
     actor: str = "", assigned: bool = false, own: str = "", text: str = "", mentions: Vec<str> = [], read_text: bool = false }
@@ -207,6 +209,9 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut 
     let events: Vec<Event> = []
     let ids = Set.new<str>()
     let branch = issue_branch(item.number)
+    let loss = ""
+    let found = false
+    let fresh = false
     loop {
         let args: Vec<str> = ["-F", "number=${item.number}", "-f", "branch=$branch", "-f", "ref=refs/heads/$branch"]
         if !pages.cursor.is_empty() {
@@ -224,7 +229,7 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut 
         let .Some(prs) = repo.pullRequests else { fail incomplete() }
         require_node(issue.id)?
         if issue.id != item.id || issue.number != item.number { return "issue_changed" }
-        if !evidence.releasing && issue.state != "OPEN" { return "not_open" }
+        if !evidence.releasing && issue.state != "OPEN" { loss = "not_open" }
         if !complete(issue.labels)? || !complete(prs)? || !complete(issue.closedByPullRequestsReferences)? { fail incomplete() }
         let present = false
         let started = false
@@ -232,10 +237,11 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut 
             if label.id == c.labelId { present = true }
             if std.text.ascii_lower_str(label.name) == "forge:started" { started = true }
         }
-        if !evidence.releasing && !present { return "label_missing" }
+        if !evidence.releasing && !present { loss = "label_missing" }
         if !evidence.releasing && !assigned(issue.assignees, repo.actor)? {
-            return if item.viewer.is_empty() && !evidence.assigned { "not_assigned" } else { "assignment_changed" }
+            loss = if item.viewer.is_empty() && !evidence.assigned { "not_assigned" } else { "assignment_changed" }
         }
+        if !loss.is_empty() && !evidence.capture_loss { return loss }
         evidence.assigned = true
         if evidence.claiming {
             let tip = if repo.ref is .Some(ref) { ref.target.oid.clone() } else { "" }
@@ -273,11 +279,19 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut 
         for event in page.nodes {
             require_node(event.id)?
             if !ids.insert(event.id.clone()) { fail incomplete() }
+            // Compare immutable timeline order, never clocks across hosts.
+            if found && ((event.kind == "AssignedEvent" && event.assignee is .Some(user) && user.id == evidence.actor) ||
+                (event.kind == "LabeledEvent" && event.label is .Some(label) && label.id == c.labelId)) { fresh = true }
+            if event.id == evidence.boundary { found = true }
+            evidence.last_event = event.id.clone()
             events.push(event.clone())
         }
         if !next_page(mut pages, page.pageInfo, page.totalCount, events.len(), page.nodes.len())? { break }
     }
+    if !loss.is_empty() { return loss }
+    if !evidence.boundary.is_empty() && !found { fail incomplete() }
     let reason = eligibility(c, events, mut evidence.mentions, evidence.own)
+    if !evidence.boundary.is_empty() && reason == "eligible" && !fresh { return "existing_work" }
     if evidence.releasing && one_of(reason,"missing_history label_removed ambiguous_history") { reason = "eligible" }
     if evidence.claiming && reason == "eligible" {
         for event in events {

@@ -9,6 +9,7 @@ priv struct Flow {
 priv struct HeldWork { issueId: Option<str>, number: Option<i64>, workId: str, reason: str, detail: str }
 
 priv struct Job {
+    generation: i64 = 0,
     base: str = "", application: str = "", revoked: str = "", claim_state: str = "",
     marked: bool = false, pending: bool = false, id: str, project: str, issue: Option<IssueRef>, manual: str, state: str, previous: str, mentions: Vec<str>,
     plan: str, fingerprint: str, failures: i64, preparations: i64,
@@ -22,6 +23,12 @@ priv struct ManualText { workId: str, title: str, body: str }
 priv fn work_branch(job: Job) -> str {
     if job.issue is .Some(issue) { return issue_branch(issue.number) }
     "deck/task-${job.id}"
+}
+
+// Only the local checkout name changes. Templates, leases and PRs all
+// continue to address the deterministic remote branch.
+priv fn checkout_branch(job: Job) -> str {
+    if job.generation > 0 { "${work_branch(job)}-${job.id}" } else { work_branch(job) }
 }
 
 priv fn work_title(job: Job) -> str {
@@ -45,7 +52,7 @@ priv fn jobs(flow: Flow) -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqli
 }
 
 priv fn read_jobs(mut db: bsqlite.Database, flow: Flow, only: str = "") -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
-    let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads,coalesce(u.operation_key,''),coalesce(i.manual,''),coalesce(d.session_host,''),coalesce(i.viewer_id,''),coalesce(i.claim_state,'')='marked',EXISTS(SELECT 1 FROM pending p WHERE p.work_id=w.id AND p.kind='initial'),coalesce(i.claim_base,''),coalesce(i.started_event_id,''),coalesce(i.revocation_reason,''),coalesce(i.claim_state,'') FROM workflow f LEFT JOIN delivery d ON d.work_id=f.work_id JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (?='' OR w.id=?) AND (w.state NOT IN ('detached','cleaned') OR f.stopped=0 OR u.kind IS NOT NULL OR i.claim_state IN ('held','marked','releasing')) ORDER BY f.due,coalesce(d.observed,0),w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project),value(only),value(only)])?
+    let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads,coalesce(u.operation_key,''),coalesce(i.manual,''),coalesce(d.session_host,''),coalesce(i.viewer_id,''),coalesce(i.claim_state,'')='marked',EXISTS(SELECT 1 FROM pending p WHERE p.work_id=w.id AND p.kind='initial'),coalesce(i.claim_base,''),coalesce(i.started_event_id,''),coalesce(i.revocation_reason,''),coalesce(i.claim_state,''),i.generation FROM workflow f LEFT JOIN delivery d ON d.work_id=f.work_id JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (?='' OR w.id=?) AND (w.state NOT IN ('detached','cleaned') OR f.stopped=0 OR u.kind IS NOT NULL OR i.claim_state IN ('held','marked','releasing')) ORDER BY f.due,coalesce(d.observed,0),w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project),value(only),value(only)])?
     let .Some(a) = flow.opts.automation else { fail invalid() }
     let list: Vec<Job> = []
     for row in rows.rows {
@@ -59,7 +66,7 @@ priv fn read_jobs(mut db: bsqlite.Database, flow: Flow, only: str = "") -> Vec<J
         let session = field(v[13])?
         let uncertain = field(v[14])?
         let foreign = !host.is_empty() && host != a.host && (!session.is_empty() || !uncertain.is_empty())
-        list.push(Job { base: field(v[26])?, application: field(v[27])?, revoked: field(v[28])?, claim_state: field(v[29])?, marked: integer(v[24])? == 1, pending: integer(v[25])? == 1, foreign, pending_key: field(v[20])?, id: field(v[0])?, project: flow.project.clone(), issue, manual,
+        list.push(Job { generation: integer(v[30])?, base: field(v[26])?, application: field(v[27])?, revoked: field(v[28])?, claim_state: field(v[29])?, marked: integer(v[24])? == 1, pending: integer(v[25])? == 1, foreign, pending_key: field(v[20])?, id: field(v[0])?, project: flow.project.clone(), issue, manual,
             state: field(v[3])?, previous: field(v[4])?, mentions, plan: field(v[6])?, fingerprint: field(v[7])?,
             failures: integer(v[8])?, preparations: integer(v[9])?, due: integer(v[10])?, command: field(v[11])?,
             stopped: integer(v[12])? == 1, session, uncertain, tree, deferrals: integer(v[18])?, git_reads: integer(v[19])?, reason: field(v[17])?, current: !foreign && enabled && integer(v[16])? == 1 })
@@ -311,7 +318,7 @@ priv fn prepare_tree(flow: Flow, job: Job, sample: Sample, pinned: str) needs { 
         }
         if !gate(sample, std.sys.Clock.wall().ns, flow.config.thresholds).is_empty() { return }
         let opts = Options { id: job.id.clone(), command: "create", state: flow.opts.state.clone(),
-            branch: work_branch(job), target: "refs/heads/${flow.config.target}", task: work_title(job) }
+            branch: checkout_branch(job), target: "refs/heads/${flow.config.target}", task: work_title(job) }
         try {
             let rules = project_rules(opts, flow.common, .Some(flow.config.clone()), pinned)?
             let primary = branch_of(registrations(flow.common)?[0])
@@ -500,7 +507,8 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
                         break
                     }
                     let end = if flow.opts.until > now+11_000_000_000 { now+10_000_000_000 } else { flow.opts.until-1_000_000_000 }
-                    let reason = acquire(flow,job,end,ch.cap) catch {
+                    let boundary = ""
+                    let reason = acquire(flow,job,end,ch.cap,mut boundary) catch {
                         Problem { message, .. } => if one_of(message,"incomplete_evidence legacy_id repository_changed owner_changed label_changed existing_worktree existing_branch claim_lost history_changed") { message.clone() } else { "incomplete_evidence" },
                         _ => ?,
                     }
@@ -508,7 +516,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
                     if reason == "eligible" {
                         if job.plan.is_empty() && job.due <= std.sys.Clock.wall().ns { break }
                     } else {
-                        suspend_claim(flow,job,reason)?
+                        suspend_claim(flow,job,reason,boundary)?
                         missed += 1
                     }
                     continue
@@ -598,6 +606,15 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
         if !job.stopped || one_of(job.state,"working fixing") || (job.state != "attention" && (!job.uncertain.is_empty() || !d.kind.is_empty() || (active && job.current && !one_of(job.state,"closed merged")))) {
             let due = if job.due/1000000 > earliest { job.due/1000000 } else { earliest }
             if next == 0 || due < next { next = due }
+        }
+    }
+    // A candidate detached on this pass no longer appears in jobs().
+    for job in prior {
+        if claims.remove(job.id) is .Some(reason) && job.issue is .Some(issue) && lost_authority(reason) {
+            blocked += 1
+            if holds.len() < 64 {
+                holds.push(HeldWork { issueId: .Some(issue.id.clone()), number: .Some(issue.number), workId: job.id.clone(), reason: reason.clone(), detail: claim_detail(reason) })
+            } else { partial = true }
         }
     }
     let wake = if next == 0 { "" } else { ",\"nextWakeAt\":$next" }

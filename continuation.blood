@@ -92,9 +92,9 @@ priv fn accept_decision(flow: Flow, job: Job, d: Delivery, tree: Work) -> str ne
     let rule = job.reason.split(" ")[0]
     let finding = one_of(rule,"secret_detected unsupported_content protected_path")
     if !moved && rule == "hook_required" && !flow.config.skipPushHooks && hook_required(tree,a.env,flow.opts.until)? &&
-        remote_refs(flow,flow.config,tree.branch)?.head != head { fail wire_error("APPROVAL_REQUIRED") }
+        remote_refs(flow,flow.config,work_branch(job))?.head != head { fail wire_error("APPROVAL_REQUIRED") }
     let retry_push = job.reason == "remote_head_changed" && d.published.is_empty()
-    if !moved && retry_push && remote_refs(flow,flow.config,tree.branch)?.head != job.base { fail wire_error("STALE") }
+    if !moved && retry_push && remote_refs(flow,flow.config,work_branch(job))?.head != job.base { fail wire_error("STALE") }
     std.sys.Fs.with_lock(flow.lock,.ExclusiveNonBlocking,|| -> str {
         let db = bsqlite.Database.open_rw(flow.path)?
         defer bsqlite.Database.close(move db)
