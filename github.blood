@@ -195,7 +195,7 @@ priv fn eligibility(c: Config, events: Vec<Event>, mut mentions: Vec<str>, own: 
 }
 
 priv struct Evidence {
-    boundary: str = "", last_event: str = "", capture_loss: bool = false,
+    boundary: str = "", last_event: str = "", loss_event: str = "", capture_loss: bool = false,
     releasing: bool = false, removed: str = "", claiming: bool = false, tip: str = "", label: str = "", marked: bool = false,
     approval: str = "", application: str = "", removal: str = "",
     actor: str = "", assigned: bool = false, own: str = "", text: str = "", mentions: Vec<str> = [], read_text: bool = false }
@@ -295,6 +295,10 @@ priv fn recheck_issue(c: Config, env: Vec<str>, until: u64, item: IssueRef, mut 
     if evidence.releasing && one_of(reason,"missing_history label_removed ambiguous_history") { reason = "eligible" }
     if evidence.claiming && reason == "eligible" {
         for event in events {
+            if (event.kind == "UnassignedEvent" && event.assignee is .Some(user) && user.id == evidence.actor) ||
+                (event.kind == "UnlabeledEvent" && event.label is .Some(label) && label.id == c.labelId) {
+                evidence.loss_event = event.id.clone()
+            }
             if event.label is .Some(l) {
                 if l.id == c.labelId { evidence.approval = event.id.clone() }
                 if l.id == evidence.label {

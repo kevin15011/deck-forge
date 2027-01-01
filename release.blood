@@ -107,7 +107,10 @@ priv fn release_claim(flow: Flow, job: Job) needs { std.os.Libc, std.sys.Process
                     if ref == "intent" {
                         let _ = db.exec_params("UPDATE attempts SET outcome='confirmed',receipt='absent',finished=? WHERE operation_key=?",[.Int(now),value("github.claim.remove:${job.id}")])?
                     }
-                    let _ = db.exec_params("UPDATE issues SET claim_state='released',end_event=?,release_status=? WHERE work_id=?",[value(e.last_event),value(if preserve { "preserved" } else { "removed" }),value(job.id)])?
+                    // Authorization can return while a revoked command settles.
+                    let lost = one_of(job.revoked,"assignment_changed label_missing label_removed")
+                    let boundary = if lost && !e.loss_event.is_empty() { e.loss_event } else { e.last_event }
+                    let _ = db.exec_params("UPDATE issues SET claim_state='released',end_event=?,release_status=? WHERE work_id=?",[value(boundary),value(if preserve { "preserved" } else { "removed" }),value(job.id)])?
                 }
             }
             if !next.is_empty() {

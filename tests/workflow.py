@@ -181,18 +181,41 @@ def claimed(f):
     return w
 
 
-def revoked_running(f):
+def reapproved_running(f):
+    revoked_running(f, "unapprove", "early-approval")
+
+
+def reassigned_running(f):
+    revoked_running(f, "withdraw", "early-assignment")
+
+
+def cancelled_after_reassignment(f):
     w = claimed(f)
-    w.mode.write_text("withdraw")
+    w.mode.write_text("early-assignment")
+    w.deck.data.update(phase="cancelled", stopped=True)
+    w.step()
+    assert rows(f, "select claim_state from issues") == [("released",)]
+    assert github.ok(github.scan(w.peer, "cancelled"))["queued"] == 0
+    w.peer.close()
+
+
+def revoked_running(f, loss="withdraw", restored="claim"):
+    w = claimed(f)
+    w.mode.write_text(loss)
     w.step()
     assert w.state() == [("working", 1)]
-    assert rows(f, "select revocation_reason from issues") == [("assignment_changed",)]
-    w.mode.write_text("claim")
+    reason = "assignment_changed" if loss == "withdraw" else "label_missing"
+    assert rows(f, "select revocation_reason from issues") == [(reason,)]
+    w.mode.write_text(restored)
+    assert github.ok(github.scan(w.peer, "running"))["queued"] == 0
     w.deck.data.update(phase="completed", stopped=True)
     w.step()
     assert w.state() == [("detached", 0)]
     assert len(w.deck.data["turns"]) == 1
     assert not (f.repo.parent / "pushes").exists()
+    assert rows(f, "select claim_state from issues") == [("released",)]
+    result = github.ok(github.scan(w.peer, "released"))
+    assert result["queued"] == int(restored != "claim"), result
     w.peer.close()
 
 
@@ -953,7 +976,7 @@ def mixed_capacity(f):
     w.peer.close()
 
 
-corrections = [revoked_running, rebind_waiting, rebind_running, rebind_held, manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, race_decision, lost_reply, changed_create, changed_turn, unknown_operation, schema_five, schema_six, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
+corrections = [revoked_running, reapproved_running, reassigned_running, cancelled_after_reassignment, rebind_waiting, rebind_running, rebind_held, manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, race_decision, lost_reply, changed_create, changed_turn, unknown_operation, schema_five, schema_six, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
                toggle_queued, unreadable, pending_changes, changed_before, known_work]
 
 

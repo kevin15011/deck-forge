@@ -435,6 +435,17 @@ else:
             repo["issue"]["labels"] = page([*repo["issue"]["labels"]["nodes"], mark])
             events.append(dict(event, id=started.read_text(), label=mark))
             repo["issue"]["timelineItems"] = page(events)
+        if mode in ("early-approval", "early-assignment"):
+            if mode == "early-approval":
+                changes = [dict(event, id="E_old", kind="UnlabeledEvent", createdAt="2026-01-01T00:00:01Z"),
+                           dict(event, id="E_new", createdAt="2026-01-01T00:00:02Z")]
+            else:
+                changes = [dict(kind="UnassignedEvent", id="E_lost", assignee=dict(id="U_owner")),
+                           dict(kind="AssignedEvent", id="E_assignment", assignee=dict(id="U_owner"))]
+            # Restoration precedes removal of forge:started, even on later scans.
+            index = len(events) - int((store / "removed").exists())
+            events[index:index] = changes
+            repo["issue"]["timelineItems"] = page(events)
     if mode == "started":
         repo["issue"]["labels"] = page([label, dict(id="LA_started", name="forge:started")])
     if published:
