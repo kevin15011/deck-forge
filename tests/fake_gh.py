@@ -16,7 +16,9 @@ if "--input" in sys.argv:
     if "createIssue(input:" in request["query"]:
         mode = (home / "mode").read_text()
         payload = request["variables"]["input"]
-        assert payload.keys() == {"repositoryId", "title", "body"} and payload["repositoryId"] == "R_repo"
+        assert payload.keys() == {"repositoryId", "title", "body", "assigneeIds"} and payload["repositoryId"] == "R_repo"
+        assert payload["assigneeIds"] == ["U_writer"]
+        assert "assignees(first:100)" in request["query"]
         assert request["query"].count("createIssue(") == 1
         with (home / "posts").open("a") as log:
             log.write("1")
@@ -35,7 +37,12 @@ if "--input" in sys.argv:
         node = dict(number=1, title=payload["title"], body=payload["body"], state="OPEN",
                     repository=dict(id="R_repo"), author=dict(id="U_writer"),
                     url="https://github.com/owner/repo/issues/1")
+        users = [] if mode in ("no-assignment", "assignment-error") else [dict(id="U_writer")]
+        node["assignees"] = dict(nodes=users, totalCount=len(users), pageInfo=dict(hasNextPage=False, endCursor=None))
         (home / "authored").write_text(json.dumps(node))
+        if mode == "assignment-error":
+            print(json.dumps(dict(data=dict(createIssue=dict(issue=node)), errors=[dict(type="FORBIDDEN")])))
+            sys.exit(1)
         if mode == "kill":
             os.kill(os.getppid(), signal.SIGKILL)
         if mode in ("kill", "lost"):
@@ -117,6 +124,7 @@ if "ForgeDraft(" in query:
     repo.update(activeIssues=page([]), closedIssues=page([other] if mode == "duplicate" else []),
                 recent=page([dict(other, createdAt="2026-01-01T00:00:00Z")]), hasIssuesEnabled=mode != "disabled")
 elif "ForgeFindDraft(" in query:
+    assert "assignees(first:100)" in query
     assert fields["since"] == "2026-01-01T00:00:00Z" and "states:[OPEN,CLOSED]" in query
     if mode == "failed":
         sys.exit(1)

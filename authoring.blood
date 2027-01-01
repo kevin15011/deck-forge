@@ -8,7 +8,7 @@ priv struct DraftMatch { number: i64, title: str, url: str, state: str }
 @derive(std.Json)
 priv struct DraftNode {
     number: i64, title: str, url: str, state: str, createdAt: str = "", body: Option<str> = .None,
-    author: Option<Entity> = .None, repository: Option<Entity> = .None
+    assignees: Option<Links> = .None, author: Option<Entity> = .None, repository: Option<Entity> = .None
 }
 @derive(std.Json)
 priv struct DraftPage { nodes: Vec<DraftNode>, totalCount: u64 = 0, pageInfo: Option<Page> = .None }
@@ -16,8 +16,8 @@ priv struct DraftPage { nodes: Vec<DraftNode>, totalCount: u64 = 0, pageInfo: Op
 priv struct DraftReceipt { assignedToViewer: bool = false, number: i64, title: str, url: str, state: str = "awaiting_approval" }
 
 priv const DRAFT_CHECK: str = "query ForgeDraft($$owner:String!,$$name:String!){viewer{id} repository(owner:$$owner,name:$$name){id owner{id kind:__typename} hasIssuesEnabled activeIssues:issues(first:100,states:[OPEN],orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title url state}} closedIssues:issues(first:100,states:[CLOSED],orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title url state}} recent:issues(first:1,orderBy:{field:CREATED_AT,direction:DESC}){nodes{number title url state createdAt}}}}"
-priv const FIND_DRAFT: str = "query ForgeFindDraft($$owner:String!,$$name:String!,$$since:DateTime!,$$after:String){repository(owner:$$owner,name:$$name){id owner{id kind:__typename} recent:issues(first:25,after:$$after,states:[OPEN,CLOSED],filterBy:{since:$$since}){totalCount pageInfo{hasNextPage endCursor} nodes{number title url state body author{... on User{id}} repository{id}}}}}"
-priv const POST_DRAFT: str = "mutation ForgeCreate($$input:CreateIssueInput!){createIssue(input:$$input){issue{number title url state body author{... on User{id}} repository{id}}}}"
+priv const FIND_DRAFT: str = "query ForgeFindDraft($$owner:String!,$$name:String!,$$since:DateTime!,$$after:String){repository(owner:$$owner,name:$$name){id owner{id kind:__typename} recent:issues(first:25,after:$$after,states:[OPEN,CLOSED],filterBy:{since:$$since}){totalCount pageInfo{hasNextPage endCursor} nodes{number title url state body author{... on User{id}} repository{id} assignees(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id}}}}}}"
+priv const POST_DRAFT: str = "mutation ForgeCreate($$input:CreateIssueInput!){createIssue(input:$$input){issue{number title url state body author{... on User{id}} repository{id} assignees(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{id}}}}}"
 priv const DRAFT_UNKNOWN: str = "{\"state\":\"unknown\"}"
 
 priv fn validate_draft(d: IssueDraft, cap: str) fails { Problem } {
@@ -49,7 +49,9 @@ priv fn verified_issue(c: Config, intent: DraftIntent, node: DraftNode, title: s
         !(node.author is .Some(actor) && actor.id == intent.actor) || node.number <= 0 ||
         !body.contains("<!-- deck-forge:issue:v1:${intent.marker} -->") || body.split("deck-forge:issue:").len() != 2 ||
         std.text.ascii_lower_str(node.url) != issue_url(c,node.number) { fail incomplete() }
-    std.json.encode(DraftReceipt { number: node.number, title: title.clone(), url: node.url.clone() })
+    // Missing or partial assignment evidence cannot invalidate a verified creation.
+    let confirmed = if node.assignees is .Some(users) { assigned(users, intent.actor) ?? false } else { false }
+    std.json.encode(DraftReceipt { assignedToViewer: confirmed, number: node.number, title: title.clone(), url: node.url.clone() })
 }
 
 // Use the newest issue's creation time before submission, including ties.
@@ -80,7 +82,7 @@ priv fn find_draft(c: Config, env: Vec<str>, until: u64, intent: DraftIntent, ti
 }
 
 @derive(std.Json)
-priv struct IssueInput { repositoryId: str, title: str, body: str }
+priv struct IssueInput { repositoryId: str, assigneeIds: Vec<str>, title: str, body: str }
 @derive(std.Json)
 priv struct PostedIssue { issue: DraftNode }
 @derive(std.Json)
@@ -91,7 +93,7 @@ priv struct IssueFailure { type: str = "" }
 priv struct IssueResponse { data: Option<IssueData> = .None, errors: Vec<IssueFailure> = [] }
 
 priv fn post_draft(c: Config, env: Vec<str>, until: u64, intent: DraftIntent, d: IssueDraft) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
-    let input = IssueInput { repositoryId: c.repositoryId.clone(), title: d.title.clone(),
+    let input = IssueInput { repositoryId: c.repositoryId.clone(), assigneeIds: [intent.actor.clone()], title: d.title.clone(),
         body: "${d.body}\n\n<!-- deck-forge:issue:v1:${intent.marker} -->" }
     let cmd = std.sys.command("gh")
     cmd.cwd = "/"
@@ -119,8 +121,10 @@ priv fn post_draft(c: Config, env: Vec<str>, until: u64, intent: DraftIntent, d:
     if !(unique_fields(mut p,0) ?? false) || !p.at_end() { fail incomplete() }
     let reply: IssueResponse = std.json.decode(parts[1]) catch { _ => fail incomplete() }
     if reply.data is .Some(data) && data.createIssue is .Some(created) {
-        if !reply.errors.is_empty() || code != 0 { fail incomplete() }
-        return verified_issue(c,intent,created.issue,d.title)?
+        // GraphQL may return a verified issue with a field-level assignment error.
+        let issue = created.issue.clone()
+        if !reply.errors.is_empty() || code != 0 { issue.assignees = .None }
+        return verified_issue(c,intent,issue,d.title)?
     }
     if reply.errors.len() == 1 && one_of(reply.errors[0].type,"FORBIDDEN NOT_FOUND UNPROCESSABLE INVALID BAD_USER_INPUT RATE_LIMITED") { return "rejected" }
     fail incomplete()
