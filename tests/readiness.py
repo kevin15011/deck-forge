@@ -40,7 +40,6 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         return result["actions"], info["pr"]
 
     def clean(**data):
-        # Slice 8 owns settlement. Even acceptable evidence stays in monitoring.
         result = observe("monitoring", **data)
         assert json.loads(rows(f, "select evidence_summary from delivery")[0][0])["acceptable"], data
         assert not w.pending()["items"]
@@ -107,7 +106,7 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         clean(check="SUCCESS", baseRefOid="d"*40)
         clean(check="SUCCESS")
         _, info = observe("monitoring", **lag, mergeState="BEHIND", strict=True)
-        assert info["detail"] == "branch_behind"
+        assert info["detail"] == "updating_branch"
         clean(**lag, mergeState="BEHIND", strict=False)
         # A third failed local diff read must settle in attention.
         w.change("update workflow set git_reads=2")
@@ -256,7 +255,7 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         observe("monitoring", check="SUCCESS")
         clean(check="SUCCESS")
         _, info = observe("monitoring", check="SUCCESS", mergeState="BEHIND")
-        assert info["detail"] == "branch_behind"
+        assert info["detail"] == "updating_branch"
         for check in ("CANCELLED", "STALE", "PENDING", "TIMED_OUT", ""):
             observe("monitoring", check=check)
         clean(check="NEUTRAL")
@@ -267,6 +266,18 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         clean(check="SUCCESS")
         observe("monitoring", human=True, check="SUCCESS")
         assert not w.pending()["items"]
+        return
+    if case == "evidence-required":
+        data = dict(check="SUCCESS", classic=True, mergeState="BLOCKED", decision="REVIEW_REQUIRED",
+                    rules=[dict(id="R_sign", kind="REQUIRED_SIGNATURES", parameters=None),
+                           dict(id="R_deploy", kind="REQUIRED_DEPLOYMENTS",
+                                parameters=dict(requiredDeploymentEnvironments=["staging"]))])
+        _, info = observe("monitoring", **data, signed=[False, True], deployments=["SUCCESS"])
+        assert info["detail"] == "signature_required", info
+        _, info = observe("monitoring", **data, signed=[True, True], deployments=["SUCCESS", "FAILURE"])
+        assert info["detail"] == "deployment_required", info
+        _, info = clean(**data, signed=[True, True], deployments=["FAILURE", "SUCCESS"])
+        assert info["detail"] == "approval_required"
         return
     if case == "evidence-policy":
         observe("monitoring")
@@ -281,11 +292,36 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
     if case == "evidence-free":
         _, zero = observe("monitoring")
         assert zero["pendingChecks"] == 0 and zero["detail"] == "validation_pending", zero
-        observe("monitoring")
-        observe("monitoring")
-        w.change("""update delivery set evidence_summary=json_set(evidence_summary,'$.first',1)""")
-        observe("monitoring")
-        observe("monitoring", check="PENDING")
+        assert zero["settlingUntil"] >= zero["observedAt"] + 300000
+        w.peer.close()
+        w.peer = w.connect()
+        _, same = observe("monitoring", timestamp="later")
+        assert same["settlingUntil"] == zero["settlingUntil"]
+        w.change("update delivery set settling_until=1")
+        _, ready = observe("ready")
+        assert "settlingUntil" not in ready and ready["evidenceState"] == "satisfied"
+        due, = rows(f, "select due from workflow")
+        assert due[0]//1000000 >= ready["observedAt"] + 300000
+        observe("ready", comment="unrelated")
+        _, pending = observe("monitoring", check="PENDING")
+        assert pending["detail"] == "checks_pending" and "settlingUntil" not in pending
+        w.change("update delivery set unresolved_deadline=1")
+        actions, late = observe("monitoring", check="PENDING")
+        assert any(a["reason"] == "attention" for a in actions) and late["notifiedAt"]
+        actions, again = observe("monitoring", check="PENDING")
+        assert again["notifiedAt"] == late["notifiedAt"] and not any(a["reason"] == "attention" for a in actions)
+        approval = dict(check="SUCCESS", classic=True, mergeState="BLOCKED", decision="REVIEW_REQUIRED",
+                        rules=[dict(id="R_update", kind="UPDATE", parameters=None)])
+        _, recovered = clean(**approval)
+        assert "notifiedAt" not in recovered
+        w.change("update delivery set settling_until=1")
+        _, ready = observe("ready", **approval)
+        assert ready["detail"] == "approval_required"
+        _, unknown = observe("monitoring", mergeState="BLOCKED")
+        assert unknown["evidenceState"] == "incomplete"
+        w.change("update delivery set unresolved_deadline=1")
+        actions, unknown = observe("monitoring", mode="unknown")
+        assert unknown["detail"] == "rule_unknown" and any(a["reason"] == "attention" for a in actions)
 
         def snapshot(**data):
             observe("monitoring", **data)
@@ -303,7 +339,7 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
             requiredStatusChecks=[dict(context=name, integrationId=None) for name in ("build", "lint")],
             strictRequiredStatusChecksPolicy=False))]
         missing, summary = snapshot(rules=rules)
-        assert summary["missing"] == 2 and not summary["acceptable"]
+        assert summary["missing"] == 2 and not summary["acceptable"] and summary["detail"] == "required_check_missing"
         rules[0]["parameters"]["requiredStatusChecks"].reverse()
         assert snapshot(rules=rules, timestamp="later", comment="unrelated")[0] == missing
         rules[0]["parameters"]["strictRequiredStatusChecksPolicy"] = True
@@ -341,6 +377,9 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         for outcome in ("CANCELLED", "STALE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"):
             _, summary = snapshot(check=outcome)
             assert summary["failed"] == 1 and not summary["acceptable"]
+            assert summary["detail"] == ("external_action_required" if outcome == "ACTION_REQUIRED" else "retrying_check")
+        _, summary = snapshot(decision="CHANGES_REQUESTED")
+        assert summary["detail"] == "awaiting_rereview"
         clean(check="FAILURE", other="SUCCESS", duplicate=True, rerun=True)
         observe("monitoring", check="SUCCESS", classic=True, strict=False, mergeState="BEHIND")
         clean(check="SUCCESS", classic=True, strict=False, mergeState="BEHIND")
@@ -352,9 +391,11 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         _, pr = clean(check="SUCCESS")
         assert pr["unresolvedThreads"] == 0
         assert "pendingReviewers" not in pr and "reviewerDeadlineAt" not in pr
-        w.change("update work_items set state='ready'")
+        w.change("update delivery set settling_until=1")
+        observe("ready", check="SUCCESS")
         observe("monitoring", check="SUCCESS", review="APPROVED")
-        clean(check="SUCCESS", review="APPROVED")
+        w.change("update delivery set settling_until=1")
+        observe("ready", check="SUCCESS", review="APPROVED")
         observe("monitoring", check="SUCCESS", review="COMMENTED", body="incorrect result")
         observe("fix_queued", check="SUCCESS", review="COMMENTED", body="incorrect result")
         observe("fixing", check="SUCCESS", review="COMMENTED", body="incorrect result")

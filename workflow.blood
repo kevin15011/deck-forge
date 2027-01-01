@@ -402,6 +402,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
         }
         fail wire_error("NOT_FOUND")
     }
+    let run_started = std.sys.Clock.wall().ns
     let prior = jobs(flow)?
     let handled = Set.new<str>()
     let initial_states = Set.new<str>()
@@ -577,7 +578,10 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
             }
             continue
         }
-        if (one_of(job.state,"publishing monitoring ready fix_queued fixing closed merged") || job.reason == "fetch_target") && job.deferrals == 0 && job.git_reads == 0 && holds.len() < 64 {
+        if job.state == "monitoring" && d.notified >= run_started && holds.len() < 64 {
+            blocked += 1
+            holds.push(HeldWork { issueId: issueId.clone(), number, workId: job.id.clone(), reason: "attention", detail: job.reason.clone() })
+        } else if (one_of(job.state,"publishing monitoring ready fix_queued fixing closed merged") || job.reason == "fetch_target") && job.deferrals == 0 && job.git_reads == 0 && holds.len() < 64 {
             holds.push(HeldWork { issueId: issueId.clone(), number, workId: job.id.clone(), reason: if job.reason == "fetch_target" { "publishing" } else { job.state.clone() }, detail: job.reason.clone() })
         }
         // Waiting for the user cannot be resolved on another host.

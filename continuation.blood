@@ -40,6 +40,17 @@ priv fn delivery_step(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery, sa
         Problem { wire: "STORAGE", .. } => fail wire_error("STORAGE"),
         Problem { message, .. } => {
             let reason = safe_detail(message)
+            if reason == "incomplete_evidence" && one_of(job.state,"ready monitoring fix_queued") && d.kind.is_empty() {
+                let saved = load_delivery(flow,job.id)?
+                d.summary = EvidenceSummary { state: "incomplete", detail: reason.clone(), condition: reason.clone(),
+                    unresolved: saved.summary.unresolved, retry: saved.summary.retry, feedback: saved.summary.feedback.clone() }
+                d.evidence = ""
+                d.findings = ""
+                d.next = "monitoring"
+                d.delay = 60_000_000_000
+                finish_step(flow,job,d,"evaluated")?
+                return
+            }
             // A complete but conflicting lookup is terminal for this create
             // key. Keep the receipt for inspection and allow local cleanup.
             let conflict = d.kind == "github.pr.create" && one_of(reason,"pr_conflict remote_head_changed")

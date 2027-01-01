@@ -201,6 +201,7 @@ priv fn consume(mut db: bsqlite.Database, flow: Flow, args: DecisionArgs) -> str
             if feedback { validate_feedback(mut db,job,data,raw,args.dispositions)? } else { proposal(mut db,job,raw)? }
         } catch { Problem { .. } => fail wire_error("INVALID"), _ => ? }
         if feedback {
+            if args.action == "no_fix" && d.summary.failed > 0 { fail wire_error("INVALID") }
             save_dispositions(mut db,job.id,data,args.dispositions)?
         }
         if args.action == "ask_user" {

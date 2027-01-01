@@ -5,7 +5,7 @@ priv struct EvidenceSummary {
     state: str = "unknown", pending: i64 = 0, failed: i64 = 0, unresolved: i64 = 0,
     strict: bool = false, behind: bool = false, approval: bool = false, conversations: bool = false,
     missing: i64 = 0, acceptable: bool = false, restrictions: Vec<str> = [],
-    feedback: str = "", retry: i64 = 0, truncated: bool = false, actionable: i64 = 0, detail: str = "", first: i64 = 0, classes: Vec<str> = []
+    condition: str = "", feedback: str = "", retry: i64 = 0, truncated: bool = false, actionable: i64 = 0, detail: str = "", first: i64 = 0, classes: Vec<str> = []
 }
 @derive(std.Json)
 priv struct Finding { threadId: str = "", nativeId: str, objectType: str, sourceRevision: str, id: str, category: str, source: str, path: str, excerpt: str, truncated: bool, fullDigest: str, failure: str }
@@ -16,6 +16,7 @@ priv struct Assessment {
     observed: Vec<ObservedCheck> = [], requirements: Vec<Requirement> = [], apps: Vec<i64> = [],
     comments: Vec<Record> = [], checks: Vec<Record> = [], check_detail: str = "", merge_checks: bool = false,
     permissions_incomplete: bool = false, hold: str = "", blocked: bool = false,
+    conditions: Vec<str> = [], restriction: str = "", environments: Vec<str> = [],
     authors: Vec<str> = [], permissions: Vec<bool> = []
 }
 
@@ -149,6 +150,7 @@ priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit
         // Multiple workflows can emit the same context. Every distinct run
         // must pass, regardless of the order GitHub returns it in.
         if one_of(outcome,"SUCCESS NEUTRAL SKIPPED") { continue }
+        e.conditions.push("${node.id}:${node.context}")
         if (check && node.status != "COMPLETED") || one_of(outcome,"PENDING EXPECTED") {
             e.summary.pending += 1
             continue
@@ -226,7 +228,9 @@ priv fn policy(flow: Flow, mut obs: Poll, ref: PolicyRef, mut e: Assessment) nee
         e.summary.approval = rule.requiresApprovingReviews && ((rule.requiredApprovingReviewCount ?? 0) > 0 || rule.requiresCodeOwnerReviews || rule.requireLastPushApproval)
         if rule.requiresApprovingReviews && !(rule.requiredApprovingReviewCount is .Some(_)) { fail incomplete() }
         if rule.requiresDeployments {
-            if !(rule.requiredDeploymentEnvironments is .Some(names) && !names.is_empty()) { fail incomplete() }
+            let .Some(names) = rule.requiredDeploymentEnvironments else { fail incomplete() }
+            if names.is_empty() { fail incomplete() }
+            e.environments = names.clone()
             e.summary.restrictions.push("REQUIRED_DEPLOYMENTS")
         }
         if rule.requiresCommitSignatures { e.summary.restrictions.push("REQUIRED_SIGNATURES") }
@@ -265,6 +269,9 @@ priv fn policy(flow: Flow, mut obs: Poll, ref: PolicyRef, mut e: Assessment) nee
             if rule.kind == "REQUIRED_DEPLOYMENTS" {
                 let p: DeploymentPolicy = std.json.decode(rule.parameters) catch { _ => fail incomplete() }
                 if p.requiredDeploymentEnvironments.is_empty() { fail incomplete() }
+                for name in p.requiredDeploymentEnvironments {
+                    if !e.environments.contains(name) { e.environments.push(name.clone()) }
+                }
             }
             if one_of(rule.kind,"MERGE_QUEUE CODE_SCANNING") && rule.parameters == "null" { fail incomplete() }
             if !e.summary.restrictions.contains(rule.kind) { e.summary.restrictions.push(rule.kind.clone()) }
@@ -282,7 +289,51 @@ priv fn policy(flow: Flow, mut obs: Poll, ref: PolicyRef, mut e: Assessment) nee
             if want.integrationId is .Some(n) && n != -1 && (n <= 0 || n != e.apps[i]) { continue }
             found = true
         }
-        if !found && missing.insert(want.context.clone()) { e.summary.missing += 1; e.summary.pending += 1 }
+        if !found && missing.insert(want.context.clone()) { e.conditions.push(want.context.clone()); e.summary.missing += 1; e.summary.pending += 1 }
+    }
+}
+
+priv fn verify_restrictions(flow: Flow, mut obs: Poll, r: EvidenceRepo, mut e: Assessment) needs { std.sys.Process } fails { Problem } {
+    if e.summary.restrictions.contains("REQUIRED_SIGNATURES") {
+        let head = false
+        let commits = Connection { owner: "PullRequest", name: "commits", fields: "id signed:commit{oid signature{isValid}}" }
+        for node in records(flow,mut obs,r.pullRequest.id,commits)? {
+            let .Some(commit) = node.signed else { fail incomplete() }
+            if !oid(commit.oid) { fail incomplete() }
+            if commit.oid == r.head.oid { head = true }
+            e.facts.push(std.json.encode(commit))
+            if !(commit.signature is .Some(sig) && sig.isValid) {
+                e.blocked = true
+                e.restriction = "signature_required"
+                e.conditions.push(commit.oid.clone())
+            }
+        }
+        if !head { fail incomplete() }
+    }
+    if e.environments.is_empty() { return }
+    let deployments = records(flow,mut obs,r.head.id,Connection { owner: "Commit", name: "deployments",
+        fields: "id environment createdAt latestStatus{state}" })?
+    for name in e.environments {
+        if name.trim().is_empty() { fail incomplete() }
+        let newest = ""
+        let status = ""
+        let id = ""
+        for item in deployments {
+            if item.environment != name { continue }
+            if item.createdAt.len() != 20 || !item.createdAt.ends_with("Z") { fail incomplete() }
+            if item.createdAt < newest { continue }
+            let state = if item.latestStatus is .Some(last) { last.state.clone() } else { "PENDING" }
+            if item.createdAt == newest { fail incomplete() }
+            newest = item.createdAt.clone()
+            status = state.clone()
+            id = item.id.clone()
+        }
+        e.facts.push("deployment:$name:$id:$status")
+        if status != "SUCCESS" {
+            e.blocked = true
+            e.conditions.push(name.clone())
+            if e.restriction.is_empty() { e.restriction = "deployment_required" }
+        }
     }
 }
 

@@ -56,12 +56,13 @@ priv fn start_effect(flow: Flow, job: Job, d: Delivery, intent: Intent, kind: st
     })?
 }
 
-priv fn finish_step(flow: Flow, job: Job, d: Delivery, detail: str, outcome: str = "") needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+priv fn finish_step(flow: Flow, job: Job, observed: Delivery, detail: str, outcome: str = "") needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
     std.sys.Fs.with_lock(flow.lock,.ExclusiveNonBlocking,|| -> () {
         let db = bsqlite.Database.open_rw(flow.path)?
         defer bsqlite.Database.close(move db)
         let _ = db.exec("BEGIN")?
         if db.query_params("SELECT id FROM work_items WHERE id=? AND state=?",[value(job.id),value(job.state)])?.is_empty() { fail wire_error("STALE") }
+        let d = observed.clone()
         let now = std.sys.Clock.wall().ns
         if !outcome.is_empty() {
             if db.exec_params("UPDATE attempts SET outcome=?,finished=?,receipt=? WHERE work_id=? AND operation_key=? AND outcome='intent' AND kind IN ('git.fetch','git.push','github.pr.create')",
@@ -74,6 +75,7 @@ priv fn finish_step(flow: Flow, job: Job, d: Delivery, detail: str, outcome: str
             settle(mut db,job.id)?
         }
         if !d.pr.is_empty() {
+            if detail == "evaluated" { settle_observation(mut db,job,mut d,now)? }
             save_evidence(mut db,flow,job,d,detail,now)?
         }
         if job.state == "preparing" && !d.kind.is_empty() && !outcome.is_empty() {

@@ -24,7 +24,7 @@ priv struct PolicyRef {
     id: str, target: ObjectId, branchProtectionRule: Option<Protection>, refUpdateRule: Option<UpdatePolicy>
 }
 @derive(std.Json)
-priv struct TestedCommit { oid: str, statusCheckRollup: Option<Entity> }
+priv struct TestedCommit { id: str = "", oid: str, statusCheckRollup: Option<Entity> }
 @derive(std.Json)
 priv struct PrSnapshot {
     id: str, number: i64, state: str, merged: bool, isDraft: bool, updatedAt: str,
@@ -62,7 +62,14 @@ priv struct Run { id: str, databaseId: Option<i64>, runAttempt: i64, workflow: E
 @derive(std.Json)
 priv struct Suite { id: str, workflowRun: Option<Run>, app: Option<App>, commit: ObjectId }
 @derive(std.Json)
+priv struct Signature { isValid: bool }
+@derive(std.Json)
+priv struct SignedCommit { oid: str, signature: Option<Signature> }
+@derive(std.Json)
+priv struct DeploymentStatus { state: str }
+@derive(std.Json)
 priv struct Record {
+    signed: Option<SignedCommit> = .None, environment: str = "", latestStatus: Option<DeploymentStatus> = .None,
     id: str = "", kind: str = "", @std.Json(raw: true) parameters: str = "",
     context: str = "", status: str = "", conclusion: Option<str> = .None, state: str = "",
     checkSuite: Option<Suite> = .None, isRequired: Option<bool> = .None,
@@ -92,7 +99,7 @@ priv fn evidence_read(flow: Flow, mut obs: Poll, query: str, args: Vec<str>) -> 
 }
 
 priv fn read_snapshot(flow: Flow, mut obs: Poll, d: Delivery) -> EvidenceRepo needs { std.sys.Process } fails { Problem } {
-    let query = "query ForgeEvidence($$owner:String!,$$name:String!,$$target:String!,$$number:Int!,$$oid:GitObjectID!){repository(owner:$$owner,name:$$name){id owner{kind:__typename id} ref(qualifiedName:$$target){id target{oid} branchProtectionRule{requiresApprovingReviews requiredApprovingReviewCount requiresCodeOwnerReviews requiresConversationResolution dismissesStaleReviews requireLastPushApproval requiresCommitSignatures requiresLinearHistory restrictsPushes lockBranch requiresDeployments requiredDeploymentEnvironments requiresStatusChecks requiresStrictStatusChecks requiredStatusCheckContexts requiredStatusChecks{context app{id databaseId}}} refUpdateRule{requiredStatusCheckContexts requiredApprovingReviewCount requiresCodeOwnerReviews requiresConversationResolution requiresLinearHistory requiresSignatures}} head:object(oid:$$oid){... on Commit{oid statusCheckRollup{id}}} pullRequest(number:$$number){id number state merged isDraft headRepository{id} baseRepository{id} headRefName baseRefName headRefOid baseRefOid mergeable mergeStateStatus reviewDecision updatedAt potentialMergeCommit{oid statusCheckRollup{id}}}}}"
+    let query = "query ForgeEvidence($$owner:String!,$$name:String!,$$target:String!,$$number:Int!,$$oid:GitObjectID!){repository(owner:$$owner,name:$$name){id owner{kind:__typename id} ref(qualifiedName:$$target){id target{oid} branchProtectionRule{requiresApprovingReviews requiredApprovingReviewCount requiresCodeOwnerReviews requiresConversationResolution dismissesStaleReviews requireLastPushApproval requiresCommitSignatures requiresLinearHistory restrictsPushes lockBranch requiresDeployments requiredDeploymentEnvironments requiresStatusChecks requiresStrictStatusChecks requiredStatusCheckContexts requiredStatusChecks{context app{id databaseId}}} refUpdateRule{requiredStatusCheckContexts requiredApprovingReviewCount requiresCodeOwnerReviews requiresConversationResolution requiresLinearHistory requiresSignatures}} head:object(oid:$$oid){... on Commit{id oid statusCheckRollup{id}}} pullRequest(number:$$number){id number state merged isDraft headRepository{id} baseRepository{id} headRefName baseRefName headRefOid baseRefOid mergeable mergeStateStatus reviewDecision updatedAt potentialMergeCommit{oid statusCheckRollup{id}}}}}"
     let raw = evidence_read(flow,mut obs,query,["-f","target=refs/heads/${flow.config.target}","-F","number=${d.number}","-f","oid=${d.published}"])?
     let repo = std.json.Cursor.new(raw).field("repository") catch { _ => fail incomplete() }
     let policy = repo.field("ref") catch { _ => fail incomplete() }

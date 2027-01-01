@@ -1,5 +1,6 @@
 """Additional response shapes inside the temporary GitHub CLI fixture."""
 if "ForgeEvidence(" in query:
+    repo["head"]["id"] = "C_head"
     pr = repo["pullRequest"]
     pr.update(updatedAt=spec.get("timestamp", "now"), reviewDecision=spec.get("decision"))
     if spec.get("strict", spec.get("mergeState") == "BEHIND") or spec.get("classic"):
@@ -8,7 +9,7 @@ if "ForgeEvidence(" in query:
             requiredStatusChecks=[dict(context="build", app=None)], requiredStatusCheckContexts=["build"],
             requiresApprovingReviews=True, requiredApprovingReviewCount=1, requiresCodeOwnerReviews=False,
             requiresConversationResolution=True, dismissesStaleReviews=False, requireLastPushApproval=False,
-            requiresCommitSignatures=False, requiresLinearHistory=False, restrictsPushes=False, lockBranch=False,
+            requiresCommitSignatures=False, requiresLinearHistory=True, restrictsPushes=True, lockBranch=False,
             requiresDeployments=False, requiredDeploymentEnvironments=None)
     if mode in ("moving", "moving-target", "base-refresh"):
         marker = home / ("first-" + mode)
@@ -38,6 +39,14 @@ elif "ForgePage(" in query:
     if key == "CS_CR_1":
         assert "checkType:LATEST" in query
         nodes.append(dict(id="CR_2", context="build"))
+    if key == "PR_1" and "page:commits(" in query:
+        for i, valid in enumerate(spec["signed"]):
+            nodes.append(dict(id=f"PC_{i}", signed=dict(oid=head if i else "c"*40,
+                              signature=dict(isValid=True) if valid else None)))
+    if key == "C_head" and "page:deployments(" in query:
+        for i, state in enumerate(spec.get("deployments", [])):
+            nodes.append(dict(id=f"DEP_{i}", environment="staging", createdAt=f"2026-01-0{i+1}T00:00:00Z",
+                              latestStatus=dict(state=state)))
     if key == "REF_1":
         nodes.extend(spec.get("rules", []))
     if "page:comments(" in query and key == "PR_1" and spec.get("comment"):

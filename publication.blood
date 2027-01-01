@@ -132,7 +132,7 @@ priv fn monitor(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
                 d.findings = std.json.encode(data).replace("\"threadId\":\"\",","")
                 d.fix = digest(input)
                 if input.contains(ch.cap) { fail refused("unsafe_feedback") }
-                if !e.permissions_incomplete { d.summary.detail = "feedback_pending" }
+                if !e.permissions_incomplete && e.check_detail.is_empty() { d.summary.detail = "addressing_feedback" }
             } else {
                 let p: Proposal = std.json.decode(d.proposal) catch { _ => fail incomplete() }
                 if p.decision == "wait" { d.summary.detail = "feedback_wait" }
@@ -146,7 +146,6 @@ priv fn monitor(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
                 }
             }
         }
-        // Readiness remains held until settlement is verified.
         finish_step(flow,job,d,"evaluated")?
         return
     }
