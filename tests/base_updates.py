@@ -3,6 +3,7 @@ import json
 
 import github
 from ledger import rows
+from rpc import Peer
 
 
 def exercise(case, f, w, tick, path, work, target):
@@ -14,6 +15,31 @@ def exercise(case, f, w, tick, path, work, target):
     hooks = f.repo / ".git/hooks"
     hook = hooks / "pre-merge-commit"
     hook.write_text('#!/bin/sh\nprintf 1 >> "$HOME/merges"\n')
+    if case in ("environment", "fallback"):
+        tools = home / "user tools"
+        tools.mkdir()
+        tool = tools / "user-merge-check"
+        tool.write_text("""#!/bin/sh
+set -eu
+test "$SSH_AUTH_SOCK" = "$HOME/ssh-agent"
+test "$GNUPGHOME" = "$HOME/gpg"
+test "$DBUS_SESSION_BUS_ADDRESS" = "unix:path=$HOME/bus"
+test "$XDG_RUNTIME_DIR" = "$HOME/runtime"
+test -z "${GH_TOKEN+x}${GITHUB_TOKEN+x}${DECK_FORGE_USER_PATH+x}"
+printf 1 >> "$HOME/merges"
+""")
+        tool.chmod(0o755)
+        hook.write_text("#!/bin/sh\nexec user-merge-check\n")
+        launch_path = f.env["PATH"]
+        user_path = f"{tools}:/usr/bin:/bin"
+        if case == "fallback":
+            launch_path, user_path = f"{tools}:{launch_path}", ""
+        w.peer.close()
+        w.peer = Peer(f, w.binary, host=w.deck.data["host"], env=dict(
+            PATH=launch_path, DECK_FORGE_USER_PATH=user_path, SSH_AUTH_SOCK=f"{home}/ssh-agent",
+            GNUPGHOME=f"{home}/gpg", DBUS_SESSION_BUS_ADDRESS=f"unix:path={home}/bus",
+            XDG_RUNTIME_DIR=f"{home}/runtime", GH_TOKEN="fixture", GITHUB_TOKEN="fixture"))
+        w.peer.start()
     hook.chmod(0o755)
     conflict = case in ("conflict", "repeat", "edit", "secret", "extra", "no-progress", "parents")
     initial = f.git("rev-parse", "HEAD")
@@ -65,6 +91,14 @@ def exercise(case, f, w, tick, path, work, target):
         turns = len(w.deck.data["turns"])
         base = advance(index)
         data = dict(check="SUCCESS", mergeState="DIRTY" if conflict else "BEHIND", strict=not conflict)
+        if case == "blocked":
+            data.update(mergeState="BLOCKED", decision="REVIEW_REQUIRED")
+        if case == "ruleset":
+            # The outdated base is the only explanation for BLOCKED.
+            data.update(mergeState="BLOCKED", strict=False, rules=[
+                dict(id="R_checks", kind="REQUIRED_STATUS_CHECKS", parameters=dict(
+                    requiredStatusChecks=[dict(context="build", integrationId=None)],
+                    strictRequiredStatusChecksPolicy=True))])
         if case == "clean":
             (home / "checks").write_text(json.dumps(dict(data, strict=False)))
             tick()
@@ -78,6 +112,8 @@ def exercise(case, f, w, tick, path, work, target):
             assert (path / "a").read_text() == "person"
             return
         tick()  # fetch the missing target
+        if case == "blocked":
+            w.change("update delivery set settling_until=1 where settling_until is not null")
         if case == "ignored":
             assert (path / "secret").read_text() == "ignored"
             tick()
@@ -150,8 +186,14 @@ def exercise(case, f, w, tick, path, work, target):
             (index + 1 if conflict else 0, 0 if conflict else index + 1, "", None)]
         if not conflict:
             assert (home / "merges").read_text() == "1" * (index + 1)
-        if case in ("clean", "move", "conflict"):
-            (home / "checks").write_text(json.dumps(dict(check="SUCCESS")))
+        if case == "blocked":
+            # A stale BEHIND remains a blocker after Git confirms the merge.
+            (home / "checks").write_text(json.dumps(dict(data, mergeState="BEHIND")))
+            tick()
+            assert w.state() == [("monitoring", 0)] and info()["pr"]["detail"] == "updating_branch"
+            assert (home / "merges").read_text() == "1" and (home / "pushes").read_text() == "11"
+        if case in ("clean", "move", "conflict", "blocked"):
+            (home / "checks").write_text(json.dumps(data if case == "blocked" else dict(check="SUCCESS")))
             tick()
             assert rows(f, "select settling_until from delivery")[0][0]
             w.change("update delivery set settling_until=1")

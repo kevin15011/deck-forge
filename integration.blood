@@ -114,7 +114,6 @@ priv fn reconcile_merge(flow: Flow, job: Job, mut d: Delivery, restart: bool) ne
 
 priv fn update_base(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery, target: Target) needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let .Some(tree) = job.tree else { fail wire_error("STORAGE") }
-    let .Some(a) = flow.opts.automation else { fail invalid() }
     let until = flow.opts.until
     let branch = work_branch(job)
     if branch == flow.config.target || branch == target.primary || tree.branch != checkout_branch(job) { fail refused("protected_branch") }
@@ -160,13 +159,9 @@ priv fn update_base(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery, targ
     if checked_head(tree,until)? != d.published { fail refused("candidate_changed") }
     clean_candidate(tree,tree.copy_ignored,until,d.merge.base)?
     check_overwrites(tree,m,until)?
-    let vars: Vec<str> = ["LC_ALL=C","GIT_TERMINAL_PROMPT=0","GIT_ALLOW_PROTOCOL=","GIT_NO_REPLACE_OBJECTS=1","GIT_NO_LAZY_FETCH=1"]
-    for entry in a.env {
-        if entry.starts_with("PATH=") || entry.starts_with("HOME=") || entry.starts_with("XDG_CONFIG_HOME=") { vars.push(entry.clone()) }
-    }
     let cmd = std.sys.command("/usr/bin/git")
     cmd.cwd = tree.path.clone()
-    cmd.env = .Some(vars)
+    cmd.env = .Some(ch.merge_env.clone())
     cmd.args = move args
     let left = until.saturating_sub(std.sync.wait_clock_ns())
     if left == 0 { fail refused("local_read") }

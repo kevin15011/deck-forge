@@ -111,7 +111,14 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     d.summary.detail = "mergeability_unknown"
     let decision = p.reviewDecision ?? ""
     e.facts.push("review:$decision")
+    // GitHub can report another blocker instead of BEHIND. Only a missing
+    // target or the ancestry of these exact commits can justify a local update.
     e.summary.behind = p.mergeStateStatus == "BEHIND"
+    if e.summary.strict {
+        e.summary.behind = e.summary.behind || (commit(flow.common,d.target,obs.until) ?? "") != d.target ||
+            line(invoke(flow.common,["merge-base",d.target.clone(),d.published.clone()],true,obs.until) catch { _ => fail refused("local_read") }) != d.target
+        if e.summary.behind { e.blocked = true }
+    }
     if !decision.is_empty() && !one_of(decision,"APPROVED REVIEW_REQUIRED CHANGES_REQUESTED") { fail incomplete() }
     if p.mergeable == "CONFLICTING" || p.mergeStateStatus == "DIRTY" {
         e.hold = "merge_conflict"
@@ -143,7 +150,7 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
     if e.summary.missing > 0 { e.summary.detail = "required_check_missing" }
     if e.summary.failed > 0 { e.summary.state = "failed"; e.summary.detail = "ci_failure" }
     if !e.check_detail.is_empty() { e.summary.detail = e.check_detail.clone() }
-    if e.summary.strict && e.summary.behind { e.blocked = true; e.summary.detail = "updating_branch" }
+    if e.summary.strict && e.summary.behind { e.summary.detail = "updating_branch" }
     if e.permissions_incomplete {
         e.blocked = true
         e.summary.state = "incomplete"

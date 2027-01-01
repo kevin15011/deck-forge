@@ -1,6 +1,7 @@
 #!/bin/sh
 # Probe only. Require the production transport policy, then permit only file.
 set -eu
+[ -z "${DECK_FORGE_USER_PATH+x}${SSH_AUTH_SOCK+x}${GNUPGHOME+x}" ] || exit 1
 [ "$GIT_ALLOW_PROTOCOL" = https ] && [ "$GIT_CONFIG_GLOBAL" = /dev/null ] || exit 1
 case " $* " in
     *" credential.helper= "*"gh auth git-credential "*) ;;

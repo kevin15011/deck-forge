@@ -1,6 +1,7 @@
 namespace deck_forge
 
 priv struct Channel {
+    merge_env: Vec<str> = [],
     outer: u64 = 0, guard: Option<Guard> = .None, gh_env: Vec<str> = [], state: str, root: str, project: str, cap: str = "", host: str = "",
     revision: i64 = 0, mode: str = "", dry: bool = true,
     input: std.bytes.Bytes, offset: u64 = 0, ids: Set<str>, serial: u64 = 0
@@ -142,6 +143,7 @@ priv fn protocol(args: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.Stdio
     let ch = Channel { state: args[2].clone(), project: args[4].clone(), root: args[6].clone(),
         input: std.bytes.Bytes.new(), ids: Set.new<str>() }
     ch.gh_env = github_environment()
+    ch.merge_env = merge_environment()
     handshake(mut ch)?
     loop {
         let end = deadline(10)
@@ -157,6 +159,19 @@ priv fn protocol(args: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.Stdio
         }
         serve(mut ch, msg, end)?
     }
+}
+
+// Repository hooks and signing tools must never inherit GitHub credentials.
+priv fn merge_environment() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["LC_ALL=C","GIT_TERMINAL_PROMPT=0","GIT_ALLOW_PROTOCOL=","GIT_NO_REPLACE_OBJECTS=1","GIT_NO_LAZY_FETCH=1"]
+    let path = std.os.env("DECK_FORGE_USER_PATH") ?? ""
+    if path.is_empty() { path = std.os.env("PATH") ?? "" }
+    if !path.is_empty() { env.push("PATH=$path") }
+    for key in ["HOME","XDG_CONFIG_HOME","SSH_AUTH_SOCK","GNUPGHOME","DBUS_SESSION_BUS_ADDRESS","XDG_RUNTIME_DIR"] {
+        let v = std.os.env(key) ?? ""
+        if !v.is_empty() { env.push("$key=$v") }
+    }
+    env
 }
 
 priv fn github_environment() -> Vec<str> needs { std.sys.Env } {

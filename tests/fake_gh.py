@@ -9,6 +9,7 @@ import time
 
 home = Path(os.environ["HOME"])
 assert os.environ["GH_PROMPT_DISABLED"] == "1"
+assert {"DECK_FORGE_USER_PATH", "SSH_AUTH_SOCK", "GNUPGHOME"}.isdisjoint(os.environ)
 store = home / "shared"
 if store.exists():
     mode = (home / "mode").read_text()
