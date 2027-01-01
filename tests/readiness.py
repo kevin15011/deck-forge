@@ -46,6 +46,28 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         return result
 
     failure = dict(check="FAILURE", text="assertion failed")
+    if case == "evidence-merge-only":
+        update = dict(id="R_push", kind="UPDATE", parameters=None)
+        linear = dict(id="R_linear", kind="REQUIRED_LINEAR_HISTORY", parameters=None)
+        unknown = dict(id="R_unknown", kind="NEW_RULE", parameters=None)
+        for decision in ("APPROVED", None):
+            blocked = dict(mergeState="BLOCKED", decision=decision)
+            _, first = clean(**blocked, rules=[update])
+            assert first["settlingUntil"]
+            w.change("update delivery set settling_until=1")
+            _, ready = observe("ready", **blocked, rules=[update])
+            assert ready["detail"] == "ready"
+            for rules in ([update, unknown], [linear], []):
+                _, info = observe("monitoring", **blocked, rules=rules)
+                assert info["evidenceState"] == "incomplete" and "settlingUntil" not in info
+        clean(check="SUCCESS", classic=True, mergeState="BLOCKED", decision="APPROVED")
+        _, verified = observe("monitoring", mergeState="BLOCKED", decision="APPROVED",
+                              rules=[dict(id="R_sign", kind="REQUIRED_SIGNATURES", parameters=None),
+                                     dict(id="R_deploy", kind="REQUIRED_DEPLOYMENTS",
+                                          parameters=dict(requiredDeploymentEnvironments=["staging"]))],
+                              signed=[True, True], deployments=["SUCCESS"])
+        assert verified["evidenceState"] == "incomplete"
+        return
     if case == "evidence-trust":
         def actor(login):
             return dict(kind="User", id="U_" + login, login=login)

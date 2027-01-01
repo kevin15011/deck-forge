@@ -120,8 +120,11 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
         if !one_of(rule,"REQUIRED_LINEAR_HISTORY UPDATE MERGE_QUEUE REQUIRED_SIGNATURES REQUIRED_DEPLOYMENTS") { explained = false }
     }
     let approval_only = decision == "REVIEW_REQUIRED" && e.summary.approval && explained
-    let queue_only = explained && e.summary.restrictions.contains("MERGE_QUEUE") && decision != "REVIEW_REQUIRED"
-    if p.mergeStateStatus == "BLOCKED" && !approval_only && !queue_only && decision != "CHANGES_REQUESTED" &&
+    // Linear history constrains the merge method. Only access or queue
+    // restrictions can explain a viewer who cannot perform the final merge.
+    let merge_only = explained && decision != "REVIEW_REQUIRED" &&
+        (e.summary.restrictions.contains("UPDATE") || e.summary.restrictions.contains("MERGE_QUEUE"))
+    if p.mergeStateStatus == "BLOCKED" && !approval_only && !merge_only && decision != "CHANGES_REQUESTED" &&
         !p.isDraft && !e.blocked && e.summary.failed == 0 && e.summary.pending == 0 && e.summary.unresolved == 0 {
         fail incomplete()
     }
