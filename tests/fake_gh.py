@@ -33,7 +33,7 @@ if store.exists():
                 with ref.open("x") as f:
                     f.write(args["sha"])
             except FileExistsError:
-                print('HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"message":"Reference already exists"}')
+                print('HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"message":"Reference already exists","documentation_url":"https://docs.github.com/rest/git/refs#create-a-reference","status":"422"}')
                 sys.exit(1)
             if mode == "other-422":
                 print('HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"message":"Validation failed"}')
