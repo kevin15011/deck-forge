@@ -4,14 +4,14 @@ Manage local Git worktrees without Deck or GitHub. Each task starts on a new
 branch at a pinned commit. Forge leaves the main checkout alone and keeps
 branches after cleanup. Ignored-file copying is opt-in.
 For the private Deck child, launch arguments, operation support and crash
-recovery rules, see [protocol v1](protocol-v1.md).
+recovery rules, see [protocol v2](protocol-v2.md).
 
 ## Manual tasks in Deck
 
 Use `work.create` with `openPr: false` for a local worktree only.
 
 To request a PR, save the project configuration with `manualPublication: true`
-after the user approves branch creation, publication and up to three corrections
+after the user approves branch creation, publication and corrections
 with the selected profile. This setting defaults to false. Send `work.create`
 with `openPr: true`, a title, task, unique key and `dryRun: false`. The receipt
 contains the queued work ID. Retry a lost reply with the same key and arguments.
@@ -35,18 +35,17 @@ The private RPC child can create, preview and queue issues on GitHub.com. Give t
 launcher a trusted PATH containing the user's authenticated `gh` and its
 normal home or credential configuration. Manual worktrees need neither. Cleanup of a published worktree rechecks GitHub.
 
-An ordinary Deck session can [create an issue](protocol-v1.md#creating-an-issue)
+An ordinary Deck session can [create an issue](protocol-v2.md#creating-an-issue)
 with `issue.create` once the project's GitHub settings are saved, even with
 automation off. Inspect possible duplicates first. If the reply is lost,
 retry with the same request ID, title and body. Forge adds a hidden recovery
-marker and leaves the issue unlabelled. To approve it for automation, an
-allowed account must apply the management label.
+marker and leaves the issue unlabelled. To approve it for automation, apply the
+management label and assign the issue to the signed-in account.
 
-Start with `config.get`, save the approved repository, label, user IDs and
+Start with `config.get`, save the approved repository, label and
 project settings with `config.set`, then preview `run` on a dry-run channel.
 Automation starts disabled. Enabling with `enabled.set` verifies the IDs.
-Every configuration replacement turns automation off again. Organization
-repositories require explicit human users.
+Every configuration replacement turns automation off again.
 
 Manual and scheduled runs report a decision per issue and share one durable
 queue. Deck schedules separate `reconcile` runs with fresh keys. Each call
@@ -63,7 +62,7 @@ Follow `nextWakeAt` until work settles. Only automation `copyPaths` authorizes
 unattended copying.
 
 After a Deck store replacement, `config.get` can report `UNAUTHORIZED` with
-message `deck_host_changed`. Use [`host.rebind`](protocol-v1.md#rebinding-a-changed-host)
+message `deck_host_changed`. Use [`host.rebind`](protocol-v2.md#rebinding-a-changed-host)
 to recover the saved settings. Scans and manual publication stay off until
 settings are saved or scanning is enabled again. Existing sessions remain
 on the old host.
@@ -73,8 +72,8 @@ session request, Forge holds the work in attention with `deck_host_changed`
 or `operation_unknown`. Inspect the session in Deck before intervening.
 Forge keeps the slot reserved and does not repeat the request.
 
-Only after you verify that no session is still running, use protocol v1
-`work.inspect` to read `heldRequest`. Send [`work.release`](protocol-v1.md#releasing-held-work)
+Only after you verify that no session is still running, use protocol v2
+`work.inspect` to read `heldRequest`. Send [`work.release`](protocol-v2.md#releasing-held-work)
 with its operation key and revision, the project and work IDs, a fresh key,
 `expectedState: "attention"` and `noSessionRunning: true`. This works even
 with scanning disabled. Forge abandons the request locally and frees the
@@ -82,19 +81,16 @@ slot. It cannot stop a session for you. The detached work keeps its branch,
 checkout, history and issue association. Use ordinary cleanup separately.
 
 **Enabling automation authorizes Forge to create and update its own GitHub
-branches, open pull requests and run up to three correction turns per PR with
-the selected profile.** Schema 6 disables previously enabled projects for
-renewed consent. Specify `reviewers` as immutable GitHub Bot node IDs or
-choose `[]` explicitly. Each `expectedChecks` entry has a context and a kind
-(`check`, `status` or `either`). For check runs, `appId` can constrain the app.
-Use `allowNeutral` and `allowSkipped` only for explicit exceptions.
+branches, open pull requests and request corrections with the selected
+profile.** Schema 9 preserves settings and existing work while retiring
+approver, reviewer and check lists. Protocol 2 requires both peers to update.
 
-Forge monitors the published head and applicable test merge. A project
-without checks stays pending unless `allowNoChecks` is true and observations
-agree at least a minute apart. Missing bot reviews trigger one notification
-per head after `reviewTimeoutMinutes` (5–1440, default 60). They stay pending.
-Every run sharing a check name must satisfy policy. Forge waits for running
-checks before classifying failures, up to the same per-head deadline.
+In this intermediate build, issue discovery records local candidates only.
+`claim_pending` holds planning and automatic publication until assignment
+and ownership can be verified. Admitted sessions remain under observation.
+`validation_pending` holds PR readiness and feedback until validation
+and author permissions can be verified.
+
 Deck can request a `fix`, `wait` for changed findings or `ask_user` for
 attention. Forge screens feedback before shortening long excerpts.
 A `no_fix` decision cannot clear failed checks, incomplete evidence or

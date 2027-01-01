@@ -1,10 +1,10 @@
-"""Reader for the closed record grammar documented in protocol-v1.md."""
+"""Reader for the closed record grammar documented in protocol-v2.md."""
 import json
 import re
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
-schema = json.loads((root / "protocol-v1.json").read_text())
+schema = json.loads((root / "protocol-v2.json").read_text())
 
 
 def validate(value, rule):
@@ -16,6 +16,8 @@ def validate(value, rule):
                 validate(value[k.rstrip("?")], field)
     elif isinstance(rule, list):
         assert type(value) is list
+        if rule[0] in ("Disposition","FeedbackFinding"):
+            assert len(value) <= 32 and len({item["id"] for item in value}) == len(value)
         for entry in value:
             validate(entry, rule[0])
     elif not isinstance(rule, str):
@@ -77,7 +79,7 @@ def frame(msg, op=None):
 def golden():
     pending = {}
     seen = set()
-    for line in (root / "protocol-v1.jsonl").read_text().splitlines():
+    for line in (root / "protocol-v2.jsonl").read_text().splitlines():
         msg = json.loads(line)
         key = msg["id"]
         if "op" in msg:
