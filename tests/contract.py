@@ -77,6 +77,11 @@ def frame(msg, op=None):
 
 
 def golden():
+    # All three run projections use the same closed action reason mapping.
+    source = (root / "automation.blood").read_text()
+    reasons = re.search(r'const ACTION_REASONS: str = "([^"]+)"', source).group(1).split()
+    for reason in [*reasons, "attention"]:
+        validate(reason, schema["types"]["Action"]["reason"])
     pending = {}
     seen = set()
     for line in (root / "protocol-v2.jsonl").read_text().splitlines():

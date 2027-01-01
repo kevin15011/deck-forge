@@ -79,6 +79,41 @@ def interruption(store, mode):
     assert rows(f, "select claim_base from issues") == [((store / "ref").read_text(),)]
 
 
+def upgrade_queued(store):
+    from contextlib import closing
+    import sqlite3
+    from ledger import schema_eight
+
+    f = candidate(store, "a")
+    with closing(sqlite3.connect(f.state / "forge.db")) as db, db:
+        schema_eight(db)
+    result, offers = drive(f)
+    assert len(offers) == 1 and (store / "started").exists(), result
+    assert rows(f, "select ownership,claim_state from issues") == [("confirmed", "marked")]
+
+
+def exhausted_label(store):
+    f = candidate(store, "a", "reject")
+    for attempt in range(3):
+        rows(f, "update workflow set due=0")
+        result, offers = drive(f, f"reject-{attempt}")
+        assert not offers
+    assert rows(f, "select revocation_reason from issues") == [("label_rejected",)]
+    assert result["actions"][0]["reason"] == "attention", result
+
+
+def lost_claim(store):
+    f = candidate(store, "a")
+    assert drive(f)[1]
+    (store / "started").write_text("E_foreign")
+    for key in ("lost", "again"):
+        rows(f, "update workflow set due=0")
+        result, offers = drive(f, key)
+        assert not offers and not result["partial"] and "nextWakeAt" not in result, result
+        assert result["actions"][0]["reason"] == "claim_lost"
+        assert (store / "started").read_text() == "E_foreign" and (store / "ref").exists()
+
+
 def failure(store, mode):
     f = candidate(store, "a", mode)
     result, offers = drive(f)
@@ -315,6 +350,9 @@ def planned(store):
 
 
 if __name__ == "__main__":
+    for check in (upgrade_queued, exhausted_label, lost_claim):
+        with tempfile.TemporaryDirectory() as directory:
+            check(Path(directory))
     with tempfile.TemporaryDirectory() as directory:
         transient(Path(directory))
     with tempfile.TemporaryDirectory() as directory:

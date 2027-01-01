@@ -70,13 +70,15 @@ Schema 8 keeps its table layout. Settings writes store a separate project and in
 
 ### Releasing held work
 
+When upgrading from schema 8, Forge revalidates unplanned queued issues and claims them before offering work. Other active issue work enters attention with an upgrade explanation after any running command settles. Forge preserves plans, checkouts, remote branches, PRs and receipts. These holds have no scheduled wake. To release a settled upgrade hold, use the work ID for both `operationKey` and `workId` with the current configuration revision and the confirmation below. This detaches local tracking without abandoning an operation or changing GitHub.
+
 For issue or manual work in attention with `operation_unknown` or `deck_host_changed`, `work.inspect` includes `heldRequest` with `operationKey`, `reason` and the current configuration `revision`. Verify independently that no session is still running. If uncertain, leave the hold in place. Forge never times it out or contacts Deck to stop a session.
 
 Send `work.release` in a non-dry work scope with `projectId`, `workId`, the inspected `operationKey`, `expectedState` set to `attention`, `expectedRevision` set to the inspected revision, `noSessionRunning` set to boolean true and a fresh idempotency `key`. Scanning may be disabled. A replacement host can release work under the original project and repository identity without changing the automation binding.
 
 Missing or false confirmation returns INVALID. A stale revision, state, reason or operation key, a settled request or another unsettled attempt returns STALE. Detaching would stop observation of that other attempt. On success Forge atomically marks the named unknown session attempt `abandoned`, frees its reservation, detaches the work and saves the receipt `{workId, state: "detached"}`. Replay the same request after a lost reply. Reusing its key with different arguments returns CONFLICT.
 
-Abandonment makes no claim about what Deck did. Forge never retries the abandoned request. The checkout, branch, history and permanent issue association remain. Cleanup still requires the usual safety checks.
+A release on a replacement host or a lost claim leaves the remote branch and label alone. The detached item remains visible without periodic polling. Abandonment makes no claim about what Deck did. Forge never retries the abandoned request. The checkout, branch, history and permanent issue association remain. Cleanup still requires the usual safety checks.
 
 ### Session identity
 

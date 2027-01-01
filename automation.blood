@@ -258,6 +258,13 @@ priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: st
 @derive(std.Json)
 priv struct Action { issueId: str, number: i64, reason: str, detail: str = "" }
 
+// Release and claim diagnostics can be more specific than the wire enum.
+priv const ACTION_REASONS: str = "account_changed not_assigned started_elsewhere existing_branch claim_pending claim_outcome_unknown assignment_changed claim_lost claim_release_pending eligible repository_changed owner_changed label_changed issue_changed budget_exhausted legacy_id incomplete_evidence not_open label_missing label_removed missing_history ambiguous_history associated_pr review_mention existing_work existing_worktree attention deferred publishing monitoring ready fix_queued fixing closed merged disabled waiting capacity dependencies initial reserve fetch_target prepare_worktree recover_worktree session.create session.send operation.get observe_session refresh_binding push create_pr observe_pr feedback check_correction settle_git.fetch settle_git.push settle_github.pr.create validation_pending"
+
+priv fn action_reason(reason: str) -> str {
+    if one_of(reason,ACTION_REASONS) { reason.clone() } else { "attention" }
+}
+
 priv struct Generation { work: str, viewer: str, boundary: str, number: i64, candidate: bool }
 
 // Project the latest generation twice, before GitHub reads and under the scan
@@ -515,13 +522,19 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
         if !r.noSessionRunning { fail wire_error("INVALID") }
         if r.expectedState != "attention" { fail wire_error("STALE") }
         id = r.workId.clone()
+        // A settled schema 8 hold has no pending operation. Bind release to
+        // the work ID and current revision without inventing a session receipt.
+        let upgrade = r.operationKey == id && !db.query_params("SELECT 1 FROM work_items w JOIN issues i ON i.work_id=w.id JOIN workflow f ON f.work_id=w.id WHERE w.id=? AND w.project_id=? AND w.state='attention' AND w.reason=? AND i.ownership='reconcile' AND f.stopped=1 AND w.reserved=0",[value(id),value(project),value(UPGRADE_HOLD)])?.is_empty()
         // Detaching stops observation. Never strand another unresolved effect.
-        if db.exec_params("UPDATE attempts SET outcome='abandoned',finished=? WHERE work_id=? AND operation_key=? AND kind IN ('session.create','session.send') AND outcome='unknown' AND EXISTS(SELECT 1 FROM work_items WHERE id=? AND project_id=? AND state='attention' AND reason IN ('operation_unknown','deck_host_changed')) AND NOT EXISTS(SELECT 1 FROM attempts WHERE work_id=? AND operation_key!=? AND outcome IN ('intent','unknown','held'))",
+        if !upgrade && db.exec_params("UPDATE attempts SET outcome='abandoned',finished=? WHERE work_id=? AND operation_key=? AND kind IN ('session.create','session.send') AND outcome='unknown' AND EXISTS(SELECT 1 FROM work_items WHERE id=? AND project_id=? AND state='attention' AND reason IN ('operation_unknown','deck_host_changed')) AND NOT EXISTS(SELECT 1 FROM attempts WHERE work_id=? AND operation_key!=? AND outcome IN ('intent','unknown','held'))",
             [.Int(std.sys.Clock.wall().ns),value(id),value(r.operationKey),value(id),value(project),value(id),value(r.operationKey)])? != 1 {
             fail wire_error("STALE")
         }
         let _ = db.exec_params("UPDATE workflow SET stopped=1 WHERE work_id=?", [value(id)])?
-        advance(mut db, id, .Detached, "operation_abandoned")?
+        // A replacement host can settle the local reservation only.
+        let _ = db.exec_params("UPDATE issues SET revocation_reason='deck_host_changed' WHERE work_id=? AND claim_host!=? AND revocation_reason IS NULL",
+            [value(id),value(claim_host("${opts.state}/forge.db",a.binding)?)])?
+        advance(mut db, id, .Detached, if upgrade { "upgrade_released" } else { "operation_abandoned" })?
         settle(mut db, id)?
         result = "{\"workId\":${std.json.encode(id)},\"state\":\"detached\"}"
     } else if opts.rpc == "work.create" {
@@ -602,6 +615,7 @@ priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, commo
             }
             if entry.reason == "eligible" { entry.reason = "claim_pending" }
             if one_of(entry.reason,"started_elsewhere existing_branch") { entry.detail = claim_detail(entry.reason) }
+            entry.reason = action_reason(entry.reason)
             decisions.push(move entry)
         }
         if !opts.dry && a.last != 0 && a.reason.is_empty() && current.last == a.resume {

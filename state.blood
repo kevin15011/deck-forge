@@ -44,6 +44,14 @@ priv fn normalized_config(raw: str) -> str fails { Problem } {
     std.json.encode(c)
 }
 
+priv const UPGRADE_HOLD: str = "Upgrade from schema 8: no verified claim. Release this work locally using its work ID as the operation key."
+
+// A legacy command keeps its slot until Deck confirms settlement. Never run
+// a stored plan or infer ownership from an old PR or branch.
+priv fn hold_upgrades(mut db: bsqlite.Database, project: str = "") needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE work_items SET previous=state,state='attention',reserved=0,reason=? WHERE (?='' OR project_id=?) AND reason!=? AND state NOT IN ('detached','cleaned','closed','merged','completed','excluded') AND id IN (SELECT i.work_id FROM issues i JOIN workflow f ON f.work_id=i.work_id WHERE i.ownership='reconcile' AND f.stopped=1) AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.work_id=work_items.id AND a.kind LIKE 'session.%' AND a.outcome='unknown')",[value(UPGRADE_HOLD),value(project),value(project),value(UPGRADE_HOLD)])?
+}
+
 priv fn migrate_nine(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let _ = db.exec("BEGIN")?
     for table in ["automation","issues","delivery"] {
@@ -72,8 +80,8 @@ priv fn migrate_nine(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Prob
     // A PR binding is evidence for later verification, never a synthesized claim.
     let _ = db.exec("UPDATE issues SET ownership='reconcile' WHERE work_id IN (SELECT work_id FROM delivery WHERE published_oid!='' OR pr_id IS NOT NULL)")?
     let _ = db.exec("UPDATE issues SET ownership='reconcile' WHERE work_id IN (SELECT work_id FROM attempts WHERE kind IN ('git.push','github.pr.create') AND outcome NOT IN ('absent','cancelled'))")?
-    let _ = db.exec("UPDATE issues SET ownership='confirmed' WHERE work_id IN (SELECT d.work_id FROM delivery d JOIN attempts a ON a.work_id=d.work_id WHERE d.published_oid!='' AND a.kind='github.pr.create' AND a.outcome='confirmed' AND a.receipt=d.pr_id)")?
-    let _ = db.exec("UPDATE issues SET ownership='historical' WHERE work_id IN (SELECT id FROM work_items WHERE state IN ('completed','closed','merged','detached','cleaned'))")?
+    let _ = db.exec("UPDATE issues SET ownership='reconcile' WHERE work_id IN (SELECT w.id FROM work_items w JOIN workflow f ON f.work_id=w.id WHERE w.state!='queued' OR f.plan!='' OR f.stopped=0 OR w.reserved=1 OR w.id IN (SELECT id FROM worktrees))")?
+    let _ = db.exec("UPDATE issues SET ownership='historical' WHERE work_id IN (SELECT id FROM work_items WHERE state IN ('completed','closed','merged','detached','cleaned','excluded'))")?
     let _ = db.exec("UPDATE issues SET ownership='manual' WHERE manual IS NOT NULL; UPDATE issues SET claim_state='unknown' WHERE ownership='reconcile'")?
     // Claim effects settle by their own operation key, independently of publication.
     // github.label.create, github.claim.create, github.started.add,
@@ -84,6 +92,8 @@ priv fn migrate_nine(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Prob
     let _ = db.exec("DELETE FROM pending WHERE kind!='initial' OR work_id IN (SELECT work_id FROM issues WHERE issue IS NOT NULL)")?
     let _ = db.exec("UPDATE delivery SET evidence_digest='',evidence_summary='{}',review_due=0,notified=0,findings='',fix_digest='',fix_proposal='',fix_analysis_key='' WHERE work_id NOT IN (SELECT id FROM work_items WHERE state IN ('completed','closed','merged','detached','cleaned'))")?
     let _ = db.exec("UPDATE work_items SET state='monitoring',reason='validation_pending' WHERE state IN ('ready','fix_queued') AND id NOT IN (SELECT work_id FROM attempts WHERE kind='session.send' AND outcome='unknown') AND id IN (SELECT work_id FROM delivery)")?
+    let _ = db.exec("DELETE FROM queue WHERE work_id IN (SELECT work_id FROM issues WHERE ownership='reconcile')")?
+    hold_upgrades(mut db)?
     let _ = db.exec("PRAGMA user_version=9; COMMIT")?
 }
 

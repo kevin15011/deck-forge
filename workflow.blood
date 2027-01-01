@@ -9,7 +9,7 @@ priv struct Flow {
 priv struct HeldWork { issueId: Option<str>, number: Option<i64>, workId: str, reason: str, detail: str }
 
 priv struct Job {
-    generation: i64 = 0,
+    upgrade: bool = false, generation: i64 = 0,
     base: str = "", application: str = "", revoked: str = "", claim_state: str = "",
     marked: bool = false, pending: bool = false, id: str, project: str, issue: Option<IssueRef>, manual: str, state: str, previous: str, mentions: Vec<str>,
     plan: str, fingerprint: str, failures: i64, preparations: i64,
@@ -52,7 +52,7 @@ priv fn jobs(flow: Flow) -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqli
 }
 
 priv fn read_jobs(mut db: bsqlite.Database, flow: Flow, only: str = "") -> Vec<Job> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
-    let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads,coalesce(u.operation_key,''),coalesce(i.manual,''),coalesce(d.session_host,''),coalesce(i.viewer_id,''),coalesce(i.claim_state,'')='marked',EXISTS(SELECT 1 FROM pending p WHERE p.work_id=w.id AND p.kind='initial'),coalesce(i.claim_base,''),coalesce(i.started_event_id,''),coalesce(i.revocation_reason,''),coalesce(i.claim_state,''),i.generation FROM workflow f LEFT JOIN delivery d ON d.work_id=f.work_id JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (?='' OR w.id=?) AND (w.state NOT IN ('detached','cleaned') OR f.stopped=0 OR u.kind IS NOT NULL OR i.claim_state IN ('held','marked','releasing')) ORDER BY f.due,coalesce(d.observed,0),w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project),value(only),value(only)])?
+    let rows = db.query_params("SELECT w.id,i.issue,i.number,w.state,w.previous,f.mentions,f.plan,f.fingerprint,f.failures,f.preparations,f.due,f.command,f.stopped,coalesce(s.receipt,''),coalesce(u.kind,''),coalesce(t.record,'null'),i.revision=? AND i.config=?,w.reason,f.deferrals,f.git_reads,coalesce(u.operation_key,''),coalesce(i.manual,''),coalesce(d.session_host,''),coalesce(i.viewer_id,''),coalesce(i.claim_state,'')='marked',EXISTS(SELECT 1 FROM pending p WHERE p.work_id=w.id AND p.kind='initial'),coalesce(i.claim_base,''),coalesce(i.started_event_id,''),coalesce(i.revocation_reason,''),coalesce(i.claim_state,''),i.generation,i.ownership='reconcile' FROM workflow f LEFT JOIN delivery d ON d.work_id=f.work_id JOIN issues i ON f.work_id=i.work_id JOIN work_items w ON w.id=f.work_id LEFT JOIN attempts s ON s.operation_key='session:'||w.id LEFT JOIN attempts u ON u.work_id=w.id AND u.outcome='unknown' AND u.kind LIKE 'session.%' LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND (?='' OR w.id=?) AND (w.state NOT IN ('detached','cleaned') OR f.stopped=0 OR u.kind IS NOT NULL OR i.claim_state IN ('held','marked','releasing')) ORDER BY f.due,coalesce(d.observed,0),w.rowid", [.Int(flow.revision),value(std.json.encode(flow.config)),value(flow.project),value(only),value(only)])?
     let .Some(a) = flow.opts.automation else { fail invalid() }
     let list: Vec<Job> = []
     for row in rows.rows {
@@ -66,7 +66,7 @@ priv fn read_jobs(mut db: bsqlite.Database, flow: Flow, only: str = "") -> Vec<J
         let session = field(v[13])?
         let uncertain = field(v[14])?
         let foreign = !host.is_empty() && host != a.host && (!session.is_empty() || !uncertain.is_empty())
-        list.push(Job { generation: integer(v[30])?, base: field(v[26])?, application: field(v[27])?, revoked: field(v[28])?, claim_state: field(v[29])?, marked: integer(v[24])? == 1, pending: integer(v[25])? == 1, foreign, pending_key: field(v[20])?, id: field(v[0])?, project: flow.project.clone(), issue, manual,
+        list.push(Job { upgrade: integer(v[31])? == 1, generation: integer(v[30])?, base: field(v[26])?, application: field(v[27])?, revoked: field(v[28])?, claim_state: field(v[29])?, marked: integer(v[24])? == 1, pending: integer(v[25])? == 1, foreign, pending_key: field(v[20])?, id: field(v[0])?, project: flow.project.clone(), issue, manual,
             state: field(v[3])?, previous: field(v[4])?, mentions, plan: field(v[6])?, fingerprint: field(v[7])?,
             failures: integer(v[8])?, preparations: integer(v[9])?, due: integer(v[10])?, command: field(v[11])?,
             stopped: integer(v[12])? == 1, session, uncertain, tree, deferrals: integer(v[18])?, git_reads: integer(v[19])?, reason: field(v[17])?, current: !foreign && enabled && integer(v[16])? == 1 })
@@ -84,6 +84,7 @@ priv fn authorize(mut db: bsqlite.Database, flow: Flow, job: Job) needs { std.os
 
 // Local discovery does not authorize execution before claim verification.
 priv fn automation_hold(job: Job) -> str {
+    if job.upgrade && job.stopped { return "attention" }
     if one_of(job.state,"working fixing waiting_user closed merged") || !job.uncertain.is_empty() { return "" }
     if job.manual.is_empty() && (!job.marked || job.plan.is_empty() || !job.revoked.is_empty()) { return "claim_pending" }
     ""
@@ -131,7 +132,7 @@ priv fn preview_run(mut db: bsqlite.Database, flow: Flow) -> str needs { std.sys
         // A finished item stays visible while its session or request is unsettled.
         if one_of(job.state,"closed merged") && job.stopped && job.uncertain.is_empty() { continue }
         let d = delivery(mut db,job.id)?
-        let reason = preview_action(mut db,flow,job,d,now)?
+        let reason = action_reason(preview_action(mut db,flow,job,d,now)?)
         if one_of(reason,"attention deferred disabled waiting capacity dependencies validation_pending claim_pending") { blocked += 1 }
         let issueId: Option<str> = if job.issue is .Some(issue) { .Some(issue.id.clone()) } else { .None }
         let number: Option<i64> = if job.issue is .Some(issue) { .Some(issue.number) } else { .None }
@@ -371,9 +372,14 @@ priv fn refresh_bindings(flow: Flow) needs { std.os.Libc, std.sys.Fs, std.sys.Pr
         let current = automation_snapshot(mut db, flow.opts, flow.project, flow.binding_full)?
         if current.revision != flow.revision && (current.enabled || current.manual) { return }
         // Recover interrupted local effects before applying the revision table.
+        let upgrade = false
         let absent: Vec<Work> = []
         for job in jobs(flow)? {
             if !flow.opts.id.is_empty() && flow.opts.id != job.id { continue }
+            if job.upgrade {
+                if job.stopped && job.reason != UPGRADE_HOLD && job.uncertain.is_empty() { upgrade = true }
+                continue
+            }
             if job.tree is .Some(existing) && one_of(existing.phase, "creating removing incomplete") {
                 let item = existing.clone()
                 recover(mut db, mut item)?
@@ -385,6 +391,7 @@ priv fn refresh_bindings(flow: Flow) needs { std.os.Libc, std.sys.Fs, std.sys.Pr
             }
         }
         let _ = db.exec("BEGIN")?
+        if upgrade { hold_upgrades(mut db,flow.project)? }
         // Only a matching, proven-absent intent can be planned against a new base.
         for item in absent {
             if db.exec_params("DELETE FROM attempts WHERE work_id=? AND kind='worktree' AND outcome='intent' AND expected=?",
@@ -408,6 +415,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
         refresh_bindings(flow)?
         for job in jobs(flow)? {
             if job.id != flow.opts.id { continue }
+            if job.upgrade { fail wire_error("STALE") }
             if !job.current { fail wire_error("DISABLED") }
             if !automation_hold(job).is_empty() && !(job.marked && job.reason == "history_changed") && job.reason != "review_mention" { fail wire_error("STALE") }
             return resume_work(mut ch, flow, job)?
@@ -434,7 +442,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
         }
     }
     for job in prior {
-        if !automation_hold(job).is_empty() || job.state == "attention" || job.due > std.sys.Clock.wall().ns { continue }
+        if job.upgrade || !automation_hold(job).is_empty() || job.state == "attention" || job.due > std.sys.Clock.wall().ns { continue }
         let d = load_delivery(flow,job.id)?
         if !d.kind.is_empty() {
             let _ = handled.insert(job.id.clone())
@@ -523,7 +531,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
                         if job.plan.is_empty() && job.due <= std.sys.Clock.wall().ns { break }
                     } else {
                         suspend_claim(flow,job,reason,boundary)?
-                        missed += 1
+                        if reason != "claim_lost" { missed += 1 }
                     }
                     continue
                 }
@@ -542,7 +550,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
     }
     if flow.scanning {
         for job in jobs(flow)? {
-            if !job.current || !job.stopped || !job.uncertain.is_empty() || !one_of(job.claim_state,"held marked releasing") ||
+            if one_of(job.revoked,"claim_lost deck_host_changed") || !job.current || !job.stopped || !job.uncertain.is_empty() || !one_of(job.claim_state,"held marked releasing") ||
                 !one_of(job.state,"detached cleaned merged closed") { continue }
             if missed >= 5 || std.sync.wait_clock_ns()+5_000_000_000 >= flow.opts.until {
                 claims.insert(job.id.clone(),"budget_exhausted")
@@ -580,6 +588,13 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
         } else if job.pending && job.marked { hold = "" }
         else if job.state == "queued" && job.manual.is_empty() && job.deferrals > 0 &&
             one_of(job.reason,"claim_outcome_unknown started_elsewhere existing_branch claim_lost account_changed assignment_changed") { hold = job.reason.clone() }
+        if releasing && one_of(job.revoked,"claim_lost deck_host_changed") {
+            blocked += 1
+            if holds.len() < 64 {
+                holds.push(HeldWork { issueId, number, workId: job.id.clone(), reason: if job.revoked == "claim_lost" { "claim_lost" } else { "attention" }, detail: claim_detail(job.revoked) })
+            } else { partial = true }
+            continue
+        }
         if releasing { hold = "claim_release_pending" }
         if !job.revoked.is_empty() && !job.stopped { hold = "assignment_changed" }
         if !hold.is_empty() && (job.state != "attention" || !job.revoked.is_empty()) {
@@ -628,6 +643,7 @@ priv fn drive(mut ch: Channel, flow: Flow, enabled: bool) -> str needs { std.os.
     }
     let wake = if next == 0 { "" } else { ",\"nextWakeAt\":$next" }
     let id = nonce()?
+    for i in 0..holds.len() { holds[i].reason = action_reason(holds[i].reason) }
     let actions = std.json.encode(holds)
     let result = "{\"runId\":\"$id\",\"coalesced\":false,\"partial\":$partial,\"examined\":0,\"approved\":0,\"assignedToViewer\":0,\"queued\":0,\"started\":$started,\"blocked\":$blocked,\"actions\":$actions$wake}"
     // Result and run receipt commit together.

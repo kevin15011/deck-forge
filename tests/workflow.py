@@ -219,6 +219,69 @@ def revoked_running(f, loss="withdraw", restored="claim"):
     w.peer.close()
 
 
+def upgrade_holds(f):
+    w = claimed(f)
+    home = f.repo.parent
+    tree, = f.cli("list")
+    ref = home / "origin/refs/heads" / tree["branch"]
+    before = ref.read_bytes()
+    with closing(sqlite3.connect(w.db)) as db, db:
+        schema_eight(db)
+        db.execute("delete from attempts where kind like 'github.%'")
+        for number, (work, state) in enumerate([("planned", "queued"), ("prepared", "workspace_ready"),
+                ("published", "ready")], 2):
+            db.execute("insert into work_items(id,project_id,source_key,state,reserved) select ?,project_id,?,?,? from work_items limit 1",
+                       (work, work, state, state == "workspace_ready"))
+            db.execute("insert into issues(repository,issue,number,work_id,revision,config) select repository,?,?,?,revision,config from issues limit 1",
+                       (f"I_{number}", number, work))
+            db.execute("insert into workflow(work_id,plan) values(?,'saved')", (work,))
+        db.execute("insert into delivery(work_id,published_oid,pr_id,pr_number) values('published','head','PR_saved',4)")
+        db.execute("insert into attempts values('pr','published','github.pr.create','payload','confirmed','PR_saved',1,2)")
+    w.raw = True
+    w.step()
+    assert rows(f,"select state from work_items where id='planned'") == [("attention",)], w.state()
+    assert rows(f,"select state,reserved from work_items where state='working'") == [("working", 1)]
+    w.deck.data.update(phase="completed", stopped=True)
+    for _ in range(2):
+        w.change("update workflow set due=0")
+        result = w.step()
+        assert "nextWakeAt" not in result and not result["partial"], result
+        assert w.state() == [("attention", 0)] * 4, w.state()
+        assert len(result["actions"]) == 4 and all("upgrade" in action["detail"].lower() for action in result["actions"])
+    assert len(w.deck.data["turns"]) == 1 and not rows(f, "select 1 from attempts where kind like 'github.%' and operation_key!='pr'")
+    github.error(w.peer.call("work.release", key="wrong", workId="planned", operationKey="prepared",
+                             expectedState="attention", expectedRevision=2, noSessionRunning=True), "STALE")
+    for work in (tree["id"], "planned", "prepared", "published"):
+        github.ok(w.peer.call("work.release", key="release-"+work, workId=work, operationKey=work,
+                              expectedState="attention", expectedRevision=2, noSessionRunning=True))
+    assert "nextWakeAt" not in w.step()
+    assert w.state() == [("detached", 0)] * 4
+    assert ref.read_bytes() == before and Path(tree["path"]).is_dir()
+    assert rows(f, "select pr_id from delivery where work_id='published'") == [("PR_saved",)]
+    w.peer.close()
+
+
+def released_other_host(f):
+    home = f.repo.parent
+    (home / "shared").mkdir()
+    w = Workflow(f, mode="claim")
+    (f.state / "claim").touch()
+    for _ in range(8):
+        w.change("update workflow set due=0")
+        if w.step(lose="session.create") is None:
+            break
+    w.replace_host()
+    github.ok(w.peer.call("host.rebind", key="move"))
+    github.ok(w.peer.call("enabled.set", key="again", expectedRevision=3, enabled=True))
+    github.ok(w.peer.call("work.release", **release_args(w, "deck_host_changed")))
+    for _ in range(2):
+        result = w.step()
+        assert not result["partial"] and "nextWakeAt" not in result, result
+        assert result["actions"][0]["detail"] == "deck_host_changed", result
+        assert (home / "shared/started").exists() and (home / "origin/refs/heads/deck/issue-1-forge").exists()
+    w.peer.close()
+
+
 def schema_five(f):
     w = Workflow(f)
     with closing(sqlite3.connect(w.db)) as db, db:
@@ -1008,7 +1071,7 @@ def mixed_capacity(f):
     w.peer.close()
 
 
-corrections = [damaged_database, database_contention, revoked_running, reapproved_running, reassigned_running, cancelled_after_reassignment, rebind_waiting, rebind_running, rebind_held, manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, race_decision, lost_reply, changed_create, changed_turn, unknown_operation, schema_five, schema_six, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
+corrections = [upgrade_holds, released_other_host, damaged_database, database_contention, revoked_running, reapproved_running, reassigned_running, cancelled_after_reassignment, rebind_waiting, rebind_running, rebind_held, manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, race_decision, lost_reply, changed_create, changed_turn, unknown_operation, schema_five, schema_six, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
                toggle_queued, unreadable, pending_changes, changed_before, known_work]
 
 

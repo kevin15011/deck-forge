@@ -81,11 +81,11 @@ def legacy_automation(f):
     assert not rows(f,"pragma foreign_key_check")
     assert not rows(f,"select * from pending")
     assert dict(rows(f,"select work_id,ownership from issues")) == dict(
-        queued="candidate",planned="candidate",running="candidate",published="confirmed",
+        queued="candidate",planned="reconcile",running="reconcile",published="reconcile",
         foreign_ref="reconcile",completed="historical",detached="historical")
     assert rows(f,"select plan from workflow where work_id='planned'") == [("saved",)]
     assert rows(f,"select command,stopped from workflow where work_id='running'") == [("cmd",0)]
-    assert rows(f,"select state,pr_id,evidence_digest,corrections,session_host from work_items join delivery on work_id=id where id='published'") == [("monitoring","PR_saved","",2,"host")]
+    assert rows(f,"select state,pr_id,evidence_digest,corrections,session_host from work_items join delivery on work_id=id where id='published'") == [("attention","PR_saved","",2,"host")]
     assert rows(f,"select * from rpc_receipts order by key") == receipts
     assert rows(f,"select * from attempts where operation_key='pr'") == attempts
     configs = rows(f,"select config from automation union select config from issues union select production_config from delivery")
