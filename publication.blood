@@ -1,0 +1,264 @@
+namespace deck_forge
+
+priv fn production_changed(old: Config, c: Config) -> bool {
+    old.target != c.target || old.profileId != c.profileId || old.profileRevision != c.profileRevision ||
+        old.templates.commit != c.templates.commit || old.templates.branch != c.templates.branch ||
+        std.json.encode(old.copyPaths) != std.json.encode(c.copyPaths)
+}
+
+priv fn publication_issue(flow: Flow, job: Job, own: str) -> str needs { std.sys.Process } fails { Problem } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    let evidence = Evidence { read_text: true, own: own.clone() }
+    bindings(flow.config,a.env,flow.opts.until,!job.manual.is_empty())?
+    let .Some(source) = job.issue else { return digest(job.manual) }
+    let reason = recheck_issue(flow.config,a.env,flow.opts.until,source,mut evidence)?
+    if reason == "review_mention" {
+        for id in evidence.mentions { if !job.mentions.contains(id) { fail refused(reason) } }
+    } else if reason != "eligible" { fail refused(reason) }
+    digest(evidence.text)
+}
+
+priv fn precedence(mut ch: Channel, job: Job) needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let session = session_of(job)?
+    let info = session_get(mut ch,job.id,session,job.command) catch {
+        Problem { code: 6, .. } => fail invalid(), Problem { .. } => fail incomplete(), _ => ?,
+    }
+    if (job.state == "fix_queued" && !info.canSubmit) || !job.stopped || info.contractRevision != session.contractRevision || (info.lastCommandId ?? "") != job.command ||
+        info.needsAttention || info.pendingInput || info.phase != "completed" || !(info.activeAttempt is .Some(active) && active.stopped) ||
+        !(info.command is .Some(c) && c.phase == "completed") { fail refused("session_changed") }
+}
+
+priv fn checked_head(tree: Work, until: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let .Some(seen) = inspect(tree,until)? else { fail refused("identity_changed") }
+    if seen.locked || tree.phase != "active" { fail refused("identity_changed") }
+    seen.head.clone()
+}
+
+// Content consent is scoped to the candidate and the text that can enter
+// publication. Scheduling changes and ordinary target advances are irrelevant.
+priv fn content_decision(head: str, c: Config) -> str {
+    digest("$head:${c.target}:${std.json.encode(c.templates)}")
+}
+
+priv fn decision(flow: Flow, job: Job, head: str, issue: str, target: Target) -> str {
+    digest("${flow.revision}:${digest(std.json.encode(flow.config))}:${job.id}:${job.command}:$head:$issue:${target.actor}")
+}
+
+// After adoption, author, branch, head and body are mutable. Never use
+// those observations as a lease or as proof that Forge published a commit.
+priv fn check_association(pr: Pull, d: Delivery, repository: str) fails { Problem } {
+    if pr.id != d.pr || pr.number != d.number || pr.baseRepository.id != repository { fail refused("pr_conflict") }
+    if !one_of(pr.state,"OPEN CLOSED MERGED") || !oid(pr.headRefOid) { fail incomplete() }
+}
+
+priv fn observe_pull(mut d: Delivery, pr: Pull) needs { std.sys.Clock } {
+    d.state = pr.state.clone()
+    d.pr_head = pr.headRefOid.clone()
+    d.pr_target = pr.baseRefName.clone()
+    d.observed = std.sys.Clock.wall().ns
+}
+
+priv fn creation_match(c: Config, env: Vec<str>, until: u64, intent: Intent, receipt: str = "") -> Option<Pull> needs { std.sys.Process } fails { Problem } {
+    let .Some(pr) = lookup(c,env,until,intent.branch)? else { return .None }
+    if !receipt.is_empty() && receipt != pr.id { fail refused("pr_conflict") }
+    require_node(pr.id)?
+    let .Some(author) = pr.author else { fail refused("pr_conflict") }
+    let .Some(repo) = pr.headRepository else { fail refused("pr_conflict") }
+    if repo.id != intent.repository || pr.baseRepository.id != intent.repository || pr.headRefName != intent.branch ||
+        pr.baseRefName != intent.target || author.id != intent.actor || pr.number <= 0 ||
+        !one_of(pr.state,"OPEN CLOSED MERGED") || (!intent.reference.is_empty() && !pr.body.contains(intent.reference)) ||
+        !pr.body.contains("<!-- deck-forge:v1:${intent.marker} -->") || pr.body.split("deck-forge:v1:").len() != 2 { fail refused("pr_conflict") }
+    if pr.headRefOid != intent.head { fail refused("remote_head_changed") }
+    .Some(pr.clone())
+}
+
+priv fn settle_pull(flow: Flow, job: Job, mut d: Delivery, receipt: str = "") needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    let intent: Intent = std.json.decode(d.expected) catch { _ => fail wire_error("STORAGE") }
+    let c: Config = std.json.decode(d.config) catch { _ => fail wire_error("STORAGE") }
+    let found = creation_match(c,a.env,flow.opts.until,intent,receipt)?
+    let .Some(pr) = found else {
+        d.empty += 1
+        finish_step(flow,job,d,if d.empty >= 3 { "pr_outcome_unknown" } else { "incomplete_evidence" })?
+        return
+    }
+    d.pr = pr.id.clone()
+    d.number = pr.number
+    observe_pull(mut d,pr)
+    finish_step(flow,job,d,"monitoring","confirmed")?
+}
+
+priv fn pull_intent(mut db: bsqlite.Database, id: str) -> Intent needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let rows = db.query_params("SELECT expected FROM attempts WHERE operation_key=? AND outcome='confirmed'",[value("pr:$id")])?
+    if rows.is_empty() { fail wire_error("STORAGE") }
+    std.json.decode(field(rows.rows[0].vals[0])?) catch { _ => fail wire_error("STORAGE") }
+}
+
+priv fn known_pull(flow: Flow, job: Job, d: Delivery) -> Pull needs { std.sys.Fs, std.sys.Process } fails { Problem, bsqlite.Error } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    let intent = {
+        let db = bsqlite.Database.open(flow.path)?
+        defer bsqlite.Database.close(move db)
+        pull_intent(mut db,job.id)?
+    }
+    let .Some(pr) = lookup(flow.config,a.env,flow.opts.until,intent.branch,d.pr)? else { fail incomplete() }
+    check_association(pr,d,intent.repository)?
+    pr.clone()
+}
+
+priv fn monitor(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { std.sys.Stdio, std.sys.Random,  std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    let pr = known_pull(flow,job,d)?
+    observe_pull(mut d,pr)
+    if d.state == "OPEN" {
+        let issue = publication_issue(flow,job,d.pr)?
+        let target = target_info(flow.config,a.env,flow.opts.until,job)?
+        d.target = if pr.baseRefName == flow.config.target { target.base.clone() } else { "" }
+        d.decision = decision(flow,job,d.published,issue,target)
+        let old: Config = std.json.decode(d.production) catch { _ => fail wire_error("STORAGE") }
+        if issue != d.issue || production_changed(old,flow.config) { fail refused("production_changed") }
+        check_head(flow,job,d,pr)?
+        let prior = d.evidence.clone()
+        let classified = false
+        let e = assess(flow,job,mut d)?
+        if !e.hold.is_empty() { d.next = "attention"; d.summary.detail = e.hold.clone() }
+        else if job.state == "fix_queued" && prior != d.evidence {
+            d.summary.detail = "evidence_changed"
+            d.delay = 0
+        } else if !e.candidates.is_empty() && !e.blocked {
+            let data = feedback_for(flow,job,d,e)?
+            let input = feedback_input(data)?
+            if d.proposal.is_empty() {
+                d.findings = std.json.encode(data)
+                d.fix = digest(input)
+                if input.contains(ch.cap) { fail refused("unsafe_feedback") }
+                d.summary.detail = "feedback_pending"
+            } else {
+                let p: Proposal = std.json.decode(d.proposal) catch { _ => fail incomplete() }
+                classified = one_of(p.decision,"proceed no_fix") && !p.needsUser && !d.summary.truncated
+                if p.decision == "wait" { d.summary.detail = "feedback_wait" }
+                if p.decision == "fix" {
+                    queue_correction(mut d,data,p)
+                    if job.state == "fix_queued" {
+                        send_correction(mut ch,flow,job,mut d,mut data,p)?
+                        return
+                    }
+                    d.delay = 0
+                }
+            }
+        }
+        if d.next == "monitoring" && d.summary.pending == 0 && d.summary.failed == 0 &&
+            d.summary.reviewers == 0 && !e.blocked && (e.candidates.is_empty() || classified) && (job.state != "ready" || prior == d.evidence) {
+            d.next = "ready"
+            d.delay = 300_000_000_000
+            d.summary.state = "satisfied"
+            d.summary.detail = "evidence_satisfied"
+        }
+        finish_step(flow,job,d,"evaluated")?
+        return
+    }
+    finish_step(flow,job,d,"monitoring")?
+}
+
+priv fn check_head(flow: Flow, job: Job, d: Delivery, pr: Pull) fails { Problem } {
+    if pr.headRefOid != d.published || pr.headRefName != work_branch(job) ||
+        !(pr.headRepository is .Some(repo) && repo.id == flow.config.repositoryId) { fail refused("remote_head_changed") }
+    if pr.baseRefName != flow.config.target { fail refused("target_changed") }
+}
+
+priv fn publish(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    let .Some(tree) = job.tree else { fail wire_error("STORAGE") }
+    let c = flow.config
+    let old: Config = std.json.decode(d.production) catch { _ => fail wire_error("STORAGE") }
+    if old.repositoryId != c.repositoryId || old.ownerId != c.ownerId { fail refused("repository_changed") }
+    precedence(mut ch,job)?
+    let limit = std.sync.wait_clock_ns()+30_000_000_000
+    let until = if limit < flow.opts.until { limit } else { flow.opts.until }
+    let head = checked_head(tree,until)?
+    let branch = work_branch(job)
+    if tree.branch != branch || branch == c.target { fail refused("protected_branch") }
+    let url = transport(flow.common,c,until)?
+    let target = target_info(c,a.env,until,job)?
+    if target.primary == branch { fail refused("protected_branch") }
+    let refs = remote_refs(flow,c,branch)?
+    if refs.target != target.base { fail refused("target_moved") }
+    if d.pr.is_empty() {
+        if lookup(c,a.env,until,branch)? is .Some(_) { fail refused("associated_pr") }
+    } else {
+        let pr = known_pull(flow,job,d)?
+        observe_pull(mut d,pr)
+        if pr.state != "OPEN" { finish_step(flow,job,d,"monitoring")?; return }
+        check_head(flow,job,d,pr)?
+        ancestry(tree.path,d.published,head,until)?
+        if d.published == head { fail refused("no_progress") }
+    }
+    let issue = publication_issue(flow,job,d.pr)?
+    let previous = d.candidate.clone()
+    d.decision = decision(flow,job,head,issue,target)
+    d.candidate = head.clone()
+    if issue != d.issue || production_changed(old,c) { fail refused("production_changed") }
+    if !previous.is_empty() && previous != head { fail refused("candidate_changed") }
+    let manual = d.published.is_empty() && refs.head == head && previous == head && d.hook == head
+    if (!manual && refs.head != d.published) || (d.pr.is_empty() && !d.published.is_empty() && head != d.published) { fail refused("remote_head_changed") }
+    if (commit(flow.common,target.base,until) ?? "") != target.base {
+        fetch_base(flow,job,mut d,target)?
+        return
+    }
+    d.target = target.base.clone()
+    ancestry(tree.path,tree.base,d.target,until)?
+    let rules = project_rules(Options { state: flow.opts.state.clone(),target: "refs/heads/${c.target}" },flow.common,.Some(c.clone()),tree.base)?
+    d.sources = std.json.encode(Sources { branch: rules.branch.source.clone(), commit: rules.commit.source.clone(),
+        prTitle: rules.pr_title.source.clone(), prBody: rules.pr_body.source.clone() })
+    if rules.protected.contains(branch) || rules.protected.contains("refs/heads/$branch") ||
+        (rules.branch.source != "default" && render(rules.branch.value,"",job,c)? != branch) { fail refused("protected_branch") }
+    let manifests = tree.copy_ignored.clone()
+    for name in old.copyPaths { manifests.push(name.clone()) }
+    for name in c.copyPaths { manifests.push(name.clone()) }
+    let candidate = verify_history(tree,head,manifests,rules,until)?
+    if d.marker.is_empty() { d.marker = nonce()? }
+    let closing = target.primary == c.target
+    let input = pull_input(job,c,rules,d.marker,closing,mut candidate,head)?
+    if !candidate.finding.is_empty() && d.accepted != content_decision(head,c) { fail refused(candidate.finding) }
+    if head != d.published && !manual && !c.skipPushHooks && hook_required(tree,a.env,until)? { fail refused("hook_required") }
+    let intent = Intent { repository: c.repositoryId.clone(), branch: branch.clone(), target: c.target.clone(), base: d.target.clone(),
+        actor: target.actor.clone(), head: head.clone(), prior: d.published.clone(), marker: d.marker.clone(),
+        reference: issue_reference(job,closing), authorization: d.decision.clone(), payload: digest(std.json.encode(input)) }
+    let latest = target_info(c,a.env,until,job)?
+    if latest.actor != target.actor || latest.base != target.base || latest.primary != target.primary ||
+        publication_issue(flow,job,d.pr)? != issue { fail refused("authorization_changed") }
+    let remote = remote_refs(flow,c,branch)?
+    if remote.head != refs.head { fail refused("remote_head_changed") }
+    if remote.target != target.base { fail refused("target_moved") }
+    if !d.pr.is_empty() {
+        let pr = known_pull(flow,job,d)?
+        if pr.state != "OPEN" {
+            observe_pull(mut d,pr)
+            finish_step(flow,job,d,"monitoring")?
+            return
+        }
+        check_head(flow,job,d,pr)?
+    }
+    precedence(mut ch,job)?
+    if checked_head(tree,until)? != head { fail refused("candidate_changed") }
+    if transport(flow.common,c,until)? != url { fail refused("unsafe_transport") }
+    clean_candidate(tree,manifests,until)?
+    d.expected = std.json.encode(intent)
+    d.config = std.json.encode(c)
+    if manual {
+        d.published = head.clone()
+        finish_step(flow,job,d,"pr_pending")?
+    } else if head != d.published {
+        let ref = "refs/heads/$branch"
+        start_effect(flow,job,d,intent,"git.push","publish:${job.id}:$head")?
+        d.kind = "git.push"
+        let pushed = network(flow.common,a.env,["push","--porcelain","--no-follow-tags","--recurse-submodules=no",
+            "--force-with-lease=$ref:${d.published}","--",url,"$head:$ref"],flow.opts.until) ?? ""
+        settle_git(flow,job,mut d,pushed == "push_rejected")?
+    } else {
+        start_effect(flow,job,d,intent,"github.pr.create",input.clientMutationId)?
+        d.kind = "github.pr.create"
+        let receipt = create_pull(a.env,flow.opts.until,input) ?? ""
+        settle_pull(flow,job,mut d,receipt)?
+    }
+}

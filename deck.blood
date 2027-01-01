@@ -1,0 +1,150 @@
+namespace deck_forge
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Answer {
+    v: i64, id: str, ok: bool, @std.Json(raw: true) result: str = "", @std.Json(raw: true) error: str = ""
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PeerError { code: str, message: str, retryable: bool, outcome: str, retryAfterMs: u64 = 0 }
+
+priv fn one_of(s: str, choices: str) -> bool {
+    !s.is_empty() && !s.contains(" ") && " $choices ".contains(" $s ")
+}
+
+// At most one outbound call. Service inbound requests without extending
+// the outstanding deadline or recursively initiating new calls.
+priv fn ask(mut ch: Channel, op: str, args: str) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+    if ch.serial >= 1024 || ch.dry || ch.mode != "work" || args.contains(ch.cap) { fail invalid() }
+    ch.serial += 1
+    let id = "f${ch.serial}"
+    let end = deadline(10)
+    if ch.outer != 0 && end > ch.outer { end = ch.outer }
+    transmit("{\"v\":1,\"id\":\"$id\",\"cap\":${std.json.encode(ch.cap)},\"op\":\"$op\",\"args\":$args}", end)?
+    loop {
+        let src = receive(mut ch, end)?
+        let result: Answer = std.json.decode(src) catch {
+            _ => {
+                let request = incoming(mut ch, src)?
+                let inbound = deadline(10)
+                let limit = if inbound < end { inbound } else { end }
+                if ch.outer != 0 || one_of(request.op, "run work.resume issue.approve") {
+                    transmit(rejection(request.id, "BUSY"), limit)?
+                } else { serve(mut ch, request, limit)? }
+                continue
+            }
+        }
+        if result.v != 1 || result.id != id || src.contains(ch.cap) { fail invalid() }
+        if result.ok {
+            if !result.error.is_empty() || !result.result.starts_with("{") { fail invalid() }
+            return result.result.clone()
+        }
+        let err: PeerError = std.json.decode(result.error) catch { _ => fail invalid() }
+        if !result.result.is_empty() || err.message.len() > 1024 || err.retryAfterMs > 86400000 ||
+            !one_of(err.code, "INVALID UNAUTHORIZED INCOMPATIBLE DISABLED STALE CONFLICT BUSY NOT_FOUND PROFILE_UNAVAILABLE APPROVAL_REQUIRED RATE_LIMITED STORAGE UNSAFE UNKNOWN_OUTCOME UNSUPPORTED") ||
+            !one_of(err.outcome, "not_applied applied unknown") { fail invalid() }
+        if err.outcome != "not_applied" { fail refused("UNKNOWN_OUTCOME") }
+        fail Problem { code: 7, message: err.code.clone(), wire: err.code.clone() }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Profile { id: str, name: str, revision: i64, available: bool, coordinatorAvailable: bool = false }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Profiles { profiles: Vec<Profile>, nextCursor: str = "" }
+
+priv fn profiles_list(mut ch: Channel, cursor: str = "") -> Profiles needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+    let more = if cursor.is_empty() { "" } else { ",\"cursor\":${std.json.encode(cursor)}" }
+    if cursor.len() > 128 { fail invalid() }
+    let raw = ask(mut ch, "profiles.list", "{\"projectId\":${std.json.encode(ch.project)},\"limit\":100$more}")?
+    let page: Profiles = std.json.decode(raw) catch { _ => fail invalid() }
+    if page.nextCursor.len() > 128 || page.profiles.len() > 100 { fail invalid() }
+    let ids = Set.new<str>()
+    for p in page.profiles {
+        if !opaque(p.id) || !ids.insert(p.id.clone()) || p.revision < 1 || p.name.trim().is_empty() || p.name.len() > 512 { fail invalid() }
+    }
+    page
+}
+
+@derive(std.Json)
+priv struct CreateSession {
+    key: str, projectId: str, workId: str, worktreePath: str, rootIdentity: str, commonIdentity: str, branch: str, baseOid: str,
+    title: str, profileId: str, profileRevision: i64
+}
+@derive(std.Json)
+priv struct SendTurn {
+    key: str, sessionId: str, workId: str, kind: str, instructions: str,
+    expectedContractRevision: i64, expectedLastCommandId: Option<str>
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SessionReceipt { sessionId: str, executionProjectId: str, contractRevision: i64, created: bool }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TurnReceipt { commandId: str, sessionId: str, phase: str, acceptedAt: i64, duplicate: bool }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Operation {
+    state: str, operation: str, sessionId: str = "", commandId: str = "",
+    @std.Json(raw: true) result: str = "", reason: str = ""
+}
+
+priv fn operation_get(mut ch: Channel, key: str, kind: str) -> Operation needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+    let raw = ask(mut ch, "operation.get", "{\"key\":${std.json.encode(key)},\"operation\":${std.json.encode(kind)}}")?
+    let o: Operation = std.json.decode(raw) catch { _ => fail invalid() }
+    if o.operation != kind || !one_of(o.state, "absent accepted completed interrupted unknown") || o.reason.len() > 1024 { fail invalid() }
+    if o.state == "unknown" { fail refused("UNKNOWN_OUTCOME") }
+    if o.state == "absent" {
+        if !o.result.is_empty() || !o.sessionId.is_empty() || !o.commandId.is_empty() { fail invalid() }
+    } else if !opaque(o.sessionId) || o.result.is_empty() ||
+        (kind == "session.send" && !opaque(o.commandId)) ||
+        (kind == "session.create" && (!o.commandId.is_empty() || o.state == "interrupted")) { fail invalid() }
+    o
+}
+
+priv fn phase(s: str) -> bool {
+    one_of(s, "queued running waiting_approval completed failed cancelled interrupted unknown")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct CommandInfo {
+    id: str, phase: str, outcome: str, finishedAt: i64 = 0, summary: str = "",
+    attemptId: str = "", decisionIds: Vec<str> = []
+}
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+priv struct Active { stopped: bool }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SessionInfo {
+    sessionId: str, workId: str, contractRevision: i64, phase: str, lastCommandId: Option<str>,
+    command: Option<CommandInfo>, pendingInput: bool, activeAttempt: Option<Active>, needsAttention: bool, canSubmit: bool
+}
+
+priv fn session_get(mut ch: Channel, work: str, session: SessionReceipt, command: str) -> SessionInfo needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let extra = if command.is_empty() { "" } else { ",\"commandId\":${std.json.encode(command)}" }
+    let raw = ask(mut ch, "session.get", "{\"sessionId\":${std.json.encode(session.sessionId)}$extra}")?
+    let fields = std.json.Cursor.new(raw)
+    for name in ["lastCommandId", "activeAttempt"] {
+        let _ = fields.field(name) catch { _ => fail invalid() }
+    }
+    let s: SessionInfo = std.json.decode(raw) catch { _ => fail invalid() }
+    if s.sessionId != session.sessionId || s.workId != work || s.contractRevision < 1 ||
+        !phase(s.phase) || (s.canSubmit && (s.pendingInput || s.needsAttention)) { fail invalid() }
+    if s.lastCommandId is .Some(last) && !opaque(last) { fail invalid() }
+    if s.command is .Some(c) {
+        if !opaque(c.id) || (!command.is_empty() && c.id != command) || !phase(c.phase) || !one_of(c.outcome, "applied not_applied unknown") ||
+            c.attemptId.len() > 128 || c.finishedAt < 0 || c.summary.len() > 4096 || c.decisionIds.len() > 100 { fail invalid() }
+        for decision in c.decisionIds { if !opaque(decision) { fail invalid() } }
+    } else if !command.is_empty() { fail invalid() }
+    if ch.outer == 0 && s.contractRevision != session.contractRevision { fail invalid() }
+    if ch.outer == 0 && (s.phase == "interrupted" || (s.command is .Some(info) && info.phase == "interrupted")) {
+        let stopped = if s.activeAttempt is .Some(active) { active.stopped } else { false }
+        interrupted(ch, work, stopped)?
+    }
+    s
+}

@@ -2,6 +2,7 @@ namespace deck_forge
 
 @derive(std.Json)
 priv struct Settings {
+    copy_ignored: Vec<str> = [], allow_unattended_copy: bool = false,
     target: str = "", protected: Vec<str> = [],
     branch: str = "", commit: str = "", pr_title: str = "", pr_body: str = ""
 }
@@ -11,6 +12,7 @@ priv struct Field { value: str, source: str }
 
 @derive(std.Json)
 priv struct Rules {
+    copy_ignored: Vec<str>, allow_unattended_copy: bool,
     revision: str, settings: str, target: str, protected: Vec<str>,
     branch: Field, commit: Field, pr_title: Field, pr_body: Field, guidance: Vec<str>
 }
@@ -29,6 +31,7 @@ priv fn settings(text: str) -> Settings fails { Problem } {
 
 priv fn project_settings(path: str) -> Settings needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     if !std.sys.Fs.exists(path)? { return Settings {} }
+    if std.sys.Fs.stat(path)?.nlink != 1 { fail refused("Project settings must have a single link.") }
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, 65536)?
     settings(data.to_str() ?? "")?
 }
@@ -41,7 +44,7 @@ priv fn blob(root: str, revision: str, path: str) -> str needs { std.sys.Process
     text
 }
 
-priv fn resolve(root: str, revision: str, target: str, project: Settings, file: str, creating: bool) -> Rules needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn resolve(root: str, revision: str, target: str, project: Settings, file: str, creating: bool, primary: str, automatic: bool = false) -> Rules needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     let config = blob(root, revision, ".deck-forge.json")?
     let repo = if config.is_empty() { Settings {} } else { settings(config)? }
     let body = repo.pr_body.clone()
@@ -52,6 +55,10 @@ priv fn resolve(root: str, revision: str, target: str, project: Settings, file: 
     let files = git(root, ["ls-tree", "-rz", "--name-only", revision.clone()])?
     let names = split_paths(files)
     if creating { check_filters(root, revision, names)? }
+    if creating && !project.copy_ignored.is_empty() {
+        preflight(primary, root, revision, project.copy_ignored, names)?
+    }
+    let templates: u64 = 0
     for name in names {
         if name == "AGENTS.md" || name.ends_with("/AGENTS.md") || name == "CONTRIBUTING.md" || name == ".github/CONTRIBUTING.md" {
             guidance.push(name.clone())
@@ -59,6 +66,11 @@ priv fn resolve(root: str, revision: str, target: str, project: Settings, file: 
         let lower = std.text.ascii_lower_str(name)
         if lower != ".github/pull_request_template.md" && lower != "pull_request_template.md" &&
             lower != "docs/pull_request_template.md" && !lower.starts_with(".github/pull_request_template/") { continue }
+        templates += 1
+        if automatic && (!repo.pr_body.is_empty() || !project.pr_body.is_empty() || templates > 1) {
+            if repo.pr_body.is_empty() { body = "" }
+            continue
+        }
         let value = blob(root, revision, name)?
         if !value.is_empty() {
             if !body.is_empty() && value != body { fail refused("Conflicting PR templates. Select one in the repository.") }
@@ -69,6 +81,7 @@ priv fn resolve(root: str, revision: str, target: str, project: Settings, file: 
     let pr_body = choose(body, project.pr_body, "## Summary\n\n{task}\n\n## Tests\n")
     if !body.is_empty() { pr_body.source = source.clone() }
     Rules {
+        copy_ignored: project.copy_ignored.clone(), allow_unattended_copy: project.allow_unattended_copy,
         revision: revision.clone(), settings: file.clone(), target: target.clone(), protected: project.protected.clone(),
         branch: choose(repo.branch, project.branch, "deck/task-{id}-{slug}"),
         commit: choose(repo.commit, project.commit, "feat: {task}"),

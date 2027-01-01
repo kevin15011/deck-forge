@@ -1,5 +1,6 @@
 """Real Git boundary tests. Every invocation has its own temporary state."""
 import concurrent.futures
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -37,6 +38,7 @@ class Fixture:
         if args[0] not in ("cleanup", "status"):
             cmd.extend(["--project", project or self.repo])
         p = subprocess.run(cmd, capture_output=True, env={**self.env, **env}, timeout=25)
+        assert b"SYNTHETIC_VALUE" not in p.stdout + p.stderr
         assert p.returncode == code, (cmd, p.returncode, p.stdout, p.stderr)
         return json.loads(p.stdout)
 
@@ -229,10 +231,10 @@ def unmerged(f):
 def database(f):
     i = f.create()["id"]
     db = f.state / "forge.db"
-    with sqlite3.connect(db) as handle:
+    with closing(sqlite3.connect(db)) as handle:
         assert handle.execute("pragma integrity_check").fetchone() == ("ok",)
         assert handle.execute("pragma journal_mode").fetchone() == ("wal",)
-        assert handle.execute("pragma user_version").fetchone() == (1,)
+        assert handle.execute("pragma user_version").fetchone() == (8,)
     before = db.read_bytes()
     f.cli("cleanup", i, "--plan", "--dry-run")
     assert before == db.read_bytes()
@@ -240,7 +242,7 @@ def database(f):
 
 
 def edit_record(f, work_id, update):
-    with sqlite3.connect(f.state / "forge.db") as db:
+    with closing(sqlite3.connect(f.state / "forge.db")) as db, db:
         data, = db.execute("select record from worktrees where id=?", (work_id,)).fetchone()
         record = json.loads(data)
         update(record)
@@ -366,6 +368,106 @@ def filters(f):
     assert not list(f.repo.parent.rglob("ran"))
 
 
+def approve(f, paths, unattended=False):
+    settings = Path(f.cli("conventions")["settings"])
+    settings.write_text(json.dumps(dict(copy_ignored=paths, allow_unattended_copy=unattended)))
+
+
+def unsafe_copy(f):
+    outside = f.repo.parent / "outside"
+    outside.write_text("SYNTHETIC_VALUE")
+    (f.repo / "secret").symlink_to(outside)
+    (f.repo / "link").symlink_to(f.repo.parent)
+    (f.repo / "plain").touch()
+    (f.repo / "dir").mkdir()
+    os.mkfifo(f.repo / "fifo")
+    os.link(outside, f.repo / "hard")
+    (f.repo / "large").write_bytes(b"x" * 1048577)
+    (f.repo / ".git/info/exclude").write_text("link/\nfifo\nhard\nlarge\na\n.env\n")
+    (f.repo / ".env").touch()
+    before = f.git("branch"), f.git("worktree", "list")
+    for path in ["secret", "link/outside", "a", "plain", "dir", "fifo", "hard", "large", "missing",
+                 "../outside", ".GIT/config", "sub/.git/file", "/etc/passwd", "*", ".", ".Env"]:
+        approve(f, [".env", path])
+        f.create(code=3)
+    approve(f, [str(i) for i in range(33)])
+    f.create(code=3)
+    assert before == (f.git("branch"), f.git("worktree", "list"))
+
+
+def target_copy(f):
+    approve(f, ["secret"])
+    secret = f.repo / "secret"
+    secret.write_text("fixture")
+    f.git("add", "-f", "secret")
+    f.git("commit", "-qm", "occupied")
+    f.git("rm", "-q", "secret")
+    (f.repo / ".gitignore").write_text("")
+    f.git("commit", "-qam", "exposed")
+    (f.repo / ".gitignore").write_text("secret\n")
+    f.git("commit", "-qam", "ignored")
+    secret.write_text("SYNTHETIC_VALUE")
+    before = f.git("branch"), f.git("worktree", "list")
+    for target in ["HEAD~2", "HEAD~1"]:
+        f.create("--target", target, code=3)
+    assert before == (f.git("branch"), f.git("worktree", "list"))
+    parent = f.repo / "nested"
+    mixed = f.repo / "Nested"
+    mixed.mkdir()
+    (mixed / "tracked").touch()
+    f.git("add", "Nested")
+    f.git("commit", "-qm", "mixed case")
+    f.git("rm", "-qr", "Nested")
+    parent.symlink_to(f.repo.parent)
+    f.git("add", "nested")
+    f.git("commit", "-qm", "linked parent")
+    parent.unlink()
+    parent.mkdir()
+    (parent / "secret").touch()
+    approve(f, ["nested/secret"])
+    before = f.git("branch"), f.git("worktree", "list")
+    f.create("--target", "HEAD~1", code=3)
+    f.create(code=3)
+    assert before == (f.git("branch"), f.git("worktree", "list"))
+
+
+def copy_files(f):
+    (f.repo / ".deck-forge.json").write_text(json.dumps(
+        dict(copy_ignored=["secret"], allow_unattended_copy=True)))
+    f.git("add", ".")
+    f.git("commit", "-qm", "untrusted")
+    (f.repo / "secret").write_text("SYNTHETIC_VALUE")
+    other = Path(f.create()["path"])
+    assert not (other / "secret").exists()
+    assert not f.cli("conventions")["allow_unattended_copy"]
+    settings = Path(f.cli("conventions")["settings"])
+    os.link(f.repo / ".deck-forge.json", settings)
+    f.create(code=3)
+    settings.unlink()
+    paths = [".env", "nested/secret"]
+    (f.repo / ".git/info/exclude").write_text(".env\n")
+    (f.repo / "nested").mkdir()
+    for name in paths:
+        (f.repo / name).write_bytes(b"SYNTHETIC_VALUE\x00\xff")
+    approve(f, paths)
+    assert f.create("--dry-run")["copy_ignored"] == paths
+    assert not f.cli("conventions")["allow_unattended_copy"]
+    approve(f, paths, True)
+    assert f.cli("conventions")["allow_unattended_copy"]
+    assert f.create("--dry-run")["copy_ignored"] == paths
+    item = f.create(project=other)
+    path = Path(item["path"])
+    assert not (path / "secret").exists()
+    for name in paths:
+        assert (path / name).read_bytes() == (f.repo / name).read_bytes()
+        assert (path / name).stat().st_mode & 0o777 == 0o600
+    assert b"SYNTHETIC_VALUE" not in (f.state / "forge.db").read_bytes()
+    plan = f.cli("cleanup", item["id"], "--plan")
+    assert sorted(plan["ignored"]) == paths and plan["discard"]
+    f.cli("cleanup", item["id"], "--confirm", plan["id"], code=3)
+    f.cli("cleanup", item["id"], "--confirm", plan["id"], "--discard", plan["discard"])
+
+
 def run(case):
     with tempfile.TemporaryDirectory() as directory:
         case(Fixture(Path(directory)))
@@ -374,6 +476,6 @@ def run(case):
 
 if __name__ == "__main__":
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        list(pool.map(run, [protected, isolated, dirty, overlaps, policies, missing,
+        list(pool.map(run, [copy_files, unsafe_copy, target_copy, protected, isolated, dirty, overlaps, policies, missing,
                             concurrent_creates, unusual, stale, ignored_only, locations, unmerged, database,
                             remount, large, partial, intent, interrupted_remove, filters]))

@@ -1,0 +1,170 @@
+namespace deck_forge
+
+priv struct Channel {
+    outer: u64 = 0, guard: Option<Guard> = .None, gh_env: Vec<str> = [], state: str, root: str, project: str, cap: str = "", host: str = "",
+    revision: i64 = 0, mode: str = "", dry: bool = true,
+    input: std.bytes.Bytes, offset: u64 = 0, ids: Set<str>, serial: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Scope { project: str, mode: str, revision: i64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Hello { min: i64, max: i64, nonce: str, cap: str, hostId: str, scope: Scope, dryRun: bool }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Incoming { v: i64, id: str, op: str, cap: str = "", @std.Json(raw: true) args: str }
+
+priv fn invalid() -> Problem { Problem { code: 6, message: "INVALID" } }
+priv fn opaque(s: str) -> bool { !s.trim().is_empty() && s.len() <= 128 && !s.contains("\0") }
+
+// Raw argument and result fields bypass derive-time duplicate detection.
+priv fn unique_fields(mut p: std.json.Pull, depth: u64) -> bool fails { std.json.Bad } {
+    if depth > 32 { return false }
+    match p.peek_kind()? {
+        .Object => {
+            let names = Set.new<str>()
+            p.enter_object()?
+            loop {
+                let .Some(raw) = p.next_field_key()? else { break }
+                if names.len() >= 256 || !names.insert(std.json.key_str(raw)?) || !unique_fields(mut p, depth+1)? { return false }
+            }
+        },
+        .Array => {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                if !unique_fields(mut p, depth+1)? { return false }
+            }
+        },
+        .Str => { let _ = p.read_str()? },
+        _ => p.skip_value()?,
+    }
+    true
+}
+
+priv fn deadline(seconds: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + seconds * 1_000_000_000
+}
+
+priv fn ready(fd: i32, events: i16, end: u64) needs { std.sys.Clock, std.os.Libc } fails { Problem } {
+    let now = std.sys.Clock.now()
+    if now >= end || std.os.term_poll(fd, events, ((end-now+999_999)/1_000_000).to_i32()) <= 0 { fail invalid() }
+}
+
+priv fn receive(mut ch: Channel, end: u64) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if ch.offset == ch.input.len() {
+            ch.input.clear()
+            ch.offset = 0
+            ready(0, 1, end)?
+            if std.sys.Stdio.read_in_max(mut ch.input, 8192)? == 0 {
+                if buf.len() == 0 { return "" }
+                fail invalid()
+            }
+        }
+        let start = ch.offset
+        while ch.offset < ch.input.len() && ch.input.view_of()[ch.offset] != 10 { ch.offset += 1 }
+        if buf.len()+ch.offset-start > 1048576 { fail invalid() }
+        buf.push_bytes(ch.input.view_range(start, ch.offset))
+        if ch.offset < ch.input.len() {
+            ch.offset += 1
+            let src = buf.to_str() catch { _ => fail invalid() }
+            let pull = std.json.Pull.new(src)
+            if !(unique_fields(mut pull, 0) ?? false) || !pull.at_end() || std.sys.Clock.now() >= end { fail invalid() }
+            return src
+        }
+    }
+}
+
+priv fn transmit(src: str, end: u64) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    if src.len() > 1048576 { fail invalid() }
+    let bytes = std.bytes.of_str("$src\n")
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        ready(1, 4, end)?
+        let stop = if pos+512 < bytes.len() { pos+512 } else { bytes.len() }
+        std.sys.Stdio.write_out_no_sigpipe(bytes.view_range(pos, stop))?
+        pos = stop
+    }
+}
+
+priv fn connected() -> bool needs { std.os.Libc } {
+    std.os.term_poll(0, 0, 0) == 0
+}
+
+priv fn incoming(mut ch: Channel, src: str) -> Incoming fails { Problem } {
+    let msg: Incoming = std.json.decode(src) catch { _ => fail invalid() }
+    if msg.v != 1 || !opaque(msg.id) || !opaque(msg.op) || !msg.id.starts_with("d") ||
+        ch.ids.len() >= 1024 || !ch.ids.insert(msg.id.clone()) || msg.cap != ch.cap ||
+        (!ch.cap.is_empty() && (msg.id.contains(ch.cap) || msg.args.contains(ch.cap) || msg.op.contains(ch.cap))) {
+        fail invalid()
+    }
+    msg
+}
+
+priv fn reply(id: str, result: str) -> str {
+    "{\"v\":1,\"id\":${std.json.encode(id)},\"ok\":true,\"result\":$result}"
+}
+
+priv fn handshake(mut ch: Channel) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let end = deadline(3)
+    // F_SETFD / FD_CLOEXEC on both supported POSIX targets.
+    for fd in [0i32, 1i32] {
+        let _ = std.os.Libc.fcntl(fd, 2, 1) catch { _ => fail invalid() }
+    }
+    let src = receive(mut ch, end)?
+    let envelope = std.json.Cursor.new(src)
+    if (envelope.get_field("cap") catch { _ => fail invalid() }) is .Some(_) { fail invalid() }
+    let msg = incoming(mut ch, src)?
+    let h: Hello = std.json.decode(msg.args) catch { _ => fail invalid() }
+    if msg.op != "hello" || h.min != 1 || h.max < 1 || !opaque(h.nonce) ||
+        !opaque(h.cap) || h.cap.len() < 32 || std.json.encode(h.cap).len() != h.cap.len()+2 || !opaque(h.hostId) || h.scope.revision < 1 ||
+        h.scope.project != ch.project || (h.scope.mode != "work" && h.scope.mode != "read") ||
+        h.scope.project.contains(h.cap) || h.nonce.contains(h.cap) || msg.id.contains(h.cap) || h.hostId.contains(h.cap) { fail invalid() }
+    ch.cap = h.cap.clone()
+    ch.host = h.hostId.clone()
+    ch.revision = h.scope.revision
+    ch.mode = h.scope.mode.clone()
+    ch.dry = h.dryRun
+    let features = if ch.mode == "read" { "[\"config.get\",\"status\",\"work.inspect\",\"work.list\",\"work.context\"]" } else if ch.dry {
+        "[\"config.get\",\"status\",\"work.inspect\",\"work.list\",\"work.context\",\"run\",\"work.create\",\"cleanup.plan\"]"
+    } else { "[\"config.get\",\"status\",\"work.inspect\",\"work.list\",\"work.context\",\"run\",\"work.create\",\"cleanup.plan\",\"host.rebind\",\"config.set\",\"enabled.set\",\"cleanup.apply\",\"issue.create\",\"issue.approve\",\"work.resume\",\"work.release\",\"work.decide\"]" }
+    transmit(reply(msg.id, "{\"protocol\":1,\"version\":\"0.1.0\",\"nonce\":${std.json.encode(h.nonce)},\"features\":$features}"), end)?
+}
+
+priv fn protocol(args: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+    if args.len() != 7 || args[1] != "--state-dir" || args[3] != "--project-id" || args[5] != "--project" ||
+        !opaque(args[4]) || !args[6].starts_with("/") { fail invalid() }
+    let ch = Channel { state: args[2].clone(), project: args[4].clone(), root: args[6].clone(),
+        input: std.bytes.Bytes.new(), ids: Set.new<str>() }
+    ch.gh_env = github_environment()
+    handshake(mut ch)?
+    loop {
+        let end = deadline(10)
+        let src = receive(mut ch, end)?
+        if src.is_empty() { return }
+        let msg = incoming(mut ch, src)?
+        if msg.op == "run" {
+            let trigger: RunArgs = std.json.decode(msg.args) catch { _ => {
+                transmit(rejection(msg.id, "INVALID"), end)?
+                continue
+            } }
+            end += if trigger.trigger == "reconcile" { 290_000_000_000 } else { 50_000_000_000 }
+        }
+        serve(mut ch, msg, end)?
+    }
+}
+
+priv fn github_environment() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["GH_PROMPT_DISABLED=1", "GIT_TERMINAL_PROMPT=0", "GH_NO_UPDATE_NOTIFIER=1", "GH_PAGER=cat"]
+    for key in ["PATH", "HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GH_TOKEN", "GITHUB_TOKEN", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+        "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        let v = std.os.env(key) ?? ""
+        if !v.is_empty() { env.push("$key=$v") }
+    }
+    env
+}

@@ -1,0 +1,172 @@
+namespace deck_forge
+
+priv const CPU_MAX: i64 = 80
+priv const MEMORY_KIB: i64 = 2097152
+priv const MEMORY_PERCENT: i64 = 15
+priv const DISK_KIB: i64 = 10485760
+priv const DISK_PERCENT: i64 = 10
+priv const MAX_AGE_NS: i64 = 30000000000
+
+@derive(Copy, std.Json)
+priv struct Space { total: i64 = 0, available: i64 = -1 }
+@derive(Copy, std.Json)
+priv struct Sample { taken: i64, busy: i64, memory: Space, disk: Space }
+
+priv fn known(space: Space) -> bool {
+    space.total > 0 && space.total <= 90000000000000000 && space.available >= 0 && space.available <= space.total
+}
+
+priv fn enough(space: Space, minimum: i64, percent: i64) -> bool {
+    known(space) &&
+        space.available >= minimum && space.available * 100 >= space.total * percent
+}
+
+priv fn gate(sample: Sample, now: i64, t: Thresholds = Thresholds {}) -> str {
+    if sample.taken <= 0 || now < sample.taken || now - sample.taken > MAX_AGE_NS { return "stale resource sample" }
+    if sample.busy < 0 || sample.busy > 100 { return "CPU unknown" }
+    if !known(sample.memory) { return "memory unknown" }
+    if !known(sample.disk) { return "disk unknown" }
+    if sample.busy > t.cpuPercent { return "CPU busy" }
+    if !enough(sample.memory, t.memoryKiB, t.memoryPercent) { return "memory low" }
+    if !enough(sample.disk, t.diskKiB, t.diskPercent) { return "disk low" }
+    ""
+}
+
+priv fn number(s: str) -> i64 {
+    let n = std.num.parse_i64(s) ?? -1
+    if n >= 0 && n <= 9000000000000000 { n } else { -1 }
+}
+
+priv fn disk_space(output: str) -> Space {
+    let lines = output.lines()
+    if lines.len() < 2 { return Space {} }
+    let fields = std.text.split_whitespace(lines[1])
+    if fields.len() < 6 || !fields[4].ends_with("%") { return Space {} }
+    Space { total: number(fields[1]), available: number(fields[3]) }
+}
+
+priv fn linux_memory(output: str) -> Space {
+    let result = Space {}
+    for entry in output.lines() {
+        let fields = std.text.split_whitespace(entry)
+        if fields.len() != 3 || fields[2] != "kB" { continue }
+        if fields[0] == "MemTotal:" { result.total = number(fields[1]) }
+        if fields[0] == "MemAvailable:" { result.available = number(fields[1]) }
+    }
+    result
+}
+
+priv fn linux_ticks(data: str) -> Vec<i64> {
+    let ticks: Vec<i64> = []
+    let lines = data.lines()
+    if lines.is_empty() { return ticks }
+    let fields = std.text.split_whitespace(lines[0])
+    if fields.len() < 9 || fields[0] != "cpu" { return ticks }
+    // Guest time is included in user/nice. Count iowait as busy.
+    for i in 1u64..9 { ticks.push(number(fields[i])) }
+    ticks
+}
+
+priv fn utilization(before: Vec<i64>, after: Vec<i64>) -> i64 {
+    if before.len() != 8 || after.len() != 8 { return -1 }
+    let total: i64 = 0
+    for i in 0u64..8 {
+        if before[i] < 0 || after[i] < before[i] { return -1 }
+        total += after[i] - before[i]
+    }
+    if total == 0 { return -1 }
+    100 - (after[3] - before[3]) * 100 / total
+}
+
+priv fn mac_memory(data: str, bytes: i64) -> Space {
+    let fields = std.text.split_whitespace(data)
+    if fields.len() < 9 || fields[6] != "of" || fields[8] != "bytes)" { return Space {} }
+    let page = number(fields[7])
+    let free: i64 = -1
+    let inactive: i64 = -1
+    for entry in data.lines() {
+        let parts = std.text.split_whitespace(entry)
+        if parts.len() != 3 || parts[0] != "Pages" || !parts[2].ends_with(".") { continue }
+        let n = number(parts[2][0..parts[2].len()-1])
+        if parts[1] == "free:" { free = n }
+        if parts[1] == "inactive:" { inactive = n }
+    }
+    if page < 1024 || page > 65536 || free < 0 || inactive < 0 { return Space {} }
+    Space { total: bytes / 1024, available: (free + inactive) * (page / 1024) }
+}
+
+// iostat reports Mach host counter deltas. Discard its since-boot row.
+priv fn mac_busy(data: str) -> i64 {
+    let seen = false
+    let count = 0i64
+    let idle = -1i64
+    for entry in data.lines() {
+        let parts = std.text.split_whitespace(entry)
+        if parts.len() < 3 { continue }
+        if parts[0] == "us" && parts[1] == "sy" && parts[2] == "id" { seen = true
+            continue }
+        if !seen { continue }
+        let user = number(parts[0])
+        let system = number(parts[1])
+        idle = number(parts[2])
+        let sum = user + system + idle
+        if user < 0 || system < 0 || idle < 0 || idle > 100 || sum < 99 || sum > 101 { return -1 }
+        count += 1
+    }
+    if count == 2 { 100 - idle } else { -1 }
+}
+
+priv fn measure(state: str, until: u64 = 0, t: Thresholds = Thresholds {}) -> Sample needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let sample = Sample { busy: -1, taken: std.sys.Clock.wall().ns, memory: Space {}, disk: Space {} }
+    if std.os.macos() {
+        sample.busy = mac_busy(execute("/usr/sbin/iostat", "/", ["-n", "0", "-c", "2", "-w", "5"], false, false, until) ?? "")
+        let total = number(line(execute("/usr/sbin/sysctl", "/", ["-n", "hw.memsize"], false, false, until) ?? ""))
+        let pressure = line(execute("/usr/sbin/sysctl", "/", ["-n", "kern.memorystatus_vm_pressure_level"], false, false, until) ?? "")
+        sample.memory = mac_memory(execute("/usr/bin/vm_stat", "/", [], false, false, until) ?? "", total)
+        if pressure == "2" || pressure == "4" {
+            if known(sample.memory) { sample.memory.available = 0 }
+        } else if pressure != "1" { sample.memory = Space {} }
+    } else {
+        if until != 0 && std.sync.wait_clock_ns()+5_000_000_000 >= until { return sample }
+        let first = linux_ticks(std.sys.Fs.read_text("/proc/stat") ?? "")
+        std.sys.Clock.sleep(std.time.millis(5000))
+        sample.busy = utilization(first, linux_ticks(std.sys.Fs.read_text("/proc/stat") ?? ""))
+        sample.memory = linux_memory(std.sys.Fs.read_text("/proc/meminfo") ?? "")
+    }
+    sample.disk = disk_space(execute("/bin/df", state, ["-Pk", "."], false, false, until) ?? "")
+    let tree = "$state/worktrees"
+    if std.sys.Fs.exists(tree) ?? true {
+        let checkout = disk_space(execute("/bin/df", tree, ["-Pk", "."], false, false, until) ?? "")
+        if known(sample.disk) && !enough(checkout, t.diskKiB, t.diskPercent) && enough(sample.disk, t.diskKiB, t.diskPercent) { sample.disk = checkout }
+    }
+    sample
+}
+
+test "resource observations reject missing counters, resets and incomplete samples" {
+    let first = linux_ticks("cpu  100 10 10 1000 1 2 3 4 5 6\n")
+    let last = linux_ticks("cpu  180 10 10 1020 1 2 3 4 5 6\n")
+    assert utilization(first, last) == 80
+    assert utilization(first, first) < 0
+    assert utilization(last, first) < 0
+    assert utilization([], last) < 0
+    assert mac_busy("us sy id 1m 5m 15m\n1 2 97 1 2 3\n20 10 70 1 2 3\n") == 30
+    assert mac_busy("us sy id\n1 2 97\n") < 0
+    let vm = mac_memory("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 100000.\nPages inactive: 100000.\n", 17179869184)
+    assert vm.available == 3200000
+    let ram = linux_memory("MemTotal: 10000000 kB\nMemAvailable: 2097152 kB\n")
+    let disk = disk_space("Filesystem blocks Used Available Capacity Mounted on\n/dev/test 104857600 94371840 10485760 90% /\n")
+    let sample = Sample { taken: 100, busy: 80, memory: ram, disk }
+    assert gate(sample, 101).is_empty()
+    assert !gate(sample, 99).is_empty()
+    assert !gate(sample, 30000000101).is_empty()
+    sample.memory.total = 16000000
+    assert !gate(sample, 101).is_empty()
+    sample.memory = vm
+    sample.disk.total += 1
+    assert !gate(sample, 101).is_empty()
+    sample.busy = 95
+    sample.disk = disk_space("unavailable")
+    assert gate(sample, 101) == "disk unknown"
+    sample.memory = linux_memory("MemTotal: 10000000 kB")
+    assert gate(sample, 101) == "memory unknown"
+}

@@ -34,6 +34,6 @@ Auto-merge or approval, cloud services, runners other than Deck, its own API key
 
 ## Known limits
 
-- macOS binaries could not be linked from Linux. They need a macOS CI runner, and nothing has run on macOS yet.
+- macOS binaries could not be linked from Linux. GitHub macOS runners proved unreliable, so CI covers only Linux and macOS is tested and packed on a local Apple silicon Mac.
 - Prompt injection and disclosure of copied secrets can be reduced but not eliminated.
 - Deck changes wait until the version containing PR #48 is released.

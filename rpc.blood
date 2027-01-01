@@ -1,0 +1,268 @@
+namespace deck_forge
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct StatusArgs { projectId: str = "", cursor: str = "0", limit: u64 = 50 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct WorkArgs { projectId: str, workId: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct CreateArgs { projectId: str, title: str, task: str, key: str, openPr: bool, dryRun: bool }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ApplyArgs { projectId: str, key: str, planId: str, observedDigest: str, confirmation: str = "" }
+
+priv fn options(ch: Channel, msg: Incoming) -> Options fails { std.json.Bad, Problem } {
+    let opts = Options { state: ch.state.clone(), project: ch.root.clone(), revision: ch.revision,
+        rpc: msg.op.clone(), dry: ch.dry }
+    let project = ""
+    if msg.op == "status" {
+        let a: StatusArgs = std.json.decode(msg.args)?
+        opts.command = "list"
+        opts.limit = a.limit
+        opts.cursor = std.num.parse_u64(a.cursor) ?? 10000001
+        if a.limit < 1 || a.limit > 100 || opts.cursor > 10000000 { fail wire_error("INVALID") }
+        project = if a.projectId.is_empty() { ch.project.clone() } else { a.projectId.clone() }
+    } else if msg.op == "work.inspect" || msg.op == "cleanup.plan" {
+        let a: WorkArgs = std.json.decode(msg.args)?
+        if !opaque(a.workId) { fail wire_error("INVALID") }
+        opts.plan = msg.op == "cleanup.plan"
+        opts.command = if opts.plan { "cleanup" } else { "status" }
+        opts.id = a.workId.clone()
+        project = a.projectId.clone()
+    } else if msg.op == "work.create" {
+        let a: CreateArgs = std.json.decode(msg.args)?
+        if ch.dry != a.dryRun || a.task.trim().is_empty() || a.task.len() > 16384 || a.task.contains("\0") ||
+            !opaque(a.key) || a.title.trim().is_empty() || a.title.len() > 512 || (a.openPr && a.title.contains("\0")) || std.json.encode(a).contains(ch.cap) { fail wire_error("INVALID") }
+        if a.openPr {
+            // Match a real request when checking an existing idempotency key.
+            a.dryRun = false
+            opts.automation = .Some(Automation { binding: digest("${digest(ch.host)}:${digest(ch.project)}"), env: ch.gh_env.clone(),
+                title: a.title.clone() })
+        }
+        opts.command = "create"
+        opts.task = a.task.clone()
+        opts.key = a.key.clone()
+        opts.payload = digest(std.json.encode(a))
+        project = a.projectId.clone()
+    } else if msg.op == "cleanup.apply" {
+        let a: ApplyArgs = std.json.decode(msg.args)?
+        let _ = std.enc.hex_decode_vec(a.observedDigest) catch { _ => fail wire_error("INVALID") }
+        if ch.dry { fail wire_error("UNAUTHORIZED") }
+        if !opaque(a.key) || !opaque(a.planId) || a.observedDigest.len() != 64 ||
+            a.confirmation.len() > 128 || std.json.encode(a).contains(ch.cap) { fail wire_error("INVALID") }
+        opts.command = "cleanup"
+        opts.confirm = a.planId.clone()
+        opts.loss = a.confirmation.clone()
+        opts.observed = a.observedDigest.clone()
+        opts.key = a.key.clone()
+        opts.payload = digest(std.json.encode(a))
+        project = a.projectId.clone()
+    } else if one_of(msg.op, "config.get host.rebind config.set enabled.set run issue.create issue.approve work.resume work.release work.list work.context work.decide") {
+        opts.automation = .Some(automation_args(ch, msg, mut opts)?)
+        return opts
+    } else { fail wire_error("UNSUPPORTED") }
+    if project != ch.project || (ch.mode != "work" && opts.command != "list" && opts.command != "status") {
+        fail wire_error("UNAUTHORIZED")
+    }
+    opts
+}
+
+priv fn wire_error(code: str) -> Problem {
+    Problem { code: 3, message: code.clone(), wire: code.clone() }
+}
+
+// Still under writer.lock. Discard any unfinished transaction before checking
+// the key so an uncommitted intent cannot masquerade as an external effect.
+priv fn local_failure(mut db: bsqlite.Database, opts: Options, code: str) -> Problem needs { std.sys.Fs } fails { bsqlite.Error } {
+    if opts.key.is_empty() || opts.dry || code == "CONFLICT" { return wire_error(code) }
+    if db.is_in_transaction() { let _ = db.exec("ROLLBACK")? }
+    let rows = db.query_params("SELECT key FROM rpc_receipts WHERE key=?", [value(opts.key)])?
+    if rows.is_empty() { return wire_error(code) }
+    wire_error("UNKNOWN_OUTCOME")
+}
+
+priv fn rejection(id: str, code: str, detail: str = "") -> str {
+    let message = if one_of(detail,"legacy_id deck_host_changed") { detail.clone() } else { code.clone() }
+    let retry = if code == "BUSY" { "true,\"retryAfterMs\":250" } else if code == "GITHUB_UNAVAILABLE" { "true" } else { "false" }
+    let outcome = if code == "UNKNOWN_OUTCOME" { "unknown" } else { "not_applied" }
+    "{\"v\":1,\"id\":${std.json.encode(id)},\"ok\":false,\"error\":{\"code\":\"$code\",\"message\":\"$message\",\"retryable\":$retry,\"outcome\":\"$outcome\"}}"
+}
+
+priv fn serve(mut ch: Channel, msg: Incoming, end: u64) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+    if msg.op == "hello" { fail invalid() }
+    ch.outer = 0
+    let opts = options(ch, msg) catch {
+        Problem { wire, message, .. } => return transmit(rejection(msg.id, wire, message), end)?,
+        _ => return transmit(rejection(msg.id, "INVALID"), end)?,
+    }
+    if opts.command == "cleanup" { opts.env = ch.gh_env.clone() }
+    // Reserve 250 ms to serialize and write. Carry the remaining duration
+    // onto the monotonic clock available in the process-only Git helpers.
+    if opts.command == "list" || opts.command == "status" || opts.command == "cleanup" || opts.automation is .Some(_) {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        opts.until = std.sync.wait_clock_ns() + left.saturating_sub(250_000_000)
+    }
+    let reading: Option<Sample> = if opts.command == "list" { .Some(measure(opts.state, opts.until)) } else { .None }
+    if !opts.key.is_empty() && !connected() { fail invalid() }
+    let result = try {
+        if opts.automation is .Some(a) && a.reconcile {
+            ch.outer = end
+            let answer = workflow(mut ch, opts, a)?
+            ch.outer = 0
+            answer
+        } else { run(opts, reading)? }
+    } catch {
+        Problem { code: 6, .. } => fail invalid(),
+        Problem { wire, message, .. } => return transmit(rejection(msg.id, wire, message), end)?,
+        std.sys.IoError { kind, .. } => {
+            let code = if kind is .WouldBlock { "BUSY" } else { "STORAGE" }
+            return transmit(rejection(msg.id, code), end)?
+        },
+        _ => return transmit(rejection(msg.id, "STORAGE"), end)?,
+    }
+    if result.contains(ch.cap) { fail invalid() }
+    transmit(reply(msg.id, result), end)?
+}
+
+priv fn mutation_result(item: Work, operation: str) -> str {
+    let id = std.json.encode(item.id)
+    let branch = std.json.encode(item.branch)
+    if operation == "cleanup.apply" {
+        return "{\"removed\":[$id],\"retained\":[$branch],\"warnings\":[]}"
+    }
+    "{\"workId\":$id,\"state\":${std.json.encode(item.phase)},\"branch\":$branch,\"path\":${std.json.encode(item.path)}}"
+}
+
+priv fn plan_result(plan: Plan, fingerprint: str) -> str {
+    "{\"planId\":\"${plan.id}\",\"expiresAt\":${plan.expires_ns/1000000},\"observedDigest\":\"$fingerprint\",\"actions\":[\"remove\"],\"risks\":[${std.json.encode(plan)}]}"
+}
+
+priv fn begin_receipt(mut db: bsqlite.Database, opts: Options, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if opts.key.is_empty() { return }
+    let _ = db.exec_params("INSERT INTO rpc_receipts(key,payload,work_id,operation) VALUES(?,?,?,?)",
+        [value(opts.key), value(opts.payload), value(id), value(opts.rpc)])?
+}
+
+priv fn finish_receipt(mut db: bsqlite.Database, item: Work, op: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE rpc_receipts SET result=? WHERE work_id=? AND operation=? AND result=''",
+        [value(mutation_result(item, op)), value(item.id), value(op)])?
+}
+
+priv fn replay_receipt(mut db: bsqlite.Database, opts: Options) -> str needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let rows = db.query_params("SELECT payload,result,operation FROM rpc_receipts WHERE key=?", [value(opts.key)])?
+    if rows.len() == 1 {
+        let row = rows.rows[0].vals
+        if field(row[0])? != opts.payload || field(row[2])? != opts.rpc { fail wire_error("CONFLICT") }
+        let result = field(row[1])?
+        if result.is_empty() || result == "unknown" { fail wire_error("UNKNOWN_OUTCOME") }
+        return result
+    }
+    ""
+}
+
+priv fn serve_local(mut db: bsqlite.Database, opts: Options, common: str, observe: bool, sample: Option<Sample>) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let statuses: Vec<Status> = []
+    let chosen: Option<Work> = .None
+    let count: u64 = 0
+    let items = load_items(mut db)?
+    // Preserve progress for the first item. Stop optional work with one
+    // second left, including the response reserve.
+    let extra = opts.until.saturating_sub(750_000_000)
+    for saved in items {
+        if saved.common != common { continue }
+        let item = saved.clone()
+        if !observe { recover(mut db, mut item)? }
+        if item.id == opts.id || (!opts.confirm.is_empty() && item.plan == opts.confirm) { chosen = .Some(item.clone()) }
+        if opts.command == "list" && item.phase != "cleaned" {
+            if count >= opts.cursor && statuses.len() < opts.limit &&
+                (statuses.is_empty() || std.sync.wait_clock_ns() < extra) {
+                statuses.push(recorded_status(mut db,item,opts.until) ?? summary(item, "unreadable"))
+            }
+            count += 1
+        }
+    }
+    if !opts.key.is_empty() && !observe {
+        let replay = replay_receipt(mut db, opts)?
+        if !replay.is_empty() { return replay }
+    }
+    if opts.command == "list" {
+        let .Some(resources) = sample else { fail invalid() }
+        let total = count
+        if scalar(db.query("PRAGMA user_version")?) >= 6 {
+            let page = Map.new<str,u64>()
+            for index in 0..statuses.len() { page.insert(statuses[index].id.clone(),index) }
+            let tasks = db.query_params("SELECT w.id,w.state,t.id IS NULL FROM work_items w JOIN issues i ON i.work_id=w.id LEFT JOIN worktrees t ON t.id=w.id WHERE w.project_id=? AND i.issue IS NULL AND w.state!='cleaned' ORDER BY w.rowid",[value(digest(common))])?
+            for row in tasks.rows {
+                let id = field(row.vals[0])?
+                let state = field(row.vals[1])?
+                if integer(row.vals[2])? == 1 {
+                    if total >= opts.cursor && statuses.len() < opts.limit && total == opts.cursor + statuses.len() {
+                        statuses.push(Status { id: id.clone(), path: "", target: "", branch: "deck/task-$id", state })
+                    }
+                    total += 1
+                } else if page.remove(id) is .Some(index) {
+                    statuses[index].state = state.clone()
+                }
+            }
+        }
+        let i = opts.cursor + statuses.len()
+        let next = if i < total { ",\"nextCursor\":\"$i\"" } else { "" }
+        return "{\"health\":\"ok\",\"revision\":${opts.revision},\"counts\":{\"worktrees\":$count},\"resources\":${std.json.encode(resources)},\"items\":${std.json.encode(statuses)}$next}"
+    }
+    if opts.command == "create" {
+        let rules = project_rules(opts, common)?
+        let raw = create(mut db, opts, common, rules, branch_of(registrations(common)?[0]))?
+        let item: Work = std.json.decode(raw) catch { _ => fail wire_error("UNKNOWN_OUTCOME") }
+        return mutation_result(item, opts.rpc)
+    }
+    let .Some(item) = chosen else { fail wire_error("NOT_FOUND") }
+    if opts.command == "status" {
+        let requested = recorded_status(mut db,item,opts.until) ?? summary(item, "unreadable")
+        statuses.push(requested.clone())
+        let partial = for other in items {
+            if other.common != common || other.id == item.id || other.phase == "cleaned" { continue }
+            if std.sync.wait_clock_ns() >= extra { break true }
+            statuses.push(recorded_status(mut db,other,opts.until) ?? summary(other, "unreadable"))
+        } else { false }
+        let report = overlaps(statuses, opts.until)
+        let matches: Vec<Overlap> = []
+        for entry in report.overlaps { if entry.ids.contains(item.id) { matches.push(entry.clone()) } }
+        let reason = if partial || !report.unavailable.is_empty() {
+            ",\"reason\":\"Overlaps incomplete. Some worktrees could not be checked.\""
+        } else { "" }
+        let session = ""
+        let hold = ""
+        if scalar(db.query("PRAGMA user_version")?) >= 5 {
+            let held = db.query_params("SELECT a.operation_key,w.reason,c.revision FROM work_items w JOIN attempts a ON a.work_id=w.id JOIN automation c ON c.project=w.project_id WHERE w.id=? AND w.state='attention' AND w.reason IN ('operation_unknown','deck_host_changed') AND a.kind IN ('session.create','session.send') AND a.outcome='unknown'", [value(item.id)])?
+            if !held.is_empty() {
+                let row = held.rows[0].vals
+                hold.push(",\"heldRequest\":{\"operationKey\":${std.json.encode(field(row[0])?)},\"reason\":${std.json.encode(field(row[1])?)},\"revision\":${integer(row[2])?}}")
+            }
+            if reason.is_empty() {
+                let deferred = db.query_params("SELECT w.reason FROM workflow f JOIN work_items w ON w.id=f.work_id WHERE w.id=? AND (f.deferrals>0 OR f.git_reads>0 OR w.state='attention')", [value(item.id)])?
+                if !deferred.is_empty() {
+                    reason = ",\"reason\":"
+                    reason.push(std.json.encode(field(deferred.rows[0].vals[0])?))
+                }
+            }
+            let rows = db.query_params("SELECT a.receipt,f.command,w.state,f.stopped FROM workflow f JOIN work_items w ON w.id=f.work_id JOIN attempts a ON a.work_id=f.work_id AND a.kind='session.create' AND a.outcome='confirmed' WHERE w.id=?", [value(item.id)])?
+            if !rows.is_empty() {
+                let row = rows.rows[0].vals
+                let receipt: SessionReceipt = std.json.decode(field(row[0])?) catch { _ => fail wire_error("STORAGE") }
+                requested.session = .Some(receipt.sessionId.clone())
+                let command = field(row[1])?
+                let last = if command.is_empty() { "null" } else { std.json.encode(command) }
+                let stopped = integer(row[3])? == 1 && db.query_params("SELECT work_id FROM attempts WHERE work_id=? AND kind='session.send' AND outcome='unknown'", [value(item.id)])?.is_empty()
+                session = ",\"session\":{\"sessionId\":${std.json.encode(receipt.sessionId)},\"contractRevision\":${receipt.contractRevision},\"commandId\":$last,\"state\":${std.json.encode(field(row[2])?)},\"stopped\":$stopped}"
+            }
+        }
+        session.push(inspection(mut db,item.id)?)
+        return "{\"worktree\":${std.json.encode(requested)},\"overlaps\":${std.json.encode(matches)}$session$hold$reason}"
+    }
+    if !opts.plan && opts.observed != item.observed { fail refused("UNSAFE") }
+    let result = cleanup(mut db, item, opts)?
+    if opts.plan { return result }
+    mutation_result(item, opts.rpc)
+}

@@ -1,0 +1,76 @@
+namespace deck_forge
+
+priv fn probe_scan(state: str, mode: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { Problem, bsqlite.Error, std.sys.IoError } {
+    if mode == "settle" || mode == "fail" || mode == "detach" || mode == "settled" || mode == "resume" || mode == "release" {
+        let db = bsqlite.Database.open_rw("$state/forge.db")?
+        defer bsqlite.Database.close(move db)
+        prepare(mut db, false)?
+        let _ = db.exec("BEGIN")?
+        let path: Vec<Stage> = [.WorkspaceReady, .SessionReady, .Working, .Publishing, .Monitoring, .Ready]
+        if mode == "fail" {
+            advance(mut db, "a2", .Attention, "failure")?
+            advance(mut db, "b", .Detached, "")?
+        } else if mode == "detach" {
+            for step in path {
+                advance(mut db, "a2", step, "")?
+                if step == .Working { break }
+            }
+            advance(mut db, "a2", .Detached, "")?
+        } else if mode == "settled" {
+            settle(mut db, "a2")?
+        } else if mode == "resume" {
+            advance(mut db, "a2", .Preparing, "", true)?
+        } else if mode == "release" {
+            advance(mut db, "a3", .Detached, "")?
+        } else { for step in path { advance(mut db, "a2", step, "")? } }
+        let _ = db.exec("COMMIT")?
+        return 0
+    }
+    let sample = Sample { taken: std.sys.Clock.wall().ns, busy: 80, memory: Space { total: 10000000, available: 2097152 }, disk: Space { total: 104857600, available: 10485760 } }
+    if mode == "cpu" { sample.busy = 81 }
+    if mode == "unknown" { sample.busy = -1 }
+    if mode == "memory" { sample.memory.available -= 1 }
+    if mode == "disk" { sample.disk.available -= 1 }
+    if mode == "failed-memory" { sample.memory = Space {} }
+    if mode == "failed-disk" { sample.disk = Space {} }
+    if mode == "stale" { sample.taken -= 31000000000 }
+    if mode == "automatic" {
+        let root = std.sys.Fs.read_text("$state/project") ?? ""
+        let request = Request { id: "abc1234567", project: digest(common_dir(root)?), source: "1" }
+        let ids = scan(state, [request.clone()], .Some(sample))?
+        for id in ids {
+            let _ = run(Options { command: "create", state: state.clone(), project: root.clone(), task: "automatic", id: id.clone() }, .Some(sample))?
+        }
+        return 0
+    }
+    let batch: Vec<Request> = [
+        Request { id: "c", project: "c", source: "1", dependencies: ["a2"] },
+        Request { id: "a1", project: "a", source: "1" },
+        Request { id: "a2", project: "a", source: "2", priority: 1 },
+        Request { id: "a3", project: "a", source: "3", priority: 1 },
+        Request { id: "b", project: "b", source: "1" },
+        Request { id: "duplicate", project: "a", source: "1" }
+    ]
+    if mode == "live" {
+        let _ = scan(state, batch)?
+    } else {
+        std.sys.Stdio.write_out(std.json.encode(scan(state, batch, .Some(sample))?))?
+    }
+    0
+}
+
+priv fn probe_pairs(state: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem, bsqlite.Error } {
+    let db = bsqlite.Database.open_rw("$state/forge.db")?
+    defer bsqlite.Database.close(move db)
+    prepare(mut db, false)?
+    let _ = db.exec("BEGIN; INSERT INTO projects(id) VALUES('pairs')")?
+    for old in stages() {
+        for next in stages() {
+            let id = "${stage_name(old)}-${stage_name(next)}"
+            let _ = db.exec("INSERT INTO work_items(id,project_id,source_key,state,previous) VALUES('$id','pairs','$id','${stage_name(old)}','working')")?
+            let _ = advance(mut db, id, next, "", true) catch { Problem { .. } => (), _ => ? }
+        }
+    }
+    let _ = db.exec("COMMIT")?
+    0
+}

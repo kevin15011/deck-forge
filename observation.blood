@@ -1,0 +1,127 @@
+namespace deck_forge
+
+// Nullable policy fields must be present even when their value is null.
+@derive(std.Json)
+priv struct App { id: str, databaseId: Option<i64> }
+@derive(std.Json)
+priv struct Requirement { context: str, app: Option<App> = .None, integrationId: Option<i64> = .None }
+@derive(std.Json)
+priv struct Protection {
+    requiresStatusChecks: bool, requiresStrictStatusChecks: bool,
+    requiredStatusChecks: Option<Vec<Requirement>>, requiredStatusCheckContexts: Option<Vec<str>>
+}
+@derive(std.Json)
+priv struct UpdatePolicy { requiredStatusCheckContexts: Option<Vec<str>> }
+@derive(std.Json)
+priv struct PolicyRef {
+    id: str, target: ObjectId, branchProtectionRule: Option<Protection>, refUpdateRule: Option<UpdatePolicy>
+}
+@derive(std.Json)
+priv struct TestedCommit { oid: str, statusCheckRollup: Option<Entity> }
+@derive(std.Json)
+priv struct PrSnapshot {
+    id: str, number: i64, state: str, merged: bool, isDraft: bool, updatedAt: str,
+    headRepository: Entity, baseRepository: Entity, headRefName: str, baseRefName: str,
+    headRefOid: str, baseRefOid: str, mergeable: str, mergeStateStatus: str,
+    reviewDecision: Option<str>, potentialMergeCommit: Option<TestedCommit>
+}
+@derive(std.Json)
+priv struct EvidenceRepo { id: str, ref: PolicyRef, pullRequest: PrSnapshot, head: TestedCommit }
+@derive(std.Json)
+priv struct GraphResult { @std.Json(raw: true) data: str, @std.Json(raw: true) errors: str = "" }
+@derive(std.Json)
+priv struct GraphSnapshot { repository: EvidenceRepo }
+@derive(std.Json)
+priv struct EvidencePage { totalCount: u64, pageInfo: Page, nodes: Vec<Record> }
+@derive(std.Json)
+priv struct PageNode { id: str, page: EvidencePage }
+@derive(std.Json)
+priv struct GraphPage { node: PageNode, repository: Entity }
+@derive(std.Json)
+priv struct Parameters { requiredStatusChecks: Option<Vec<Requirement>>, strictRequiredStatusChecksPolicy: Option<bool> }
+@derive(std.Json)
+priv struct Suite { app: Option<App>, commit: ObjectId }
+@derive(std.Json)
+priv struct Record {
+    id: str = "", kind: str = "", parameters: Option<Parameters> = .None,
+    context: str = "", status: str = "", conclusion: Option<str> = .None, state: str = "",
+    checkSuite: Option<Suite> = .None, isRequired: Option<bool> = .None,
+    title: Option<str> = .None, summary: Option<str> = .None, text: Option<str> = .None, message: str = "", annotationLevel: str = "",
+    author: Option<Entity> = .None, commit: Option<ObjectId> = .None, body: Option<str> = .None,
+    submittedAt: Option<str> = .None, updatedAt: str = "", createdAt: str = "",
+    completedAt: Option<str> = .None, startedAt: Option<str> = .None,
+    isResolved: Option<bool> = .None, isOutdated: Option<bool> = .None, path: str = "",
+    line: Option<i64> = .None, pullRequestReview: Option<Entity> = .None
+}
+
+@derive(Copy)
+priv struct Poll { until: u64, calls: u64 = 0, size: u64 = 0 }
+
+priv fn evidence_read(flow: Flow, mut obs: Poll, query: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    if obs.calls >= 30 { fail incomplete() }
+    obs.calls += 1
+    let source = graph_source(flow.config,a.env,obs.until,query,args)?
+    obs.size += source.len()
+    if obs.size > 16777216 { fail incomplete() }
+    let result: GraphResult = std.json.decode(source) catch { _ => fail incomplete() }
+    if !result.errors.is_empty() { fail incomplete() }
+    result.data.clone()
+}
+
+priv fn read_snapshot(flow: Flow, mut obs: Poll, d: Delivery) -> EvidenceRepo needs { std.sys.Process } fails { Problem } {
+    let query = "query ForgeEvidence($$owner:String!,$$name:String!,$$target:String!,$$number:Int!,$$oid:GitObjectID!){repository(owner:$$owner,name:$$name){id ref(qualifiedName:$$target){id target{oid} branchProtectionRule{requiresStatusChecks requiresStrictStatusChecks requiredStatusCheckContexts requiredStatusChecks{context app{id databaseId}}} refUpdateRule{requiredStatusCheckContexts}} head:object(oid:$$oid){... on Commit{oid statusCheckRollup{id}}} pullRequest(number:$$number){id number state merged isDraft headRepository{id} baseRepository{id} headRefName baseRefName headRefOid baseRefOid mergeable mergeStateStatus reviewDecision updatedAt potentialMergeCommit{oid statusCheckRollup{id}}}}}"
+    let raw = evidence_read(flow,mut obs,query,["-f","target=refs/heads/${flow.config.target}","-F","number=${d.number}","-f","oid=${d.published}"])?
+    let repo = std.json.Cursor.new(raw).field("repository") catch { _ => fail incomplete() }
+    let policy = repo.field("ref") catch { _ => fail incomplete() }
+    let _ = policy.field("branchProtectionRule") catch { _ => fail incomplete() }
+    let _ = policy.field("refUpdateRule") catch { _ => fail incomplete() }
+    let pr = repo.field("pullRequest") catch { _ => fail incomplete() }
+    let _ = pr.field("reviewDecision") catch { _ => fail incomplete() }
+    let merge = pr.field("potentialMergeCommit") catch { _ => fail incomplete() }
+    let head = repo.field("head") catch { _ => fail incomplete() }
+    let _ = head.field("statusCheckRollup") catch { _ => fail incomplete() }
+    let data: GraphSnapshot = std.json.decode(raw) catch { _ => fail incomplete() }
+    let r = data.repository
+    if r.pullRequest.potentialMergeCommit is .Some(_) {
+        let _ = merge.field("statusCheckRollup") catch { _ => fail incomplete() }
+    }
+    let p = r.pullRequest
+    if r.id != flow.config.repositoryId || p.id != d.pr || p.number != d.number || p.state != "OPEN" || p.merged ||
+        p.baseRepository.id != r.id || p.headRepository.id != r.id || p.headRefOid != d.published ||
+        p.baseRefName != d.pr_target || !oid(p.baseRefOid) || r.ref.target.oid != d.target ||
+        r.head.oid != d.published || p.updatedAt.is_empty() { fail incomplete() }
+    r.clone()
+}
+
+// All connections, including thread comments and failure annotations, share
+// cursor, cardinality and aggregate budgets. Annotations have no node ID.
+priv struct Connection { owner: str, name: str, fields: str, pr: str = "" }
+priv fn records(flow: Flow, mut obs: Poll, id: str, connection: Connection) -> Vec<Record> needs { std.sys.Process } fails { Problem } {
+    let owner = connection.owner
+    let field_name = connection.name
+    let fields = connection.fields
+    let pr = connection.pr
+    let variable = if pr.is_empty() { "" } else { ",$$pr:ID!" }
+    let query = "query ForgePage($$owner:String!,$$name:String!,$$id:ID!,$$after:String$variable){repository(owner:$$owner,name:$$name){id} node(id:$$id){id ... on $owner {page:${field_name}(first:100,after:$$after){totalCount pageInfo{hasNextPage endCursor} nodes{$fields}}}}}"
+    let pages = Pages { seen: Set.new<str>() }
+    let ids = Set.new<str>()
+    let result: Vec<Record> = []
+    require_node(id)?
+    loop {
+        let args: Vec<str> = ["-f","id=$id"]
+        if !pr.is_empty() { args.push("-f"); args.push("pr=$pr") }
+        if !pages.cursor.is_empty() { args.push("-f"); args.push("after=${pages.cursor}") }
+        let raw = evidence_read(flow,mut obs,query,args)?
+        let data: GraphPage = std.json.decode(raw) catch { _ => fail incomplete() }
+        let page = data.node.page
+        if data.repository.id != flow.config.repositoryId || data.node.id != id || page.totalCount > 1000 { fail incomplete() }
+        for node in page.nodes {
+            // A linter can repeat the same annotation on several lines.
+            if field_name != "annotations" && (!opaque(node.id) || !ids.insert(node.id.clone())) { fail incomplete() }
+            result.push(node.clone())
+        }
+        if !next_page(mut pages,page.pageInfo,page.totalCount,result.len(),page.nodes.len())? { break }
+    }
+    result
+}

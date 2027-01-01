@@ -1,0 +1,206 @@
+namespace deck_forge
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct WorkList { projectId: str, view: str, cursor: str = "0", limit: u64 = 50 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct DecisionArgs {
+    projectId: str, workId: str, decisionId: str, action: str, summary: str,
+    instructions: Vec<str>, acceptance: Vec<str>, priority: i64,
+    dependencies: Vec<str>, likelyPaths: Vec<str>, evidenceIds: Vec<str>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ReasonArgs { projectId: str, workId: str, decisionId: str, action: str, reason: str }
+
+priv fn parse_decision(raw: str) -> DecisionArgs fails { Problem, std.json.Bad } {
+    if raw.len() > 24576 { fail wire_error("INVALID") }
+    let reason: Option<ReasonArgs> = try { .Some(std.json.decode(raw)?) } catch { std.json.Bad { .. } => .None }
+    if reason is .Some(r) {
+        if !one_of(r.action,"wait ask_user no_fix") || !opaque(r.decisionId) || r.reason.trim().is_empty() || r.reason.len() > 1024 { fail wire_error("INVALID") }
+        return DecisionArgs { projectId: r.projectId.clone(), workId: r.workId.clone(), decisionId: r.decisionId.clone(),
+            action: r.action.clone(), summary: r.reason.clone(), instructions: [], acceptance: [], priority: 0, dependencies: [], likelyPaths: [], evidenceIds: [] }
+    }
+    let args: DecisionArgs = std.json.decode(raw)?
+    if !one_of(args.action,"start fix") || !opaque(args.decisionId) { fail wire_error("INVALID") }
+    args
+}
+
+// Keep the id across observations of the same evidence, including unrelated check changes.
+priv fn offer(mut db: bsqlite.Database, work: str, kind: str, revision: i64, fingerprint: str, source: str, title: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO pending(work_id,id,kind,revision,fingerprint,source,title) VALUES(?,lower(hex(randomblob(16))),?,?,?,?,?) ON CONFLICT(work_id) DO UPDATE SET id=excluded.id,kind=excluded.kind,revision=excluded.revision,fingerprint=excluded.fingerprint,source=excluded.source,title=CASE WHEN excluded.kind='feedback' THEN pending.title ELSE excluded.title END WHERE pending.kind!=excluded.kind OR pending.revision!=excluded.revision OR pending.fingerprint!=excluded.fingerprint",
+        [value(work),value(kind),.Int(revision),value(fingerprint),value(source),value(title)])?
+}
+
+priv fn offer_initial(flow: Flow, job: Job, text: str, cap: str) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let cleaned: Option<str> = try { .Some(safe_source(job,text)?) } catch { Problem { .. } => .None }
+    let safe = cleaned ?? ""
+    std.sys.Fs.with_lock(flow.lock,.ExclusiveNonBlocking,|| -> () {
+        let db = bsqlite.Database.open_rw(flow.path)?
+        defer bsqlite.Database.close(move db)
+        authorize(mut db,flow,job)?
+        let _ = db.exec("BEGIN")?
+        if safe.is_empty() || secret(safe) || safe.contains(cap) {
+            advance(mut db,job.id,.Attention,"unsafe_source")?
+        } else {
+            let title: SourceTitle = std.json.decode(safe) catch { _ => fail wire_error("STORAGE") }
+            let fingerprint = digest(text)
+            offer(mut db,job.id,"initial",flow.revision,fingerprint,safe,title.title)?
+            let _ = db.exec_params("UPDATE workflow SET failures=CASE WHEN fingerprint=? THEN failures ELSE 0 END,fingerprint=?,due=? WHERE work_id=?",
+                [value(fingerprint),value(fingerprint),.Int(std.sys.Clock.wall().ns+60_000_000_000),value(job.id)])?
+        }
+        let _ = db.exec("COMMIT")?
+    })?
+}
+
+@derive(std.Json)
+priv struct SourceTitle { title: str }
+@derive(std.Json)
+priv struct WorkEntry {
+    workId: str, state: str, number: Option<i64>, title: str, decisionId: str, decisionKind: str,
+    reason: str, sessionId: str, prUrl: str
+}
+
+priv fn empty_work() -> str {
+    let fingerprint = digest("")
+    "{\"items\":[],\"fingerprint\":\"$fingerprint\"}"
+}
+
+priv fn project_work(mut db: bsqlite.Database, opts: Options, project: str, current: Snapshot, view: str) -> str needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let join = "FROM work_items w JOIN issues i ON i.work_id=w.id JOIN workflow f ON f.work_id=w.id LEFT JOIN delivery d ON d.work_id=w.id LEFT JOIN pending t ON t.work_id=w.id LEFT JOIN pending p ON p.work_id=w.id AND p.revision=i.revision AND p.revision=? AND i.config=? AND (CASE WHEN i.manual IS NULL THEN ? ELSE ? END)=1 AND ((p.kind='initial' AND w.state='queued' AND f.plan='') OR (p.kind='feedback' AND w.state='monitoring' AND d.findings!=''))"
+    let enabled: i64 = if current.enabled && current.policy == opts.revision { 1 } else { 0 }
+    let manual: i64 = if current.manual && current.policy == opts.revision { 1 } else { 0 }
+    let params: Vec<bsqlite.OwnedVal> = [.Int(current.revision),value(current.config),.Int(enabled),.Int(manual),value(project)]
+    let context = opts.rpc == "work.context"
+    let filter = if context { " AND w.id=?" } else if view == "pending" { " AND p.id IS NOT NULL" } else { "" }
+    let page = params.clone()
+    if context { page.push(value(opts.id)) }
+    let limit = opts.limit+1
+    let source = if context { "CASE WHEN p.kind='feedback' THEN d.findings ELSE coalesce(p.source,'') END" } else { "''" }
+    let rows = db.query_params("SELECT w.id,w.state,i.number,coalesce(substr(t.title,1,512),''),coalesce(p.id,''),coalesce(p.kind,''),w.reason,coalesce(s.receipt,''),coalesce(d.pr_number,0),i.config,$source,d.corrections,i.manual IS NULL $join LEFT JOIN attempts s ON s.operation_key='session:'||w.id WHERE w.project_id=?$filter ORDER BY w.rowid LIMIT $limit OFFSET ${opts.cursor}",page)?
+    let items: Vec<WorkEntry> = []
+    for row in rows.rows {
+        if items.len() == opts.limit && !context { break }
+        let v = row.vals
+        let session: Option<SessionReceipt> = try { .Some(std.json.decode(field(v[7])?)?) } catch { std.json.Bad { .. } => .None, _ => ? }
+        let url = ""
+        if v[8] is .Int(n) && n > 0 {
+            let c: Config = std.json.decode(field(v[9])?) catch { _ => fail wire_error("STORAGE") }
+            url = "https://github.com/${c.owner}/${c.repository}/pull/$n"
+        }
+        let item = WorkEntry { workId: field(v[0])?, state: field(v[1])?, number: if v[2] is .Int(n) { .Some(n) } else { .None },
+            title: field(v[3])?, decisionId: field(v[4])?, decisionKind: field(v[5])?, reason: field(v[6])?,
+            sessionId: if session is .Some(s) { s.sessionId.clone() } else { "" }, prUrl: url }
+        if context {
+            if item.decisionId.is_empty() { fail wire_error("STALE") }
+            let known: Vec<KnownWork> = []
+            for other in db.query_params("SELECT w.id,i.number FROM work_items w JOIN issues i ON i.work_id=w.id WHERE w.project_id=? AND w.id!=? AND w.state NOT IN ('closed','merged','excluded','detached','cleaned') ORDER BY w.rowid DESC LIMIT 32",[value(project),value(opts.id)])?.rows {
+                known.push(KnownWork { workId: field(other.vals[0])?, number: if other.vals[1] is .Int(n) { .Some(n) } else { .None } })
+            }
+            let key = if item.decisionKind == "feedback" { "untrustedFeedback" } else if integer(v[12])? == 1 { "untrustedIssue" } else { "untrustedTask" }
+            let count = if v[11] is .Int(n) { n } else { 0 }
+            return "{\"item\":${std.json.encode(item)},\"knownWork\":${std.json.encode(known)},\"limits\":{\"decisionBytes\":24576,\"corrections\":3,\"used\":$count},\"$key\":${field(v[10])?}}"
+        }
+        items.push(move item)
+    }
+    if context { fail wire_error("NOT_FOUND") }
+    let ids = db.query_params("SELECT coalesce(group_concat(id,''),'') FROM (SELECT p.id $join WHERE w.project_id=? AND p.id IS NOT NULL ORDER BY p.id)",params)?
+    let fingerprint = digest(field(ids.rows[0].vals[0])?)
+    let next = if rows.len() > opts.limit { ",\"nextCursor\":\"${opts.cursor+opts.limit}\"" } else { "" }
+    "{\"items\":${std.json.encode(items)},\"fingerprint\":\"$fingerprint\"$next}"
+}
+
+// Serialize against the short ledger commits. Reconciliation rechecks every
+// accepted plan and correction before it can authorize an external effect.
+priv fn work_request(opts: Options, a: Automation, project: str, binding: str, common: str) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let path = "${opts.state}/forge.db"
+    if opts.rpc != "work.decide" {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN")?
+        let current = automation_snapshot(mut db,opts,project,binding)?
+        if scalar(db.query("PRAGMA user_version")?) < 7 {
+            if current.config == "null" && opts.rpc == "work.list" { return empty_work() }
+            fail wire_error("STALE")
+        }
+        return project_work(mut db,opts,project,current,a.view)?
+    }
+    let args: DecisionArgs = std.json.decode(a.decision) catch { _ => fail wire_error("INVALID") }
+    let lock = "${opts.state}/writer.lock"
+    std.sys.Fs.with_lock(lock,.Exclusive,|| -> str {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        prepare(mut db,false)?
+        let _ = db.exec("BEGIN")?
+        let current = automation_snapshot(mut db,opts,project,binding)?
+        let saved = db.query_params("SELECT payload,receipt FROM decisions WHERE id=?",[value(args.decisionId)])?
+        if !saved.is_empty() {
+            if field(saved.rows[0].vals[0])? != opts.payload { fail wire_error("CONFLICT") }
+            return field(saved.rows[0].vals[1])?
+        }
+        if current.policy != opts.revision { fail wire_error("STALE") }
+        let config: Config = std.json.decode(current.config) catch { _ => fail wire_error("DISABLED") }
+        let flow = Flow { path: path.clone(), lock: lock.clone(), project: project.clone(), common: common.clone(), binding: a.binding.clone(),
+            binding_full: binding.clone(), revision: current.revision, scanning: current.enabled, manual: current.manual, opts: opts.clone(), config }
+        // Never wait behind an observation while holding writer.lock. A driver
+        // with a stale in-memory snapshot could otherwise undo wait or no_fix.
+        std.sys.Fs.with_lock("${opts.state}/reconcile-$project.lock",.ExclusiveNonBlocking,|| -> str {
+            consume(mut db,flow,args)?
+        })?
+    })?
+}
+
+priv fn consume(mut db: bsqlite.Database, flow: Flow, args: DecisionArgs) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let opts = flow.opts.clone()
+    for job in read_jobs(mut db,flow,opts.id)? {
+        if (job.manual.is_empty() && !flow.scanning) || (!job.manual.is_empty() && !flow.manual) { fail wire_error("DISABLED") }
+        authorize(mut db,flow,job)?
+        let row = db.query_params("SELECT kind,fingerprint FROM pending WHERE work_id=? AND id=? AND revision=?",[value(job.id),value(args.decisionId),.Int(flow.revision)])?
+        if row.is_empty() || !job.uncertain.is_empty() { fail wire_error("STALE") }
+        let feedback = field(row.rows[0].vals[0])? == "feedback"
+        let fingerprint = field(row.rows[0].vals[1])?
+        let d = delivery(mut db,job.id)?
+        if feedback {
+            if job.state != "monitoring" || d.findings.is_empty() || fingerprint != d.summary.feedback { fail wire_error("STALE") }
+        } else if job.state != "queued" || !job.plan.is_empty() || fingerprint != job.fingerprint { fail wire_error("STALE") }
+        let raw = std.json.encode(Proposal { decision: args.action.clone(), summary: args.summary.clone(), instructions: args.instructions.clone(),
+            acceptance: args.acceptance.clone(), priority: args.priority, dependencies: args.dependencies.clone(), likelyPaths: args.likelyPaths.clone(),
+            evidenceIds: args.evidenceIds.clone(), needsUser: false, reason: "" })
+        let data: Feedback = if feedback { std.json.decode(d.findings) catch { _ => fail wire_error("STORAGE") } }
+            else { Feedback { pr: "", head: "", target: "" } }
+        let p = try {
+            if feedback { validate_feedback(mut db,job,data,raw)? } else { proposal(mut db,job,raw)? }
+        } catch { Problem { .. } => fail wire_error("INVALID"), _ => ? }
+        if args.action == "ask_user" {
+            advance(mut db,job.id,.Attention,args.summary)?
+        } else if feedback {
+            d.next = "monitoring"
+            d.summary.detail = "feedback_wait"
+            d.proposal = raw.clone()
+            if args.action == "fix" {
+                queue_correction(mut d,data,p)
+            } else if args.action == "no_fix" {
+                if d.summary.truncated || d.summary.failed > 0 { fail wire_error("INVALID") }
+                d.summary.detail = "verify_evidence"
+            }
+            d.findings = ""
+            save_evidence(mut db,flow,job,d,"evaluated",std.sys.Clock.wall().ns)?
+            apply_observation(mut db,job,d,std.sys.Clock.wall().ns)?
+        } else if args.action == "wait" {
+            postpone(mut db,job,true,args.summary)?
+        } else {
+            clear_deferral(mut db,job.id)?
+            let _ = db.exec_params("UPDATE workflow SET plan=?,failures=0,due=0 WHERE work_id=?", [value(raw),value(job.id)])?
+            let _ = db.exec_params("UPDATE queue SET priority=?,dependencies=? WHERE work_id=?", [.Int(p.priority),value(std.json.encode(p.dependencies)),value(job.id)])?
+        }
+        let receipt = "{\"workId\":\"${job.id}\",\"decisionId\":\"${args.decisionId}\",\"action\":\"${args.action}\"}"
+        let _ = db.exec_params("UPDATE pending SET kind='',source='' WHERE work_id=?",[value(job.id)])?
+        let _ = db.exec_params("INSERT INTO decisions VALUES(?,?,?,?)",[value(args.decisionId),value(job.id),value(opts.payload),value(receipt)])?
+        let _ = db.exec("COMMIT")?
+        return receipt
+    }
+    fail wire_error("STALE")
+}

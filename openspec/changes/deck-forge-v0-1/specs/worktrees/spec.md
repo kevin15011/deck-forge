@@ -35,12 +35,22 @@ Forge SHALL report paths changed by more than one active worktree, covering comm
 - **THEN** overlaps among the others are reported and the unreadable one is listed with its state
 
 ### Requirement: Approved ignored files (WT-03)
-Forge SHALL copy only explicitly approved, ordinary, Git-ignored files, and SHALL NOT follow links, overwrite files or print their contents.
+Forge SHALL copy only ordinary Git-ignored files that the user explicitly approved in the local project settings, and SHALL NOT follow links, overwrite files or print their contents. Repository files SHALL NOT be able to grant approval. Unattended work SHALL need a separate consent.
 
-#### Scenario: Symlink escape
-- **GIVEN** one approved ignored file and one approved path that is a symlink leaving the project
-- **WHEN** the worktree is prepared
-- **THEN** the ordinary file is copied with mode 0600 and the symlink is rejected
+#### Scenario: Approved file
+- **GIVEN** an approved file that both checkouts ignore
+- **WHEN** a task is created
+- **THEN** the file is copied with mode 0600 and Git does not list it as untracked
+
+#### Scenario: One invalid approval
+- **GIVEN** a list where any path is missing, a link, tracked, outside the project or not verifiably ignored in both checkouts
+- **WHEN** a task is created
+- **THEN** the whole request is refused before any branch or worktree is created
+
+#### Scenario: Interrupted copy
+- **GIVEN** a worktree whose copying did not finish
+- **WHEN** Forge runs again
+- **THEN** it reports the worktree as incomplete, does not resume copying and lets the user clear it through cleanup
 
 ### Requirement: Safe cleanup (WT-04)
 Forge SHALL remove a worktree only from an unexpired plan whose observed state still matches. Losing uncommitted, untracked or unmerged work SHALL require a separate explicit confirmation that names what will be lost. Forge SHALL keep the branch after cleanup.

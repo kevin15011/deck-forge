@@ -1,0 +1,73 @@
+namespace deck_forge
+
+@derive(std.Json)
+priv struct PullStatus { id: str, number: i64, url: str, state: str, headOid: str, target: str, targetOid: str, observedAt: i64,
+    evidenceState: str, pendingChecks: i64, failedChecks: i64, pendingReviewers: i64, actionableFindings: i64,
+    correctionCount: i64, detail: str }
+
+priv fn delivery_status(mut db: bsqlite.Database, id: str) -> Delivery needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    if scalar(db.query("PRAGMA user_version")?) < 6 { return Delivery {} }
+    delivery(mut db,id)?
+}
+
+priv fn observed_target(item: Work, d: Delivery, until: u64) -> str needs { std.sys.Process } {
+    if d.config.is_empty() { return "" }
+    if !d.target.is_empty() && (commit(item.common,d.target,until) ?? "") == d.target { return d.target.clone() }
+    item.base.clone()
+}
+
+priv fn recorded_status(mut db: bsqlite.Database, item: Work, until: u64 = 0) -> Status needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let d = delivery_status(mut db,item.id)?
+    let status = status_of(item,until,observed_target(item,d,until))?
+    if !d.pr.is_empty() { status.pr = .Some(d.pr.clone()) }
+    status
+}
+
+priv fn inspection(mut db: bsqlite.Database, id: str) -> str needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let d = delivery_status(mut db,id)?
+    let fields = ""
+    if !d.decision.is_empty() { fields.push(",\"observedDigest\":${std.json.encode(d.decision)}") }
+    if !d.sources.is_empty() { fields.push(",\"conventions\":${d.sources}") }
+    if !d.pr.is_empty() {
+        let c: Config = std.json.decode(d.config) catch { _ => fail wire_error("STORAGE") }
+        let status = PullStatus { id: d.pr.clone(), number: d.number, state: d.state.clone(),
+            url: "https://github.com/${c.owner}/${c.repository}/pull/${d.number}", headOid: d.pr_head.clone(),
+            target: d.pr_target.clone(), targetOid: d.target.clone(), observedAt: d.observed/1000000,
+            evidenceState: d.summary.state.clone(), pendingChecks: d.summary.pending, failedChecks: d.summary.failed,
+            pendingReviewers: d.summary.reviewers, actionableFindings: d.summary.actionable, correctionCount: d.corrections,
+            detail: d.summary.detail.clone() }
+        let raw = std.json.encode(status)
+        fields.push(",\"pr\":${raw[0..raw.len()-1]}")
+        if d.due > 0 && !c.reviewers.is_empty() { fields.push(",\"reviewerDeadlineAt\":${d.due/1000000}") }
+        if d.notified > 0 { fields.push(",\"notifiedAt\":${d.notified/1000000}") }
+        fields.push("}")
+    }
+    fields
+}
+
+priv fn association(d: Delivery) -> str {
+    if d.pr.is_empty() { return "" }
+    digest("${d.pr}:${d.number}:${d.state}:${d.pr_head}:${d.pr_target}")
+}
+
+// Read GitHub outside the writer lock. The locked phase compares the exact
+// association again, including the lifecycle and confirmed head.
+priv fn cleanup_observation(path: str, opts: Options, common: str) -> Option<Pull> needs { std.sys.Fs, std.sys.Process } fails { Problem, bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let id = opts.id.clone()
+    if id.is_empty() {
+        for tree in load_items(mut db)? {
+            if tree.plan == opts.confirm && tree.common == common { id = tree.id.clone() }
+        }
+    }
+    let d = delivery_status(mut db,id)?
+    if d.pr.is_empty() { return .None }
+    if !opts.key.is_empty() && !db.query_params("SELECT key FROM rpc_receipts WHERE key=?",[value(opts.key)])?.is_empty() { return .None }
+    let intent = pull_intent(mut db,id)?
+    let c: Config = std.json.decode(d.config) catch { _ => fail wire_error("STORAGE") }
+    let .Some(pr) = lookup(c,opts.env,opts.until,intent.branch,d.pr)? else { fail incomplete() }
+    check_association(pr,d,intent.repository)?
+    if pr.state == "OPEN" { fail refused("PR still open.") }
+    .Some(pr.clone())
+}

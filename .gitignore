@@ -2,3 +2,4 @@
 /deck-forge
 /deck_forge
 *:Zone.Identifier
+__pycache__/

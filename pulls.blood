@@ -1,0 +1,91 @@
+namespace deck_forge
+
+@derive(std.Json)
+priv struct ObjectId { oid: str }
+@derive(std.Json)
+priv struct TargetRef { target: ObjectId }
+@derive(std.Json)
+priv struct BranchName { name: str }
+@derive(std.Json)
+priv struct Pull {
+    id: str, number: i64, url: str, state: str, headRefName: str, baseRefName: str, headRefOid: str,
+    headRepository: Option<Entity> = .None, baseRepository: Entity, author: Option<Entity> = .None, body: str = ""
+}
+@derive(std.Json)
+priv struct PullPage { totalCount: u64, pageInfo: Page, nodes: Vec<Pull> }
+
+priv const TARGET_QUERY: str = "query ForgeTarget($$owner:String!,$$name:String!,$$label:String!,$$ref:String!){viewer{id} repository(owner:$$owner,name:$$name){id owner{kind:__typename id} label(name:$$label){id} defaultBranchRef{name} ref(qualifiedName:$$ref){target{oid}}}}"
+priv const PULL_FIELDS: str = "id number url state headRefName baseRefName headRefOid headRepository{id} baseRepository{id} author{... on User{id}} body"
+priv const CREATE_PULL: str = "mutation ForgeCreate($$input:CreatePullRequestInput!){createPullRequest(input:$$input){pullRequest{id}}}"
+
+priv struct Target { base: str, actor: str, primary: str }
+
+priv fn target_info(c: Config, env: Vec<str>, until: u64, job: Job) -> Target needs { std.sys.Process } fails { Problem } {
+    let repo = graphql(c,env,until,TARGET_QUERY,["-f","ref=refs/heads/${c.target}"],!job.manual.is_empty())?
+    let .Some(ref) = repo.ref else { fail refused("missing_target") }
+    let .Some(branch) = repo.defaultBranchRef else { fail incomplete() }
+    require_node(repo.actor)?
+    if !oid(ref.target.oid) || branch.name.is_empty() { fail incomplete() }
+    Target { base: ref.target.oid.clone(), actor: repo.actor.clone(), primary: branch.name.clone() }
+}
+
+priv fn lookup(c: Config, env: Vec<str>, until: u64, branch: str, id: str = "") -> Option<Pull> needs { std.sys.Process } fails { Problem } {
+    let root = "repository(owner:$$owner,name:$$name){id owner{kind:__typename id}"
+    if !id.is_empty() {
+        let query = "query ForgePull($$owner:String!,$$name:String!,$$id:ID!){$root} node(id:$$id){... on PullRequest{id number url state headRefName baseRefName headRefOid baseRepository{id}}}}"
+        let repo = graphql(c,env,until,query,["-f","id=$id"])?
+        let .Some(pr) = repo.known else { fail incomplete() }
+        if pr.id != id { fail refused("pr_conflict") }
+        return .Some(pr.clone())
+    }
+    let query = "query ForgePulls($$owner:String!,$$name:String!,$$branch:String!,$$after:String){$root matches:pullRequests(headRefName:$$branch,states:[OPEN,CLOSED,MERGED],first:100,after:$$after){totalCount pageInfo{hasNextPage endCursor} nodes{$PULL_FIELDS}}}}"
+    let pages = Pages { seen: Set.new<str>() }
+    let found: Option<Pull> = .None
+    let count: u64 = 0
+    loop {
+        let args: Vec<str> = ["-f","branch=$branch"]
+        if !pages.cursor.is_empty() { args.push("-f")
+            args.push("after=${pages.cursor}") }
+        let repo = graphql(c,env,until,query,args)?
+        let .Some(page) = repo.matches else { fail incomplete() }
+        for pr in page.nodes { count += 1
+            found = .Some(pr.clone()) }
+        if !next_page(mut pages,page.pageInfo,page.totalCount,count,page.nodes.len())? { break }
+    }
+    if count > 1 { fail refused("pr_conflict") }
+    found
+}
+
+@derive(std.Json)
+priv struct PullInput {
+    repositoryId: str, headRepositoryId: str, headRefName: str, baseRefName: str, title: str, body: str,
+    draft: bool = false, maintainerCanModify: bool = false, clientMutationId: str
+}
+@derive(std.Json)
+priv struct Created { pullRequest: Entity }
+@derive(std.Json)
+priv struct MutationData { createPullRequest: Created }
+@derive(std.Json)
+priv struct MutationResult { data: MutationData }
+
+// A receipt constrains the following lookup. Silence never means rejection.
+priv fn create_pull(env: Vec<str>, until: u64, input: PullInput) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command(trusted_gh()?)
+    cmd.cwd = "/"
+    cmd.env = .Some(env.clone())
+    cmd.args = ["api","graphql","--hostname","github.com","-H","X-Github-Next-Global-ID: 1","--method","POST","--input","-"]
+    let left = until.saturating_sub(std.sync.wait_clock_ns())
+    if left == 0 { fail incomplete() }
+    cmd.timeout_ns = if left > 30_000_000_000 { 30_000_000_000 } else { left }
+    let payload = "{\"query\":${std.json.encode(CREATE_PULL)},\"variables\":{\"input\":${std.json.encode(input)}}}"
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    child.write_all(payload) catch { _ => {
+        std.sys.IoChild.abort(move child)
+        fail incomplete()
+    } }
+    let result = std.sys.IoChild.close(move child)?
+    let reply: MutationResult = std.json.decode(result.stdout) catch { _ => fail incomplete() }
+    let id = reply.data.createPullRequest.pullRequest.id
+    require_node(id)?
+    id
+}

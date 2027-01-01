@@ -1,0 +1,581 @@
+namespace deck_forge
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Thresholds {
+    cpuPercent: i64 = CPU_MAX, memoryKiB: i64 = MEMORY_KIB, memoryPercent: i64 = MEMORY_PERCENT,
+    diskKiB: i64 = DISK_KIB, diskPercent: i64 = DISK_PERCENT
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Templates { branch: str = "", commit: str = "", prTitle: str = "", prBody: str = "" }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ExpectedCheck {
+    context: str, kind: str, appId: Option<str> = .None, allowNeutral: bool = false, allowSkipped: bool = false
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Config {
+    owner: str, repository: str, repositoryId: str, ownerId: str, ownerType: str,
+    label: str, labelId: str, allowedUserIds: Vec<str> = [],
+    target: str, profileId: str, profileRevision: i64,
+    intervalMinutes: i64 = 30, capacity: i64 = 1, thresholds: Thresholds = Thresholds {},
+    expectedChecks: Vec<ExpectedCheck> = [], reviewers: Vec<str>,
+    allowNoChecks: bool = false, reviewTimeoutMinutes: i64 = 60, templates: Templates = Templates {},
+    manualPublication: bool = false, skipPushHooks: bool = false, copyPaths: Vec<str> = []
+}
+
+priv fn valid_list(items: Vec<str>) -> bool {
+    let seen = Set.new<str>()
+    if items.len() > 32 { return false }
+    for item in items { if !opaque(item) || !seen.insert(item.clone()) { return false } }
+    true
+}
+
+priv fn validate_config(c: Config) fails { Problem } {
+    let t = c.thresholds
+    if !one_of(c.ownerType, "User Organization") || c.profileRevision < 1 ||
+        c.intervalMinutes < 5 || c.intervalMinutes > 1440 || c.capacity < 1 || c.capacity > GLOBAL_LIMIT ||
+        t.cpuPercent < 1 || t.cpuPercent > 100 || t.memoryPercent < 1 || t.memoryPercent > 100 ||
+        t.diskPercent < 1 || t.diskPercent > 100 || t.memoryKiB < 1 || t.diskKiB < 1 ||
+        t.memoryKiB > 90000000000000000 || t.diskKiB > 90000000000000000 ||
+        !valid_list(c.allowedUserIds) || c.expectedChecks.len() > 32 || c.reviewTimeoutMinutes < 5 || c.reviewTimeoutMinutes > 1440 || !valid_list(c.reviewers) ||
+        std.json.encode(c).len() > 65536 { fail wire_error("INVALID") }
+    for s in [c.owner.clone(), c.repository.clone(), c.repositoryId.clone(), c.ownerId.clone(), c.label.clone(), c.labelId.clone(), c.target.clone(), c.profileId.clone()] {
+        if !opaque(s) { fail wire_error("INVALID") }
+    }
+    for s in [c.templates.branch.clone(), c.templates.commit.clone(), c.templates.prTitle.clone(), c.templates.prBody.clone()] {
+        if s.len() > 4096 || s.contains("\0") { fail wire_error("INVALID") }
+    }
+    for id in [c.repositoryId.clone(), c.ownerId.clone(), c.labelId.clone()] { require_node(id)? }
+    let checks = Set.new<str>()
+    for e in c.expectedChecks {
+        if !one_of(e.kind,"check status either") || !printable(e.context) || e.context.trim().is_empty() ||
+            e.context.len() > 512 || (e.appId is .Some(_) && e.kind != "check") ||
+            !checks.insert(std.json.encode(ExpectedCheck { context: e.context.clone(), kind: e.kind.clone(), appId: e.appId.clone() })) { fail wire_error("INVALID") }
+        if e.appId is .Some(id) { require_node(id)? }
+    }
+    for id in c.reviewers { require_node(id)? }
+    for id in c.allowedUserIds { require_node(id)? }
+    validate_paths(c.copyPaths) catch { _ => fail wire_error("INVALID") }
+    validate_name(c.target) catch { _ => fail wire_error("INVALID") }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct GetConfig { projectId: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Rebind { projectId: str, key: str, previousHostId: str = "" }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SetConfig { projectId: str, key: str, expectedRevision: i64, config: Config }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Enable { projectId: str, key: str, expectedRevision: i64, enabled: bool }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RunArgs { projectId: str, key: str, trigger: str, dryRun: bool }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ApproveIssue { projectId: str, key: str, expectedRevision: i64, issueId: str, number: i64 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ResumeWork { projectId: str, key: str, workId: str, expectedState: str, expectedRevision: i64, observedDigest: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ReleaseWork {
+    projectId: str, key: str, workId: str, operationKey: str, expectedState: str, expectedRevision: i64, noSessionRunning: bool
+}
+
+priv struct Automation {
+    draft: Option<IssueDraft> = .None, decision: str = "", view: str = "",
+    release: Option<ReleaseWork> = .None,
+    title: str = "", reconcile: bool = false, issue: str = "", number: i64 = 0, mentions: Vec<str> = [],
+    last: i64 = 0, resume: i64 = 0, reason: str = "", binding: str, scope: str = "", host: str = "", previous: str = "", env: Vec<str>, expected: i64 = 0, enabled: bool = false, config: str = ""
+}
+
+priv fn automation_args(ch: Channel, msg: Incoming, mut opts: Options) -> Automation fails { Problem, std.json.Bad } {
+    let a = Automation { scope: ch.project.clone(), host: digest(ch.host), binding: digest("${digest(ch.host)}:${digest(ch.project)}"), env: ch.gh_env.clone() }
+    let project = ""
+    let payload = ""
+    if msg.op == "issue.create" {
+        let draft: IssueDraft = std.json.decode(msg.args)?
+        if ch.mode != "work" || ch.dry || draft.projectId != ch.project { fail wire_error("UNAUTHORIZED") }
+        validate_draft(draft, ch.cap)?
+        a.draft = .Some(draft)
+        return a
+    }
+    if one_of(msg.op,"work.list work.context work.decide") {
+        a.reconcile = true
+        if msg.op == "work.list" {
+            let args: WorkList = std.json.decode(msg.args)?
+            opts.cursor = std.num.parse_u64(args.cursor) ?? 10000001
+            if !one_of(args.view,"pending all") || args.limit < 1 || args.limit > 100 || opts.cursor > 10000000 { fail wire_error("INVALID") }
+            opts.limit = args.limit
+            a.view = args.view.clone()
+            project = args.projectId.clone()
+        } else if msg.op == "work.context" {
+            let args: WorkArgs = std.json.decode(msg.args)?
+            project = args.projectId.clone()
+            opts.id = args.workId.clone()
+        } else {
+            if ch.mode != "work" || ch.dry { fail wire_error("UNAUTHORIZED") }
+            let args = parse_decision(msg.args)?
+            project = args.projectId.clone()
+            opts.id = args.workId.clone()
+            a.decision = std.json.encode(args)
+            if a.decision.contains(ch.cap) || secret(a.decision) { fail wire_error("INVALID") }
+            opts.payload = digest(a.decision)
+        }
+        if project != ch.project { fail wire_error("UNAUTHORIZED") }
+        if msg.op != "work.list" && !opaque(opts.id) { fail wire_error("INVALID") }
+        return a
+    }
+    if msg.op == "config.get" {
+        let args: GetConfig = std.json.decode(msg.args)?
+        project = args.projectId.clone()
+    } else if msg.op == "host.rebind" {
+        let args: Rebind = std.json.decode(msg.args)?
+        if !args.previousHostId.is_empty() {
+            if !opaque(args.previousHostId) { fail wire_error("INVALID") }
+            a.previous = digest(args.previousHostId)
+        }
+        project = args.projectId.clone()
+        opts.key = args.key.clone()
+        payload = std.json.encode(args)
+    } else if msg.op == "config.set" {
+        let args: SetConfig = std.json.decode(msg.args)?
+        validate_config(args.config)?
+        a.config = std.json.encode(args.config)
+        a.expected = args.expectedRevision
+        project = args.projectId.clone()
+        opts.key = args.key.clone()
+        payload = std.json.encode(args)
+    } else if msg.op == "enabled.set" {
+        let args: Enable = std.json.decode(msg.args)?
+        project = args.projectId.clone()
+        a.expected = args.expectedRevision
+        a.enabled = args.enabled
+        opts.key = args.key.clone()
+        payload = std.json.encode(args)
+    } else if msg.op == "issue.approve" {
+        let args: ApproveIssue = std.json.decode(msg.args)?
+        require_node(args.issueId)?
+        if args.number <= 0 || args.number > 2147483647 { fail wire_error("INVALID") }
+        a.expected = args.expectedRevision
+        a.issue = args.issueId.clone()
+        a.number = args.number
+        opts.key = args.key.clone()
+        project = args.projectId.clone()
+        payload = std.json.encode(args)
+    } else if msg.op == "work.release" {
+        let args: ReleaseWork = std.json.decode(msg.args)?
+        if !opaque(args.workId) || !opaque(args.operationKey) || args.expectedRevision < 1 { fail wire_error("INVALID") }
+        a.expected = args.expectedRevision
+        opts.key = args.key.clone()
+        project = args.projectId.clone()
+        payload = std.json.encode(args)
+        a.release = .Some(args)
+    } else if msg.op == "work.resume" {
+        let args: ResumeWork = std.json.decode(msg.args)?
+        if !opaque(args.workId) || args.expectedRevision < 1 || (!args.observedDigest.is_empty() && args.observedDigest.len() != 64) { fail wire_error("INVALID") }
+        if args.expectedState != "attention" { fail wire_error("STALE") }
+        a.expected = args.expectedRevision
+        opts.observed = args.observedDigest.clone()
+        a.reconcile = true
+        opts.id = args.workId.clone()
+        opts.key = args.key.clone()
+        project = args.projectId.clone()
+        payload = std.json.encode(args)
+    } else {
+        let args: RunArgs = std.json.decode(msg.args)?
+        a.reconcile = args.trigger == "reconcile"
+        if !one_of(args.trigger, "manual scheduled reconcile") || args.dryRun != ch.dry { fail wire_error("INVALID") }
+        project = args.projectId.clone()
+        opts.key = args.key.clone()
+        payload = std.json.encode(args)
+    }
+    if project != ch.project || (msg.op != "config.get" && (ch.mode != "work" || (ch.dry && msg.op != "run"))) {
+        fail wire_error("UNAUTHORIZED")
+    }
+    if (msg.op != "config.get" && !opaque(opts.key)) || a.expected < 0 || payload.contains(ch.cap) { fail wire_error("INVALID") }
+    opts.payload = digest(payload)
+    a
+}
+
+priv struct Snapshot { changed: bool = false, prior: str = "", policy: i64 = 0, manual: bool = false, last: i64 = 0, revision: i64 = 0, enabled: bool = false, config: str = "null", replay: str = "" }
+
+priv fn host_binding(host_digest: str, project_id: str, inode: str) -> str {
+    let prior = digest("$host_digest:${digest(project_id)}")
+    digest("$prior:$inode")
+}
+
+priv fn automation_snapshot(mut db: bsqlite.Database, opts: Options, project: str, binding: str, inode: str = "") -> Snapshot needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let version = scalar(db.query("PRAGMA user_version")?)
+    if version < 0 || version > 8 { fail wire_error("STORAGE") }
+    if version >= 3 && !opts.key.is_empty() && (!opts.dry || opts.rpc == "work.create") {
+        let replay = replay_receipt(mut db, opts)?
+        if !replay.is_empty() { return Snapshot { replay } }
+    }
+    if version < 4 { return Snapshot {} }
+    let rows = db.query_params("SELECT binding,revision,enabled,config,policy,last_issue FROM automation WHERE project=?", [value(project)])?
+    if rows.is_empty() { return Snapshot {} }
+    let vals = rows.rows[0].vals
+    // New rows keep a host-independent project/inode proof alongside the
+    // original digest. A legacy digest still authenticates its original host.
+    let parts = field(vals[0])?.split(":")
+    let prior = parts[parts.len()-1].clone()
+    let changed = prior != binding
+    if changed {
+        if inode.is_empty() || !one_of(opts.rpc,"config.get host.rebind work.release") { fail wire_error("UNAUTHORIZED") }
+        let .Some(a) = opts.automation else { fail wire_error("UNAUTHORIZED") }
+        let scope = digest("${digest(a.scope)}:$inode")
+        if parts.len() == 1 {
+            // Pre-upgrade rows need independent evidence of the previous host.
+            let verified = !a.previous.is_empty() && prior == host_binding(a.previous,a.scope,inode)
+            if !verified && version >= 6 {
+                let hosts = db.query_params("SELECT DISTINCT d.session_host FROM delivery d JOIN work_items w ON w.id=d.work_id WHERE w.project_id=? AND d.session_host!=''",[value(project)])?
+                for row in hosts.rows {
+                    if prior == host_binding(field(row.vals[0])?,a.scope,inode) { verified = true }
+                }
+            }
+            if !verified { fail wire_error("UNAUTHORIZED") }
+        } else if parts.len() != 2 || parts[0] != scope { fail wire_error("UNAUTHORIZED") }
+        if opts.rpc == "config.get" { fail Problem { code: 3, wire: "UNAUTHORIZED", message: "deck_host_changed" } }
+    }
+    let .Int(revision) = vals[1] else { fail wire_error("STORAGE") }
+    let .Int(enabled) = vals[2] else { fail wire_error("STORAGE") }
+    let .Int(policy) = vals[4] else { fail wire_error("STORAGE") }
+    let config = field(vals[3])?
+    let manual = false
+    if version >= 6 {
+        let saved: Config = std.json.decode(config) catch { _ => fail wire_error("STORAGE") }
+        manual = policy > 0 && saved.manualPublication
+    }
+    let preview_scan = opts.dry && opts.rpc == "run" && opts.automation is .Some(request) && !request.reconcile
+    if one_of(opts.rpc, "run issue.approve work.resume work.create") && !preview_scan && (enabled == 1 || manual) && policy != opts.revision {
+        if opts.automation is .Some(a) && a.reconcile && opts.rpc == "run" { return Snapshot { revision, config: field(vals[3])? } }
+        fail wire_error("STALE")
+    }
+    let .Int(last) = vals[5] else { fail wire_error("STORAGE") }
+    Snapshot { changed, prior, policy, manual, last, revision, enabled: version >= 6 && enabled == 1, config: if version < 6 { upgrade_checks(config)? } else { config.clone() } }
+}
+
+@derive(std.Json)
+priv struct Action { issueId: str, number: i64, reason: str }
+
+// Read a short-lived projection. No database handle survives into gh.
+priv fn known_issues(path: str, repository: str) -> Set<str> needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let ids = Set.new<str>()
+    for row in db.query_params("SELECT issue FROM issues WHERE repository=? AND issue IS NOT NULL", [value(repository)])?.rows {
+        let _ = ids.insert(field(row.vals[0])?)
+    }
+    ids
+}
+
+priv fn examine(path: str, c: Config, mut a: Automation, candidates: Vec<IssueRef>, until: u64) -> Vec<Action> needs { std.sys.Fs, std.sys.Process } fails { Problem, bsqlite.Error } {
+    let known = known_issues(path, c.repositoryId)?
+    let actions: Vec<Action> = []
+    let start: u64 = 0
+    for i in 0..candidates.len() {
+        if candidates[i].number == a.resume {
+            start = i+1
+            break
+        }
+        if candidates[i].number < a.resume { start = i+1 }
+    }
+    for offset in 0..candidates.len() {
+        let item = candidates[(start+offset) % candidates.len()]
+        let now = std.sync.wait_clock_ns()
+        let reason = "budget_exhausted"
+        if known.contains(item.id) {
+            reason = "existing_work"
+        } else if until.saturating_sub(now) >= 5_000_000_000 {
+            // Bound a single long timeline across all its pages.
+            let end = if until-now < 10_000_000_000 { until } else { now+10_000_000_000 }
+            let evidence = Evidence {}
+            reason = recheck_issue(c, a.env, end, item, mut evidence) catch { Problem { message, .. } => message.clone() }
+            if one_of(reason, "repository_changed owner_changed label_changed") { a.reason = reason.clone() }
+            // A final page cut short by the run deadline gets first chance next time.
+            if reason == "incomplete_evidence" && std.sync.wait_clock_ns() >= until { reason = "budget_exhausted" }
+            else { a.last = item.number }
+        }
+        actions.push(Action { issueId: item.id.clone(), number: item.number, reason })
+    }
+    actions
+}
+
+priv fn automate(opts: Options, common: str, request: Automation) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let project = digest(common)
+    let a = request.clone()
+    let scoped = opts.clone()
+    let original = identity(common)?
+    a.scope = digest("${digest(a.scope)}:$original")
+    a.binding = digest("${a.binding}:$original")
+    scoped.payload = digest("$project:${a.binding}:${opts.payload}")
+    let path = "${opts.state}/forge.db"
+    let before = Snapshot {}
+    if std.sys.Fs.exists(path)? {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        prepare(mut db, true)?
+        if opts.rpc == "work.release" {
+            // Releases are local and replayable on either host.
+            scoped.payload = digest("$project:$original:${opts.payload}")
+        }
+        before = automation_snapshot(mut db, scoped, project, a.binding, original)?
+    }
+    if a.draft is .Some(draft) {
+        if before.config == "null" { fail wire_error("NOT_FOUND") }
+        let c: Config = std.json.decode(before.config) catch { _ => fail wire_error("STORAGE") }
+        return author_issue(opts, common, original, a, c, draft)?
+    }
+    if !before.replay.is_empty() { return before.replay.clone() }
+    if opts.rpc == "config.get" {
+        return "{\"revision\":${before.revision},\"enabled\":${before.enabled},\"config\":${before.config}}"
+    }
+    if opts.rpc == "host.rebind" {
+        a.expected = before.revision
+    } else if opts.rpc == "work.create" {
+        if before.config == "null" { fail wire_error("NOT_FOUND") }
+        if !before.manual { fail wire_error("APPROVAL_REQUIRED") }
+        a.expected = before.revision
+    } else if opts.rpc == "run" || opts.rpc == "issue.approve" {
+        if !opts.dry && !before.enabled { fail wire_error("DISABLED") }
+        a.expected = before.revision
+    } else if a.expected != before.revision { fail wire_error("STALE") }
+    if a.config.is_empty() { a.config = before.config.clone() }
+    if a.config == "null" { fail wire_error("NOT_FOUND") }
+    let c: Config = std.json.decode(a.config) catch { _ => fail wire_error("STORAGE") }
+    if opts.rpc == "enabled.set" {
+        // A scan toggle cannot grant manual publication under a new policy.
+        if c.manualPublication && before.policy > 0 && before.policy != opts.revision && a.enabled { fail wire_error("STALE") }
+        a.config = std.json.encode(c)
+    }
+    let actions: Vec<Action> = []
+    let until = opts.until.saturating_sub(if opts.rpc == "run" { 2_000_000_000 } else { 500_000_000 })
+    if opts.rpc == "config.set" {
+        let _ = git(common, ["check-ref-format", "refs/heads/${c.target}"], opts.until) catch { _ => fail wire_error("INVALID") }
+    } else if opts.rpc == "enabled.set" && a.enabled {
+        if c.ownerType == "Organization" && c.allowedUserIds.is_empty() { fail wire_error("APPROVAL_REQUIRED") }
+        bindings(c, a.env, until) catch {
+            Problem { wire, message, .. } => {
+                if wire == "UNAUTHORIZED" { fail wire_error("UNAUTHORIZED") }
+                if message == "legacy_id" { fail Problem { code: 3, wire: "INVALID", message: "legacy_id" } }
+                if message == "incomplete_evidence" { fail wire_error("GITHUB_UNAVAILABLE") }
+                fail wire_error("STALE")
+            },
+        }
+    } else if opts.rpc == "issue.approve" {
+        if !before.enabled { fail wire_error("DISABLED") }
+        let item = IssueRef { id: a.issue.clone(), number: a.number }
+        let evidence = Evidence {}
+        let saved = {
+            let db = bsqlite.Database.open(path)?
+            defer bsqlite.Database.close(move db)
+            let rows = db.query_params("SELECT work_id FROM issues WHERE repository=? AND issue=?", [value(c.repositoryId),value(item.id)])?
+            if rows.is_empty() { "" } else { field(rows.rows[0].vals[0])? }
+        }
+        if !saved.is_empty() {
+            let d = {
+                let db = bsqlite.Database.open(path)?
+                defer bsqlite.Database.close(move db)
+                delivery_status(mut db,saved)?
+            }
+            if !d.pr.is_empty() {
+                let intent = {
+                    let db = bsqlite.Database.open(path)?
+                    defer bsqlite.Database.close(move db)
+                    pull_intent(mut db,saved)?
+                }
+                let .Some(pr) = lookup(c,a.env,until,intent.branch,d.pr)? else { fail wire_error("STALE") }
+                check_association(pr,d,intent.repository)?
+                if pr.state != "OPEN" { fail wire_error("STALE") }
+                evidence.own = d.pr.clone()
+            }
+        }
+        bindings(c, a.env, until) catch { _ => fail wire_error("GITHUB_UNAVAILABLE") }
+        let reason = recheck_issue(c, a.env, until, item, mut evidence) catch { _ => fail wire_error("GITHUB_UNAVAILABLE") }
+        if reason != "review_mention" { fail wire_error("STALE") }
+        a.mentions = evidence.mentions.clone()
+        actions.push(Action { issueId: a.issue.clone(), number: a.number, reason: "eligible" })
+    } else if opts.rpc == "run" {
+        let candidates = try {
+            bindings(c, a.env, until)?
+            issues(c, a.env, until)?
+        } catch {
+            Problem { message, .. } => {
+                a.reason = message.clone()
+                []
+            },
+        }
+        a.resume = before.last
+        actions = examine(path, c, mut a, candidates, until)?
+    }
+    if opts.dry {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        return apply_scan(mut db, scoped, a, common, original, c, actions)?
+    }
+    if !connected() || std.sync.wait_clock_ns() >= opts.until { fail wire_error("UNSAFE") }
+    if !std.sys.Fs.exists(opts.state)? { private_dir(opts.state, opts.until)? }
+    std.sys.Fs.with_lock("${opts.state}/writer.lock", .ExclusiveNonBlocking, || -> str {
+        if common_dir(opts.project, opts.until)? != common || identity(common)? != original { fail wire_error("STALE") }
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+        prepare(mut db, false)?
+        let _ = db.exec("BEGIN")?
+        let result = apply_scan(mut db, scoped, a, common, original, c, actions)?
+        if !connected() || std.sync.wait_clock_ns() >= opts.until { fail wire_error("UNSAFE") }
+        let _ = db.exec("COMMIT") catch { _ => fail wire_error("UNKNOWN_OUTCOME") }
+        result
+    })?
+}
+
+priv fn apply_scan(mut db: bsqlite.Database, opts: Options, a: Automation, common: str, original: str, c: Config, actions: Vec<Action>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let project = digest(common)
+    let current = automation_snapshot(mut db, opts, project, a.binding, original)?
+    if !current.replay.is_empty() { return current.replay.clone() }
+    if current.revision != a.expected { fail wire_error("STALE") }
+    let id = nonce()?
+    let result = ""
+    if opts.rpc == "host.rebind" {
+        let revision = current.revision
+        let enabled = current.enabled
+        if current.changed {
+            revision += 1
+            enabled = false
+            // Policy revisions start at one. Zero preserves the saved manual
+            // preference without granting publication on the replacement host.
+            let _ = db.exec_params("UPDATE automation SET binding=?,revision=?,enabled=0,policy=0 WHERE project=?",
+                [value("${a.scope}:${a.binding}"),.Int(revision),value(project)])?
+            let _ = db.exec_params("UPDATE authored SET payload=?||':'||payload WHERE project=? AND length(payload)=64",
+                [value(current.prior),value(project)])?
+            // Sessions predating delivery have no host stamp. Keep them
+            // distinguishable from same-host sessions across future rotations.
+            let _ = db.exec_params("UPDATE delivery SET session_host='legacy' WHERE session_host='' AND work_id IN (SELECT w.id FROM work_items w JOIN attempts t ON t.work_id=w.id WHERE w.project_id=? AND t.kind LIKE 'session.%')",[value(project)])?
+            // A cleared, proven-absent creation can leave a delivery row.
+            // Only outstanding or confirmed session attempts belong to the old host.
+            let pending = db.query_params("SELECT w.id FROM work_items w JOIN delivery d ON d.work_id=w.id WHERE w.project_id=? AND d.session_host!=? AND EXISTS(SELECT 1 FROM attempts t WHERE t.work_id=w.id AND t.kind LIKE 'session.%' AND t.outcome IN ('unknown','confirmed')) AND w.state IN ('queued','preparing','workspace_ready','session_ready','working','fixing','publishing','monitoring','ready','fix_queued')",[value(project),value(a.host)])?
+            for row in pending.rows { advance(mut db,field(row.vals[0])?,.Attention,"deck_host_changed")? }
+        }
+        result = "{\"revision\":$revision,\"enabled\":$enabled,\"config\":${current.config}}"
+    } else if a.release is .Some(r) {
+        if !r.noSessionRunning { fail wire_error("INVALID") }
+        if r.expectedState != "attention" { fail wire_error("STALE") }
+        id = r.workId.clone()
+        // Detaching stops observation. Never strand another unresolved effect.
+        if db.exec_params("UPDATE attempts SET outcome='abandoned',finished=? WHERE work_id=? AND operation_key=? AND kind IN ('session.create','session.send') AND outcome='unknown' AND EXISTS(SELECT 1 FROM work_items WHERE id=? AND project_id=? AND state='attention' AND reason IN ('operation_unknown','deck_host_changed')) AND NOT EXISTS(SELECT 1 FROM attempts WHERE work_id=? AND operation_key!=? AND outcome IN ('intent','unknown','held'))",
+            [.Int(std.sys.Clock.wall().ns),value(id),value(r.operationKey),value(id),value(project),value(id),value(r.operationKey)])? != 1 {
+            fail wire_error("STALE")
+        }
+        let _ = db.exec_params("UPDATE workflow SET stopped=1 WHERE work_id=?", [value(id)])?
+        advance(mut db, id, .Detached, "operation_abandoned")?
+        settle(mut db, id)?
+        result = "{\"workId\":${std.json.encode(id)},\"state\":\"detached\"}"
+    } else if opts.rpc == "work.create" {
+        if !current.manual || current.config != a.config { fail wire_error("STALE") }
+        if opts.dry { return "{\"state\":\"preview\"}" }
+        let text = std.json.encode(ManualText { workId: id.clone(), title: a.title.clone(), body: opts.task.clone() })
+        enqueue(mut db, Request { id: id.clone(), project: project.clone(), source: "task:$id" }, std.sys.Clock.wall().ns)?
+        let _ = db.exec_params("INSERT INTO issues(repository,work_id,revision,config,manual) VALUES(?,?,?,?,?)",
+            [value(c.repositoryId),value(id),.Int(a.expected),value(a.config),value(text)])?
+        let _ = db.exec_params("INSERT INTO workflow(work_id) VALUES(?)",[value(id)])?
+        result = "{\"workId\":\"$id\",\"state\":\"queued\"}"
+    } else if opts.rpc == "run" || opts.rpc == "issue.approve" {
+        if !opts.dry && !current.enabled { fail wire_error("DISABLED") }
+        if current.config != a.config { fail wire_error("STALE") }
+        if opts.rpc == "issue.approve" {
+            let prior = db.query_params("SELECT work_id FROM issues WHERE repository=? AND issue=?", [value(c.repositoryId),value(a.issue)])?
+            if !prior.is_empty() { bind_issues(mut db, project, current.revision, c, true, c.manualPublication, field(prior.rows[0].vals[0])?)? }
+            let held = db.query_params("SELECT w.id,w.previous FROM issues i JOIN work_items w ON i.work_id=w.id WHERE i.repository=? AND i.issue=? AND i.number=? AND i.revision=? AND w.project_id=? AND w.state='attention' AND w.reason='review_mention'", [value(c.repositoryId),value(a.issue),.Int(a.number),.Int(a.expected),value(project)])?
+            if !held.is_empty() {
+                let work = field(held.rows[0].vals[0])?
+                let previous = field(held.rows[0].vals[1])?
+                if !one_of(previous,"queued publishing monitoring") && !can_resume(mut db, work)? { fail wire_error("BUSY") }
+                for stage in stages() {
+                    if stage_name(stage) == previous { advance(mut db, work, stage, "", true)? }
+                }
+                let _ = db.exec_params("UPDATE workflow SET mentions=? WHERE work_id=?", [value(std.json.encode(a.mentions)),value(work)])?
+                let answer = "{\"workId\":\"$work\",\"state\":\"$previous\"}"
+                save_answer(mut db, opts, work, answer)?
+                return answer
+            }
+        }
+        let records = registrations(common, opts.until)?
+        let items = load_items(mut db)?
+        let queued: u64 = 0
+        let deferred: u64 = 0
+        let decisions: Vec<Action> = []
+        for action in actions {
+            if std.sync.wait_clock_ns() >= opts.until { fail wire_error("UNSAFE") }
+            let entry = action.clone()
+            if entry.reason == "budget_exhausted" { deferred += 1 }
+            else if !a.reason.is_empty() { entry.reason = a.reason.clone() }
+            let source = "github:${digest(c.repositoryId)}:${digest(entry.issueId)}"
+            if entry.reason == "eligible" {
+                let branch = issue_branch(entry.number)
+                for record in records { if branch_of(record) == branch { entry.reason = "existing_worktree" } }
+                for item in items { if item.common == common && item.branch == branch { entry.reason = "existing_worktree" } }
+                // Session attempts always reference a work item. Its source survives every stage.
+                if !db.query_params("SELECT work_id FROM issues WHERE repository=? AND issue=? UNION ALL SELECT id FROM work_items WHERE source_key=?",
+                    [value(c.repositoryId), value(entry.issueId), value("automatic:$source")])?.is_empty() {
+                    entry.reason = "existing_work"
+                }
+            }
+            if entry.reason == "eligible" {
+                queued += 1
+                if !opts.dry {
+                    let work = nonce()?
+                    if opts.rpc == "issue.approve" { id = work.clone() }
+                    enqueue(mut db, Request { id: work.clone(), project: project.clone(), source: source.clone() }, std.sys.Clock.wall().ns)?
+                    let _ = db.exec_params("INSERT INTO issues(repository,issue,number,work_id,revision,config) VALUES(?,?,?,?,?,?)", [value(c.repositoryId), value(entry.issueId),
+                        .Int(entry.number), value(work), .Int(a.expected), value(a.config)])?
+                    let _ = db.exec_params("INSERT INTO workflow(work_id,mentions) VALUES(?,?)", [value(work), value(std.json.encode(a.mentions))])?
+                }
+            }
+            decisions.push(move entry)
+        }
+        if !opts.dry && a.last != 0 && a.reason.is_empty() && current.last == a.resume {
+            let _ = db.exec_params("UPDATE automation SET last_issue=? WHERE project=?", [.Int(a.last), value(project)])?
+        }
+        let examined = actions.len()-deferred
+        let partial = deferred > 0 || !a.reason.is_empty()
+        let reason = if a.reason.is_empty() { "" } else { ",\"reason\":${std.json.encode(a.reason)}" }
+        result = "{\"runId\":\"$id\",\"coalesced\":false,\"partial\":$partial,\"examined\":$examined,\"queued\":$queued,\"started\":0,\"blocked\":${examined-queued},\"actions\":${std.json.encode(decisions)}$reason}"
+    } else {
+        let revision = a.expected + 1
+        ensure_project(mut db, project)?
+        let _ = db.exec_params("UPDATE projects SET capacity=? WHERE id=?", [.Int(c.capacity), value(project)])?
+        let policy = if opts.rpc == "enabled.set" && !a.enabled && c.manualPublication { current.policy } else { opts.revision }
+        let _ = db.exec_params("INSERT OR REPLACE INTO automation(project,binding,revision,enabled,config,policy) VALUES(?,?,?,?,?,?)", [value(project), value("${a.scope}:${a.binding}"),
+            .Int(revision), .Int(if a.enabled { 1 } else { 0 }), value(a.config), .Int(policy)])?
+        if !a.enabled { bind_issues(mut db, project, revision, c, false, c.manualPublication && policy == opts.revision)? }
+        result = if opts.rpc == "config.set" { "{\"revision\":$revision,\"config\":${a.config},\"warnings\":[]}" }
+            else { "{\"revision\":$revision,\"enabled\":${a.enabled}}" }
+    }
+    if opts.rpc == "issue.approve" {
+        if db.query_params("SELECT work_id FROM workflow WHERE work_id=?", [value(id)])?.is_empty() { fail wire_error("CONFLICT") }
+        result = "{\"workId\":\"$id\",\"state\":\"queued\"}"
+    }
+    if result.len() > 1047000 { fail wire_error("UNSAFE") }
+    if !opts.dry {
+        save_answer(mut db, opts, id, result)?
+    }
+    result
+}
+
+priv fn save_answer(mut db: bsqlite.Database, opts: Options, id: str, result: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO rpc_receipts(key,payload,work_id,operation,result) VALUES(?,?,?,?,?)",
+        [value(opts.key), value(opts.payload), value(id), value(opts.rpc), value(result)])?
+    if opts.rpc == "run" {
+        let _ = db.exec("DELETE FROM rpc_receipts WHERE rowid IN (SELECT rowid FROM rpc_receipts WHERE operation='run' ORDER BY rowid DESC LIMIT -1 OFFSET $RUN_HISTORY)")?
+    }
+}

@@ -1,0 +1,300 @@
+#!/usr/bin/python3
+"""Installed only on a fixture's PATH. Scripted GitHub GraphQL responses."""
+import json
+import os
+import signal
+from pathlib import Path
+import sys
+import time
+
+home = Path(os.environ["HOME"])
+assert os.environ["GH_PROMPT_DISABLED"] == "1"
+assert sys.argv[1:5] == ["api", "graphql", "--hostname", "github.com"]
+assert sys.argv[5:7] == ["-H", "X-Github-Next-Global-ID: 1"]
+if "--input" in sys.argv:
+    request = json.load(sys.stdin)
+    if "createIssue(input:" in request["query"]:
+        mode = (home / "mode").read_text()
+        payload = request["variables"]["input"]
+        assert payload.keys() == {"repositoryId", "title", "body"} and payload["repositoryId"] == "R_repo"
+        assert request["query"].count("createIssue(") == 1
+        with (home / "posts").open("a") as log:
+            log.write("1")
+        if mode == "reject":
+            print("HTTP/2.0 422 Unprocessable Entity\r\n\r\n{}")
+            sys.exit(1)
+        if mode == "throttled":
+            print("HTTP/2.0 429 Too Many Requests\r\n\r\n{}")
+            sys.exit(1)
+        assert "--include" in sys.argv
+        print("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n")
+        if mode in ("denied", "limited"):
+            kind = "FORBIDDEN" if mode == "denied" else "RATE_LIMITED"
+            print(json.dumps(dict(data=dict(createIssue=None), errors=[dict(type=kind)])))
+            sys.exit(1)
+        node = dict(number=1, title=payload["title"], body=payload["body"], state="OPEN",
+                    repository=dict(id="R_repo"), author=dict(id="U_writer"),
+                    url="https://github.com/owner/repo/issues/1")
+        (home / "authored").write_text(json.dumps(node))
+        if mode == "kill":
+            os.kill(os.getppid(), signal.SIGKILL)
+        if mode in ("kill", "lost"):
+            sys.exit(1)
+        print(json.dumps(dict(data=dict(createIssue=dict(issue=node)))))
+        sys.exit()
+    assert request["query"].count("createPullRequest(input:") == 1 and request["query"].count("mutation ") == 1
+    payload = request["variables"]["input"]
+    assert payload["repositoryId"] == payload["headRepositoryId"] == "R_repo"
+    assert payload["maintainerCanModify"] is payload["draft"] is False
+    assert "SYNTHETIC_VALUE" not in payload["body"]
+    if not payload["headRefName"].startswith("deck/task-"):
+        assert "Closes #1" in payload["body"]
+    kill = (home / "kill").read_text() if (home / "kill").exists() else ""
+    if kill == "pr-intent":
+        os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit()
+    (home / "input").write_text(json.dumps(payload))
+    with (home / "creates").open("a") as log:
+        log.write("1")
+    head = (home / "origin/refs/heads" / payload["headRefName"]).read_text().strip()
+    pr = dict(id="PR_1", number=1, url="https://github.com/owner/repo/pull/1",
+              state={"pr-closed":"CLOSED", "pr-merged":"MERGED"}.get(kill, "OPEN"),
+              headRefName=payload["headRefName"], baseRefName=payload["baseRefName"], headRefOid="a"*40 if kill == "pr-drift" else head,
+              headRepository=dict(id="R_repo"), baseRepository=dict(id="R_repo"),
+              author=dict(id="U_other" if kill == "pr-foreign" else "U_owner"),
+              body="" if kill == "pr-unmarked" else payload["body"])
+    (home / "pr").write_text(json.dumps([pr, dict(pr, id="PR_2")] if kill == "pr-duplicate" else [pr]))
+    if kill:
+        os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit()
+    print(json.dumps(dict(data=dict(createPullRequest=dict(pullRequest=dict(id="PR_1"))))))
+    sys.exit()
+assert all(a in ("-f", "-F") for a in sys.argv[7::2])
+fields = dict(arg.split("=", 1) for arg in sys.argv[8::2])
+assert fields["label"] == "--help"
+query = fields["query"]
+assert "$owner" in query and "mutation" not in query
+mode = (home / "mode").read_text()
+if (home / "typed").exists():
+    assert "ForgeIssue" not in query and "label(name:" not in query and "users[]=U_allowed" not in sys.argv
+repo = dict(id="R_replaced" if mode == "replaced" else "R_repo",
+            owner=dict(id="U_owner", kind="Organization" if mode == "org" else "User"),
+            label=dict(id="LA_other" if mode == "recreated" else "LA_label"))
+data = dict(repository=repo)
+response = dict(data=data)
+after = fields.get("after")
+
+
+def page(nodes, total=None, cursor=None):
+    return dict(nodes=nodes, totalCount=len(nodes) if total is None else total,
+                pageInfo=dict(hasNextPage=bool(cursor), endCursor=cursor))
+
+
+published = json.loads((home / "pr").read_text()) if (home / "pr").exists() else []
+if published and (home / "checks").exists():
+    published[0]["headRefOid"] = (home / "origin/refs/heads" / published[0]["headRefName"]).read_text().strip()
+if mode == "merged":
+    published[0]["state"] = "MERGED"
+if "ForgeDraft(" in query:
+    data["viewer"] = dict(id="U_writer")
+    other = dict(number=2, title="REPAIR parser", state="CLOSED", url="https://github.com/owner/repo/issues/2")
+    repo.update(activeIssues=page([]), closedIssues=page([other] if mode == "duplicate" else []),
+                recent=page([dict(other, createdAt="2026-01-01T00:00:00Z")]), hasIssuesEnabled=mode != "disabled")
+elif "ForgeFindDraft(" in query:
+    assert fields["since"] == "2026-01-01T00:00:00Z" and "states:[OPEN,CLOSED]" in query
+    if mode == "failed":
+        sys.exit(1)
+    node = json.loads((home / "authored").read_text())
+    if mode == "wrong-repo":
+        node["repository"]["id"] = "R_other"
+    if mode == "unmarked":
+        node["body"] = "edited"
+    if mode == "foreign":
+        node["author"]["id"] = "U_foreign"
+    if mode == "closed":
+        node["state"] = "CLOSED"
+    nodes = [] if mode == "missing" else [node]
+    if mode in ("ambiguous", "partial-body"):
+        other = dict(node, number=2, url="https://github.com/owner/repo/issues/2")
+        if mode == "partial-body":
+            del other["body"]
+        nodes.append(other)
+    if mode == "closed":
+        earlier = dict(node, number=2, body="Other work", url="https://github.com/owner/repo/issues/2")
+        repo["recent"] = page(nodes if after else [earlier], 2, None if after else "more")
+    else:
+        repo["recent"] = page(nodes, 2 if mode == "incomplete" else None)
+elif "ForgeTarget(" in query:
+    repo.update(defaultBranchRef=dict(name="main"), ref=dict(target=dict(oid=(home / "base").read_text())))
+    data["viewer"] = dict(id="U_owner")
+elif "ForgePulls(" in query:
+    repo["matches"] = page(published)
+elif "ForgePull(" in query:
+    data["node"] = next(pr for pr in published if pr["id"] == fields["id"])
+elif "ForgeEvidence(" in query or "ForgePage(" in query:
+    spec = json.loads((home / "checks").read_text()) if (home / "checks").exists() else {}
+    mode = spec.get("mode")
+    base = (home / "base").read_text()
+    head = published[0]["headRefOid"]
+    test = "e"*40
+    def commit(oid, key):
+        return dict(oid=oid, statusCheckRollup=dict(id=key))
+    if "ForgeEvidence(" in query:
+        repo.update(head=commit(head, "SC_head"), ref=dict(id="REF_1", target=dict(oid=base),
+            branchProtectionRule=None, refUpdateRule=None),
+            pullRequest=dict(published[0], merged=False, isDraft=False, updatedAt="now",
+            mergeable="UNKNOWN" if mode == "unknown" else "MERGEABLE", mergeStateStatus=spec.get("mergeState", "CLEAN"),
+            reviewDecision=None, baseRefOid=spec.get("baseRefOid", base), potentialMergeCommit=commit(test, "SC_test") if mode == "merge" else None))
+        if mode == "policy":
+            del repo["ref"]["refUpdateRule"]
+    else:
+        key = fields["id"]
+        nodes = []
+        if key.startswith("SC_") and spec.get("check"):
+            check = "FAILURE" if key == "SC_test" else spec["check"]
+            run = dict(id="CR_1", kind="CheckRun", context=spec.get("name", "build"), status="COMPLETED",
+                       conclusion=check, completedAt="now", isRequired=True,
+                       summary=spec.get("text"), checkSuite=dict(app=dict(id="APP_1", databaseId=1),
+                       commit=dict(oid=test if key == "SC_test" else head)))
+            if mode == "wrong-app":
+                run["checkSuite"]["app"].update(id="APP_2")
+            nodes.append(run)
+            if mode == "status":
+                nodes.append(dict(id="ST_1", kind="StatusContext", context="build", state="PENDING",
+                                  isRequired=True, author=dict(kind="User", id="U_1"), updatedAt="now",
+                                  createdAt="now", commit=dict(oid=head)))
+            if spec.get("other"):
+                other = spec["other"]
+                nodes.append(dict(run, id="CR_2", context="build" if spec.get("duplicate") else "docs",
+                                  status="IN_PROGRESS" if other == "PENDING" else "COMPLETED", conclusion=other))
+            if spec.get("extra"):
+                nodes.insert(0, dict(run, id="CR_2", context="docs", conclusion="SUCCESS"))
+        if key == "CR_1":
+            for level, message in spec.get("notes", []):
+                note = dict(path="a", message=message, title=None)
+                if "annotationLevel" in query:
+                    note.update(annotationLevel=level)
+                nodes.append(note)
+        if mode == "thread" and "page:reviewThreads(" in query:
+            nodes.append(dict(id="TH_1", isResolved=False, isOutdated=False, path="a", line=1))
+        if key == "TH_1":
+            nodes.append(dict(id="RC_2" if after else "RC_1", author=dict(kind="User", id="U_a"),
+                              commit=dict(oid=head), body="private", createdAt="now", updatedAt="now"))
+        if key == "REF_1" and mode == "required":
+            nodes.append(dict(id="R_1", kind="REQUIRED_STATUS_CHECKS", parameters=dict(
+                requiredStatusChecks=[dict(context="build", integrationId=2)], strictRequiredStatusChecksPolicy=True)))
+        if "page:reviews(" in query and (spec.get("human") or spec.get("review")):
+            human = spec.get("human")
+            nodes.append(dict(id="RV_1", author=dict(kind="User", id="U_a") if human else dict(kind="Bot", id="BOT_1"),
+                commit=dict(oid=head), submittedAt="now", updatedAt="now", body=spec.get("body", ""),
+                state="CHANGES_REQUESTED" if human else spec["review"]))
+            for i, (state, body) in enumerate(spec.get("tied", [])):
+                nodes.append(dict(nodes[0], id=f"RV_extra{i}", state=state, body=body))
+        data["node"] = dict(id=key, page=page(nodes, 5 if mode == "missing" else None))
+        if key == "TH_1":
+            data["node"]["page"] = page(nodes, 2, None if after else "more")
+        if mode == "partial":
+            response["errors"] = [{"message":"private"}]
+elif "ForgeBindings(" in query:
+    if "users[]" not in fields and "$users:[ID!]!" in query:
+        sys.exit(1)
+    if mode == "offline":
+        sys.exit(1)
+    if mode == "bad_token":
+        sys.exit("HTTP 401 SYNTHETIC_VALUE")
+    if mode == "unauthenticated":
+        sys.exit(4)
+    if mode == "proxy":
+        for key in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+                    "SSL_CERT_FILE", "SSL_CERT_DIR"):
+            assert os.environ[key] == "fixture-" + key
+    data["users"] = [dict(kind="Bot" if "=BOT_" in v else "User", id=v.split("=", 1)[1]) for v in sys.argv if v.startswith("users[]=")]
+elif "ForgeIssues(" in query:
+    if mode == "partial":
+        response["errors"] = [{"message": "SYNTHETIC_VALUE"}]
+    if mode == "auth":
+        sys.exit(1)
+    if mode == "bad":
+        print("{")
+        sys.exit()
+    if mode == "list_failed" and after:
+        sys.exit(1)
+    n = 2 if after else 1
+    many = mode in ("multiple", "list_failed")
+    repo["issues"] = page([dict(id=f"I_{n}", number=n)], 2 if many else 1, "more" if many and not after else None)
+    if (home / "authored").exists() and mode != "allowed":
+        repo["issues"] = page([])
+    if mode == "progress":
+        repo["issues"] = page([dict(id=f"I_{i}", number=i) for i in range(1, 8)])
+    if mode == "legacy":
+        repo["issues"]["nodes"][0]["id"] = "MDU6SXNzdWU1NjE0MTQwOTg="
+else:
+    assert "ForgeIssue(" in query and "includeClosedPrs:true" in query
+    n = int(fields["number"])
+    assert fields["branch"] == f"deck/issue-{n}-forge"
+    if mode == "progress":
+        with (home / "calls").open("a") as log:
+            print(n, file=log)
+    if mode == "pause":
+        (home / f"waiting-{os.getppid()}").touch()
+        for _ in range(400):
+            if (home / "resume").exists():
+                break
+            time.sleep(.01)
+    if mode == "timeout":
+        time.sleep(12)
+    if mode == "first_unreadable" and n == 1:
+        mode = "truncated"
+    label = dict(id="LA_label")
+    event = dict(kind="LabeledEvent", id="E_first", label=label, createdAt="2026-01-01T00:00:00Z",
+                 actor=dict(kind="User", id="U_owner"))
+    events = [event]
+    if mode in ("denied", "allowed", "tie", "org"):
+        events.extend([dict(event, id="E_remove", kind="UnlabeledEvent", createdAt="2026-01-01T00:00:01Z"),
+                       dict(event, id="E_apply", createdAt="2026-01-01T00:00:01Z" if mode == "tie" else "2026-01-01T00:00:02Z",
+                            actor=dict(kind="User", id="U_allowed" if mode in ("allowed", "tie") else "U_other"))])
+    if mode in ("old_tie", "old_reverse", "reverse"):
+        events.extend([dict(event, id="E_2", kind="UnlabeledEvent", createdAt="2026-01-01T00:00:02Z"),
+                       dict(event, id="E_3", createdAt="2026-01-01T00:00:02Z" if mode == "old_tie"
+                            else "2026-01-01T00:00:01Z")])
+        if mode != "reverse":
+            events.append(dict(event, id="E_4", createdAt="2026-01-01T00:00:03Z"))
+    if mode == "bot":
+        event["actor"]["kind"] = "Bot"
+    if mode == "deleted":
+        event["actor"] = None
+    if mode in ("mention", "another") or (mode == "progress" and n < 7):
+        events.append(dict(id="U_other", kind="CrossReferencedEvent", source=dict(kind="PullRequest")))
+    if mode == "another":
+        events.append(dict(events[-1], id="E_another"))
+    timeline = page(events)
+    if mode in ("long", "failed", "repeat"):
+        if after and mode == "failed":
+            sys.exit(1)
+        if not after:
+            timeline = page([dict(event, id=f"E_{i}", label=dict(id="LA_other")) for i in range(100)],
+                            102 if mode == "repeat" else 101, "next")
+        elif mode == "long":
+            timeline = page(events, 101)
+        elif mode == "repeat":
+            timeline = page(events, 102, "next")
+    if mode == "errors":
+        response["errors"] = [{"message": "SYNTHETIC_VALUE"}]
+    prs = [dict(id="PR_link", state=mode)] if mode in ("OPEN", "CLOSED", "MERGED") else []
+    repo["pullRequests"] = page([dict(id="PR_branch", headRefName=fields["branch"])] if mode == "branch" else [])
+    repo["issue"] = dict(id=f"I_{n}", number=n, state="CLOSED" if mode == "closed" else "OPEN",
+                         labels=page([label], 2 if mode == "truncated" else 1),
+                         closedByPullRequestsReferences=page(prs), timelineItems=timeline)
+    if published:
+        repo["pullRequests"] = page(published)
+        repo["issue"]["closedByPullRequestsReferences"] = page(published)
+        events.append(dict(kind="ConnectedEvent", id="E_link", subject=dict(kind="Issue", id="I_1"),
+                           source=dict(kind="PullRequest", id="PR_1")))
+        repo["issue"]["timelineItems"] = page(events)
+    if "state title body" in query:
+        repo["issue"].update(title="--help", body="edited" if mode == "edited" else "SYNTHETIC_VALUE\x1b[2J")
+if mode == "ok" and not published and (home / "respond").exists():
+    name = query.split("(")[0].removeprefix("query Forge").lower()
+    if name in ("bindings", "issue", "target", "pulls"):
+        (home / (name + ".cached")).write_text(" ".join(sys.argv[1:]) + "\n" + json.dumps(response) + "\n")
+print(json.dumps(response))

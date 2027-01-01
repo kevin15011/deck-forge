@@ -85,7 +85,7 @@ priv fn absent_plan(item: Work) -> (Plan, str) needs { std.sys.Fs, std.sys.Proce
             warning: "No checkout, registration or branch found. Check for a running Git process before clearing this creation intent." }
         return (plan, digest(std.json.encode(plan)))
     }
-    if (item.phase != "active" && item.phase != "removing") || !branch || !metadata || !registered {
+    if (item.phase != "active" && item.phase != "incomplete" && item.phase != "removing") || !branch || !metadata || !registered {
         fail refused("Missing checkout (${item.phase}), registration=$registered, admin=$metadata, branch=$branch. Inspect git worktree list.")
     }
     let head = commit(root, "refs/heads/${item.branch}")?
@@ -115,10 +115,17 @@ priv fn absent_plan(item: Work) -> (Plan, str) needs { std.sys.Fs, std.sys.Proce
     (plan, fingerprint)
 }
 
-priv fn snapshot(item: Work) -> (Plan, str) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn snapshot(item: Work, d: Delivery) -> (Plan, str) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     if item.phase == "cleaned" { fail refused("Already cleaned. Check worktree list.") }
-    if !std.sys.Fs.exists(item.path)? { return absent_plan(item)? }
-    let status = status_of(item)?
+    if !std.sys.Fs.exists(item.path)? {
+        let (plan, fingerprint) = absent_plan(item)?
+        if d.pr.is_empty() { return (plan,fingerprint) }
+        return (plan,digest("${association(d)}:$fingerprint"))
+    }
+    let checkout = item.clone()
+    if item.phase == "incomplete" { checkout.phase = "active" }
+    let status = status_of(checkout,0,observed_target(item,d,0))?
+    if !d.pr.is_empty() { status.pr = .Some(d.pr.clone()) }
     if (status.state != "clean" && status.state != "changed") || status.locked {
         fail refused("Checkout exists with state ${status.state}, locked=${status.locked}. Inspect git worktree list.")
     }
@@ -135,10 +142,15 @@ priv fn snapshot(item: Work) -> (Plan, str) needs { std.sys.Fs, std.sys.Process 
     let unmerged = git(path, ["rev-list", "${status.target_oid}..${status.head}", "--"])?.lines()
     let plan = Plan { id: item.plan.clone(), work: status.clone(), ignored, unmerged, discard: "",
         expires_ns: item.planned + 300_000_000_000 }
+    if item.phase == "incomplete" {
+        plan.work.state = "incomplete"
+        plan.warning = "Copy interrupted. The checkout may contain partial files. Inspect before discarding."
+    }
     let excluded = Set.new<str>()
     for name in plan.ignored { let _ = excluded.insert("$path/$name") }
+    for name in item.copy_ignored { let _ = excluded.insert("$path/$name") }
     let index = file_digest("$admin/index")?
-    let fingerprint = digest("${std.json.encode(plan)}:$index:${tree_digest(path, 0, excluded)?}")
+    let fingerprint = digest("${association(d)}:${std.json.encode(plan)}:$index:${tree_digest(path, 0, excluded)?}")
     if !plan.ignored.is_empty() || !plan.unmerged.is_empty() || status.state == "changed" {
         plan.discard = fingerprint[0..24].clone()
     }
@@ -146,19 +158,35 @@ priv fn snapshot(item: Work) -> (Plan, str) needs { std.sys.Fs, std.sys.Process 
 }
 
 priv fn cleanup(mut db: bsqlite.Database, original: Work, opts: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    if scalar(db.query("PRAGMA user_version")?) >= 5 && !db.query_params("SELECT work_id FROM workflow WHERE work_id=? AND (stopped=0 OR EXISTS(SELECT 1 FROM attempts WHERE work_id=? AND kind LIKE 'session.%' AND outcome='unknown'))", [value(original.id),value(original.id)])?.is_empty() {
+        fail refused("Session unsettled. Reconcile before cleanup.")
+    }
+    let d = delivery_status(mut db,original.id)?
+    if !d.kind.is_empty() { fail refused("Publication unsettled. Reconcile before cleanup.") }
+    if !d.pr.is_empty() {
+        let .Some(pr) = opts.pull else { fail refused("Missing live PR observation.") }
+        check_association(pr,d,pull_intent(mut db,original.id)?.repository)?
+        if pr.state == "OPEN" { fail refused("PR still open.") }
+        observe_pull(mut d,pr)
+        if !opts.dry {
+            let _ = db.exec_params("UPDATE delivery SET pr_state=?,pr_head=?,pr_target=?,observed=? WHERE work_id=?",
+                [value(d.state),value(d.pr_head),value(d.pr_target),.Int(d.observed),value(original.id)])?
+        }
+    }
     let item = original.clone()
     if opts.plan {
         item.planned = std.sys.Clock.wall().ns
         item.plan = nonce()?
-        let (plan, fingerprint) = snapshot(item)?
+        let (plan, fingerprint) = snapshot(item,d)?
         item.observed = fingerprint.clone()
         if !opts.dry { save(mut db, item, false)? }
+        if opts.rpc == "cleanup.plan" { return plan_result(plan, fingerprint) }
         return std.json.encode(plan)
     }
     if item.plan != opts.confirm || !fresh(item.planned) {
         fail refused("Unknown or expired plan. Run cleanup --plan again.")
     }
-    let (plan, fingerprint) = snapshot(item)?
+    let (plan, fingerprint) = snapshot(item,d)?
     if fingerprint != item.observed { fail refused("Worktree changed. Run cleanup --plan again.") }
     if plan.discard != opts.loss {
         fail refused("Review the warning and work at risk with --plan. Supply the matching --discard token separately.")
@@ -169,23 +197,38 @@ priv fn cleanup(mut db: bsqlite.Database, original: Work, opts: Options) -> str 
         // tombstoning this intent under the writer lock.
         if !fresh(item.planned) { fail refused("Expired plan. Run cleanup --plan again.") }
         item.phase = "cleaned"
-        save(mut db, item, false)?
+        finish_cleanup(mut db, item, opts)?
         return std.json.encode(item)
     }
     item.phase = "removing"
     item.removing_head = plan.work.head.clone()
+    let _ = db.exec("BEGIN")?
     save(mut db, item, false)?
-    let (_, current) = snapshot(original)?
+    begin_receipt(mut db, opts, item.id)?
+    let _ = db.exec("COMMIT")?
+    let (_, current) = if opts.key.is_empty() { snapshot(original,d)? } else {
+        snapshot(original,d) ?? (plan.clone(), "")
+    }
     if current != fingerprint || !fresh(item.planned) {
+        if !opts.key.is_empty() {
+            // Git has not run. Invalidate the plan and cancel only this
+            // invocation's pending intent atomically under writer.lock.
+            let unchanged = original.clone()
+            unchanged.plan = ""
+            let _ = db.exec("BEGIN")?
+            save(mut db, unchanged, false)?
+            let _ = db.exec_params("DELETE FROM rpc_receipts WHERE key=? AND result=''", [value(opts.key)])?
+            let _ = db.exec("COMMIT")?
+        }
         fail refused("Worktree changed or plan expired. Run cleanup --plan again.")
     }
     let args: Vec<str> = ["worktree", "remove"]
-    if plan.work.state == "changed" { args.push("--force") }
+    if !plan.work.changes.is_empty() { args.push("--force") }
     args.push("--")
     args.push(item.path.clone())
     let _ = git(item.common, args)?
     reconcile(mut item)?
     if item.phase != "cleaned" { fail refused("Cleanup uncertain. Inspect Git registration and branch.") }
-    save(mut db, item, false)?
+    finish_cleanup(mut db, item)?
     std.json.encode(item)
 }

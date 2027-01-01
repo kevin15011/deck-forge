@@ -1,0 +1,235 @@
+namespace deck_forge
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct IssueDraft { projectId: str, requestId: str, title: str, body: str, differentIssues: Vec<i64> = [] }
+@derive(std.Json)
+priv struct DraftMatch { number: i64, title: str, url: str, state: str }
+@derive(std.Json)
+priv struct DraftNode {
+    number: i64, title: str, url: str, state: str, createdAt: str = "", body: Option<str> = .None,
+    author: Option<Entity> = .None, repository: Option<Entity> = .None
+}
+@derive(std.Json)
+priv struct DraftPage { nodes: Vec<DraftNode>, totalCount: u64 = 0, pageInfo: Option<Page> = .None }
+@derive(std.Json)
+priv struct DraftReceipt { number: i64, title: str, url: str, state: str = "awaiting_approval" }
+
+priv const DRAFT_CHECK: str = "query ForgeDraft($$owner:String!,$$name:String!){viewer{id} repository(owner:$$owner,name:$$name){id owner{id kind:__typename} hasIssuesEnabled activeIssues:issues(first:100,states:[OPEN],orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title url state}} closedIssues:issues(first:100,states:[CLOSED],orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title url state}} recent:issues(first:1,orderBy:{field:CREATED_AT,direction:DESC}){nodes{number title url state createdAt}}}}"
+priv const FIND_DRAFT: str = "query ForgeFindDraft($$owner:String!,$$name:String!,$$since:DateTime!,$$after:String){repository(owner:$$owner,name:$$name){id owner{id kind:__typename} recent:issues(first:25,after:$$after,states:[OPEN,CLOSED],filterBy:{since:$$since}){totalCount pageInfo{hasNextPage endCursor} nodes{number title url state body author{... on User{id}} repository{id}}}}}"
+priv const POST_DRAFT: str = "mutation ForgeCreate($$input:CreateIssueInput!){createIssue(input:$$input){issue{number title url state body author{... on User{id}} repository{id}}}}"
+priv const DRAFT_UNKNOWN: str = "{\"state\":\"unknown\"}"
+
+priv fn validate_draft(d: IssueDraft, cap: str) fails { Problem } {
+    let lower = std.text.ascii_lower_str(d.body)
+    if !opaque(d.requestId) || d.title.trim().is_empty() || d.title.len() > 512 || d.title.contains("\0") ||
+        d.body.trim().is_empty() || d.body.len() > 16384 || d.body.contains("\0") || lower.contains("deck-forge:issue:") ||
+        lower.contains("deck-forge&#") || d.differentIssues.len() > 256 || std.json.encode(d).contains(cap) { fail wire_error("INVALID") }
+    for n in d.differentIssues { if n <= 0 { fail wire_error("INVALID") } }
+}
+
+priv fn subject(title: str) -> str { std.text.ascii_lower_str(title.trim()) }
+
+priv fn suggest(mut matches: Vec<DraftMatch>, d: IssueDraft, item: DraftMatch) {
+    if matches.len() >= 10 || subject(item.title) != subject(d.title) { return }
+    for n in d.differentIssues { if n == item.number { return } }
+    for other in matches { if other.number == item.number { return } }
+    matches.push(item.clone())
+}
+
+priv struct DraftIntent { marker: str, actor: str, since: str }
+
+priv fn issue_url(c: Config, number: i64) -> str {
+    std.text.ascii_lower_str("https://github.com/${c.owner}/${c.repository}/issues/$number")
+}
+
+priv fn verified_issue(c: Config, intent: DraftIntent, node: DraftNode, title: str) -> str fails { Problem } {
+    let .Some(body) = node.body else { fail incomplete() }
+    if !(node.repository is .Some(repo) && repo.id == c.repositoryId) ||
+        !(node.author is .Some(actor) && actor.id == intent.actor) || node.number <= 0 ||
+        !body.contains("<!-- deck-forge:issue:v1:${intent.marker} -->") || body.split("deck-forge:issue:").len() != 2 ||
+        std.text.ascii_lower_str(node.url) != issue_url(c,node.number) { fail incomplete() }
+    std.json.encode(DraftReceipt { number: node.number, title: title.clone(), url: node.url.clone() })
+}
+
+// Use the newest issue's creation time before submission, including ties.
+// GitHub's issue connection covers edits and closures without search indexing.
+priv fn find_draft(c: Config, env: Vec<str>, until: u64, intent: DraftIntent, title: str) -> str needs { std.sys.Process } fails { Problem } {
+    let pages = Pages { seen: Set.new<str>() }
+    let numbers = Set.new<i64>()
+    let answer = ""
+    loop {
+        let args: Vec<str> = ["-f","since=${intent.since}"]
+        if !pages.cursor.is_empty() { args.push("-f"); args.push("after=${pages.cursor}") }
+        let repo = graphql(c,env,until,FIND_DRAFT,args,true)?
+        let .Some(page) = repo.recent else { fail incomplete() }
+        let .Some(info) = page.pageInfo else { fail incomplete() }
+        if page.totalCount > 3000 { fail incomplete() }
+        for node in page.nodes {
+            if !numbers.insert(node.number) { fail incomplete() }
+            let .Some(body) = node.body else { fail incomplete() }
+            if body.contains("deck-forge:issue:v1:${intent.marker}") {
+                if !answer.is_empty() { fail incomplete() }
+                answer = verified_issue(c,intent,node,title)?
+            }
+        }
+        if !next_page(mut pages,info,page.totalCount,numbers.len(),page.nodes.len())? { break }
+    }
+    if answer.is_empty() { fail incomplete() }
+    answer
+}
+
+@derive(std.Json)
+priv struct IssueInput { repositoryId: str, title: str, body: str }
+@derive(std.Json)
+priv struct PostedIssue { issue: DraftNode }
+@derive(std.Json)
+priv struct IssueData { createIssue: Option<PostedIssue> }
+@derive(std.Json)
+priv struct IssueFailure { type: str = "" }
+@derive(std.Json)
+priv struct IssueResponse { data: Option<IssueData> = .None, errors: Vec<IssueFailure> = [] }
+
+priv fn post_draft(c: Config, env: Vec<str>, until: u64, intent: DraftIntent, d: IssueDraft) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let input = IssueInput { repositoryId: c.repositoryId.clone(), title: d.title.clone(),
+        body: "${d.body}\n\n<!-- deck-forge:issue:v1:${intent.marker} -->" }
+    let cmd = std.sys.command("gh")
+    cmd.cwd = "/"
+    cmd.env = .Some(env.clone())
+    cmd.args = ["api","graphql","--hostname","github.com","-H","X-Github-Next-Global-ID: 1","--method","POST","--include","--input","-"]
+    cmd.timeout_ns = until.saturating_sub(std.sync.wait_clock_ns())
+    if cmd.timeout_ns == 0 { fail incomplete() }
+    let payload = "{\"query\":${std.json.encode(POST_DRAFT)},\"variables\":{\"input\":${std.json.encode(input)}}}"
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    child.write_all(payload) catch { _ => {
+        std.sys.IoChild.abort(move child)
+        fail incomplete()
+    } }
+    let result = std.sys.IoChild.close(move child)?
+    if result.timed_out { fail incomplete() }
+    let .Code { code } = result.status else { fail incomplete() }
+    // Classify HTTP rejections from the status line, never from server text.
+    let parts = result.stdout.replace("\r\n","\n").split("\n\n")
+    if parts.len() < 2 || !parts[0].starts_with("HTTP/") { fail incomplete() }
+    let status = parts[0].split("\n")[0].split(" ")
+    if status.len() < 2 { fail incomplete() }
+    if one_of(status[1],"400 401 403 404 410 422 429") { return "rejected" }
+    if status[1] != "200" || parts.len() != 2 { fail incomplete() }
+    let p = std.json.Pull.new(parts[1])
+    if !(unique_fields(mut p,0) ?? false) || !p.at_end() { fail incomplete() }
+    let reply: IssueResponse = std.json.decode(parts[1]) catch { _ => fail incomplete() }
+    if reply.data is .Some(data) && data.createIssue is .Some(created) {
+        if !reply.errors.is_empty() || code != 0 { fail incomplete() }
+        return verified_issue(c,intent,created.issue,d.title)?
+    }
+    if reply.errors.len() == 1 && one_of(reply.errors[0].type,"FORBIDDEN NOT_FOUND UNPROCESSABLE INVALID BAD_USER_INPUT RATE_LIMITED") { return "rejected" }
+    fail incomplete()
+}
+
+priv fn draft_answer(answer: str) -> str fails { Problem } {
+    if answer == "rejected" { fail wire_error("GITHUB_REJECTED") }
+    answer.clone()
+}
+
+priv fn author_issue(opts: Options, common: str, original: str, a: Automation, c: Config, d: IssueDraft) -> str needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let path = "${opts.state}/forge.db"
+    let project = digest(common)
+    let content = "${digest(d.title)}:${digest(d.body)}"
+    let payload = digest("${a.binding}:$content")
+    let writer = "${opts.state}/writer.lock"
+    // Serialize submissions without taking the long reconciliation lock.
+    std.sys.Fs.with_lock("${opts.state}/author-$project.lock", .ExclusiveNonBlocking, || -> str {
+        let prior: Option<DraftIntent> = .None
+        let local: Vec<DraftMatch> = []
+        {
+            let db = bsqlite.Database.open(path)?
+            defer bsqlite.Database.close(move db)
+            if scalar(db.query("PRAGMA user_version")?) == 8 {
+                let rows = db.query_params("SELECT payload,repository,actor,marker,since,result FROM authored WHERE project=? AND request=?", [value(project),value(d.requestId)])?
+                if !rows.is_empty() {
+                    let v = rows.rows[0].vals
+                    // Rebinding preserves the salt for requests from the old host.
+                    let parts = field(v[0])?.split(":")
+                    let expected = if parts.len() == 2 { digest("${parts[0]}:$content") } else { payload.clone() }
+                    if parts[parts.len()-1] != expected || field(v[1])? != c.repositoryId { fail wire_error("CONFLICT") }
+                    let answer = field(v[5])?
+                    if !answer.is_empty() { return draft_answer(answer)? }
+                    prior = .Some(DraftIntent { actor: field(v[2])?, marker: field(v[3])?, since: field(v[4])? })
+                } else {
+                    let saved = db.query_params("SELECT result FROM authored WHERE repository=? AND subject=? AND result NOT IN ('','rejected') ORDER BY rowid DESC LIMIT 56", [value(c.repositoryId),value(digest(subject(d.title)))])?
+                    for row in saved.rows {
+                        let receipt: DraftReceipt = std.json.decode(field(row.vals[0])?) catch { _ => fail wire_error("STORAGE") }
+                        suggest(mut local,d,DraftMatch { number: receipt.number, title: receipt.title.clone(), url: receipt.url.clone(), state: "OPEN" })
+                    }
+                }
+            }
+        }
+        let intent: DraftIntent = if prior is .Some(saved) { saved.clone() } else {
+            let repo = graphql(c,a.env,opts.until,DRAFT_CHECK,[],true) catch {
+                Problem { wire: "UNAUTHORIZED", .. } => fail wire_error("UNAUTHORIZED"),
+                Problem { message: "repository_changed", .. } => fail wire_error("STALE"),
+                Problem { message: "owner_changed", .. } => fail wire_error("STALE"),
+                _ => fail wire_error("GITHUB_UNAVAILABLE"),
+            }
+            if !repo.hasIssuesEnabled { fail wire_error("GITHUB_REJECTED") }
+            let .Some(active) = repo.activeIssues else { fail wire_error("GITHUB_UNAVAILABLE") }
+            let .Some(closed) = repo.closedIssues else { fail wire_error("GITHUB_UNAVAILABLE") }
+            let .Some(recent) = repo.recent else { fail wire_error("GITHUB_UNAVAILABLE") }
+            require_node(repo.actor) catch { _ => fail wire_error("GITHUB_UNAVAILABLE") }
+            if active.nodes.len() > 100 || closed.nodes.len() > 100 || recent.nodes.len() > 1 ||
+                (!recent.nodes.is_empty() && recent.nodes[0].createdAt.is_empty()) { fail wire_error("GITHUB_UNAVAILABLE") }
+            let matches: Vec<DraftMatch> = []
+            for page in [active.clone(),closed.clone()] {
+                for node in page.nodes {
+                    if node.number <= 0 || !one_of(node.state,"OPEN CLOSED") ||
+                        std.text.ascii_lower_str(node.url) != issue_url(c,node.number) { fail wire_error("GITHUB_UNAVAILABLE") }
+                    suggest(mut matches,d,DraftMatch { number: node.number, title: node.title.clone(), url: node.url.clone(), state: node.state.clone() })
+                }
+            }
+            for item in local { suggest(mut matches,d,item) }
+            if !matches.is_empty() { return "{\"state\":\"possible_duplicate\",\"matches\":${std.json.encode(matches)}}" }
+            let since = if recent.nodes.is_empty() { "1970-01-01T00:00:00Z" } else { recent.nodes[0].createdAt.clone() }
+            let fresh = DraftIntent { actor: repo.actor.clone(), marker: nonce()?, since }
+            std.sys.Fs.with_lock(writer,.ExclusiveNonBlocking,|| -> () {
+                if common_dir(opts.project,opts.until)? != common || identity(common)? != original { fail wire_error("STALE") }
+                let db = bsqlite.Database.open_rw(path)?
+                defer bsqlite.Database.close(move db)
+                prepare(mut db,false)?
+                let current = automation_snapshot(mut db,opts,project,a.binding)?
+                let config: Config = std.json.decode(current.config) catch { _ => fail wire_error("STALE") }
+                if config.repositoryId != c.repositoryId { fail wire_error("STALE") }
+                if !connected() || std.sync.wait_clock_ns() >= opts.until { fail wire_error("UNSAFE") }
+                let _ = db.exec_params("INSERT INTO authored(project,request,repository,payload,actor,marker,since,subject) VALUES(?,?,?,?,?,?,?,?)",
+                    [value(project),value(d.requestId),value(c.repositoryId),value(payload),value(fresh.actor),value(fresh.marker),value(fresh.since),value(digest(subject(d.title)))])?
+            })?
+            fresh
+        }
+        // After the intent commits, a failed lookup, transport or receipt
+        // write leaves the original intent as the only safe recovery path.
+        let answer = settle_draft(c,a.env,opts.until,intent,d,prior is .Some(_),writer,path) ?? DRAFT_UNKNOWN.clone()
+        draft_answer(answer)?
+    })?
+}
+
+priv fn settle_draft(c: Config, env: Vec<str>, until: u64, intent: DraftIntent, d: IssueDraft, retry: bool, writer: str, path: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let answer = if retry {
+        find_draft(c,env,until,intent,d.title)?
+    } else {
+        post_draft(c,env,until,intent,d)?
+    }
+    loop {
+        let saved = std.sys.Fs.with_lock(writer,.ExclusiveNonBlocking,|| -> bool {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            prepare(mut db,false)?
+            db.exec_params("UPDATE authored SET result=? WHERE marker=? AND result=''",[value(answer),value(intent.marker)])? == 1
+        }) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => false,
+            _ => ?,
+        }
+        if saved { break }
+        if std.sync.wait_clock_ns() >= until { fail incomplete() }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    answer
+}

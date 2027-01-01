@@ -1,0 +1,212 @@
+namespace deck_forge
+
+priv struct Change { path: str, revision: str, blob: str }
+priv struct Candidate {
+    subject: str = "", summary: str = "", finding: str = "", total: u64 = 0
+}
+
+priv fn alphanumeric(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn credential_token(text: str, prefix: str, minimum: u64, extended: bool = false) -> bool {
+    let offset: u64 = 0
+    while offset < text.len() {
+        let index = text[offset..text.len()].find(prefix) catch { std.NotFound => return false }
+        let start = offset + index
+        offset = start + prefix.len()
+        if start != 0 && (alphanumeric(text.byte(start-1)) || text.byte(start-1) == 95) { continue }
+        if text.len()-offset < minimum { return false }
+        let valid = for i in offset..offset+minimum {
+            let b = text.byte(i)
+            if !alphanumeric(b) && !(extended && (b == 45 || b == 95)) { break false }
+            if (prefix == "AKIA" || prefix == "ASIA") && b > 90 { break false }
+        } else { true }
+        if valid { return true }
+    }
+    false
+}
+
+priv fn url_password(text: str) -> bool {
+    let offset: u64 = 0
+    while offset < text.len() {
+        let index = text[offset..text.len()].find("://") catch { std.NotFound => return false }
+        offset += index + 3
+        let password: u64 = 0
+        for i in offset..text.len() {
+            let b = text.byte(i)
+            if b == 64 {
+                if password != 0 && i > password { return true }
+                break
+            }
+            if b <= 32 || b >= 127 || "/?#\"'<>[]{}\\,;()\u{0060}".contains(text[i..i+1]) { break }
+            if b == 58 && password == 0 { password = i+1 }
+        }
+    }
+    false
+}
+
+priv fn secret(text: str) -> bool {
+    for header in ["-----BEGIN PRIVATE KEY", "-----BEGIN RSA PRIVATE KEY", "-----BEGIN OPENSSH PRIVATE KEY", "-----BEGIN DSA PRIVATE KEY", "-----BEGIN EC PRIVATE KEY", "-----BEGIN ENCRYPTED PRIVATE KEY", "-----BEGIN PGP PRIVATE KEY"] {
+        if text.contains(header) { return true }
+    }
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_"] {
+        if credential_token(text,prefix,36) { return true }
+    }
+    for prefix in ["xoxb-", "xoxp-", "sk-proj-", "glpat-", "github_pat_"] {
+        if credential_token(text,prefix,20,true) { return true }
+    }
+    credential_token(text,"AKIA",16) || credential_token(text,"ASIA",16) || url_password(text)
+}
+
+priv fn sensitive(path: str) -> bool {
+    for part in std.text.ascii_lower_str(path).split("/") {
+        if one_of(part,".env .npmrc .netrc .git-credentials credentials credentials.json id_rsa id_ed25519 id_ecdsa id_dsa .pypirc") ||
+            part.starts_with(".env.") || part.ends_with(".pem") || part.ends_with(".key") || part.ends_with(".p12") || part.ends_with(".pfx") { return true }
+    }
+    false
+}
+
+priv fn finding(mut result: Candidate, rule: str, path: str, revision: str) {
+    if result.finding.len() > 2048 { return }
+    let label = if secret(path) || !printable(path) || path.len() > 512 { "[redacted]" } else { path.clone() }
+    if !result.finding.is_empty() { result.finding.push("\n") }
+    result.finding.push("$rule $revision $label")
+}
+
+priv fn copied(path: str, manifests: Vec<str>) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    for approved in manifests { if std.text.ascii_lower_str(approved) == lower { return true } }
+    false
+}
+
+priv fn clean_candidate(tree: Work, manifests: Vec<str>, until: u64) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let path = tree.path
+    let changes = git(path,["status","--porcelain=v2","-z","--no-renames","--untracked-files=all","--ignore-submodules=none"],until)?
+    if !changes.is_empty() { fail refused("dirty_checkout") }
+    check_admin("${tree.common}/worktrees/${tree.id}") catch { Problem { .. } => fail refused("dirty_checkout"), _ => ? }
+    for entry in split_paths(git(path,["ls-files","-v","-z","--stage","--"],until)?) {
+        if !entry.starts_with("H ") { fail refused("dirty_checkout") }
+        let parts = entry.split("\t")
+        if parts.len() != 2 { fail refused("unsafe_path") }
+        if copied(parts[1],manifests) { fail refused("copied_file") }
+    }
+}
+
+priv fn ancestry(root: str, base: str, head: str, until: u64) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    if line(invoke(root,["merge-base",base.clone(),head.clone()],true,until)?) != base { fail refused("history_changed") }
+}
+
+priv fn changed_blobs(tree: Work, revisions: Vec<str>, manifests: Vec<str>, until: u64, mut result: Candidate) -> Vec<Change> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let changes: Vec<Change> = []
+    let paths = Set.new<str>()
+    let count: u64 = 0
+    for rev in revisions {
+        let fields = split_paths(git(tree.path,["diff-tree","--no-commit-id","--no-ext-diff","--no-textconv","-r","-z","--raw","--no-abbrev","--no-renames",rev.clone(),"--"],until)?)
+        let i: u64 = 0
+        while i < fields.len() {
+            let meta = fields[i].split(" ")
+            if meta.len() != 5 || i+1 >= fields.len() || !oid(meta[3]) { fail refused("unsafe_path") }
+            let path = fields[i+1].clone()
+            i += 2
+            if paths.insert(path.clone()) { count += 1 }
+            if count > 200 { fail refused("path_limit") }
+            let lower = std.text.ascii_lower_str(path)
+            if !printable(path) || path.contains("\\") { fail refused("unsafe_path") }
+            for part in lower.split("/") {
+                if part.is_empty() || one_of(part,". .. .git") || part.ends_with(".") || part.ends_with(" ") { fail refused("unsafe_path") }
+            }
+            if !one_of(meta[0],":000000 :100644 :100755") || !one_of(meta[1],"000000 100644 100755") { fail refused("unsupported_mode") }
+            if copied(path,manifests) {
+                let label = if secret(path) { "[redacted]" } else { path.clone() }
+                fail refused("copied_file $rev $label")
+            }
+            if lower.starts_with(".github/workflows/") || lower.starts_with(".github/actions/") || lower == ".gitmodules" {
+                finding(mut result,"protected_path",path,rev)
+            }
+            if meta[1] != "000000" {
+                if sensitive(path) || secret(path) { finding(mut result,"secret_detected",path,rev) }
+                changes.push(Change { path, revision: rev.clone(), blob: meta[3].clone() })
+            }
+        }
+    }
+    changes
+}
+
+priv fn scan_object(tree: Work, change: Change, mut result: Candidate, until: u64) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let id = change.blob
+    let size = std.num.parse_u64(line(git(tree.path,["cat-file","-s",id.clone()],until)?)) catch { _ => fail refused("local_read") }
+    result.total += size
+    if size > 4194304 || result.total > 16777216 {
+        finding(mut result,"unsupported_content",change.path,change.revision)
+        return
+    }
+    let data = git(tree.path,["cat-file","blob",id.clone()],until) catch {
+        Problem { message, .. } => {
+            if !message.starts_with("Invalid UTF-8") { fail refused("local_read") }
+            finding(mut result,"unsupported_content",change.path,change.revision)
+            return
+        }, _ => ?,
+    }
+    if data.starts_with("version https://git-lfs.github.com/spec/") { fail refused("lfs_pointer") }
+    if data.contains("\0") { finding(mut result,"unsupported_content",change.path,change.revision) }
+    if secret(data) { finding(mut result,"secret_detected",change.path,change.revision) }
+}
+
+priv fn verify_history(tree: Work, head: str, manifests: Vec<str>, rules: Rules, until: u64) -> Candidate needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    clean_candidate(tree,manifests,until)?
+    if tree.base == head { fail refused("no_commit") }
+    ancestry(tree.path,tree.base,head,until)?
+    let range = "${tree.base}..$head"
+    let revisions = git(tree.path,["rev-list","--reverse","--max-count=51",range.clone(),"--"],until)?.lines()
+    if revisions.len() > 50 { fail refused("commit_limit") }
+    if !git(tree.path,["rev-list","--merges","--max-count=1",range.clone(),"--"],until)?.is_empty() { fail refused("merge_commit") }
+    if git(tree.path,["diff","--no-ext-diff","--no-textconv","--no-renames","--name-only","-z",range,"--"],until)?.is_empty() { fail refused("empty_diff") }
+    let result = Candidate {}
+    let changes = changed_blobs(tree,revisions,manifests,until,mut result)?
+    let seen = Set.new<str>()
+    for change in changes {
+        if seen.insert(change.blob.clone()) { scan_object(tree,change,mut result,until)? }
+    }
+    for rev in revisions {
+        let raw = git(tree.path,["cat-file","commit",rev.clone()],until) catch {
+            Problem { message, .. } => {
+                if !message.starts_with("Invalid UTF-8") { fail refused("local_read") }
+                finding(mut result,"unsupported_content","[commit]",rev)
+                if result.subject.is_empty() { fail refused(result.finding) }
+                continue
+            }, _ => ?,
+        }
+        let parts = raw.split("\n\n")
+        if parts.len() < 2 { fail refused("invalid_commit") }
+        let subject = parts[1].split("\n")[0].clone()
+        if !printable(subject) || subject.trim().is_empty() { fail refused("invalid_commit") }
+        if rules.commit.source != "default" && rules.commit.value.contains("{task}") {
+            let fields = rules.commit.value.split("{task}")
+            if fields.len() != 2 || !subject.starts_with(fields[0]) || !subject.ends_with(fields[1]) { fail refused("commit_convention") }
+        }
+        if secret(raw) { finding(mut result,"secret_detected","[commit]",rev) }
+        if result.subject.is_empty() { result.subject = subject.clone() }
+        if result.summary.len() + subject.len() > 32768 { fail refused("invalid_template") }
+        result.summary.push("- $subject\n")
+    }
+    result
+}
+
+test "credential findings are conservative" {
+    assert secret("https://user:key@example.org/repo")
+    assert sensitive("config/.env.local")
+    assert !secret("password = placeholder")
+}
+
+test "credential boundaries distinguish ordinary source from tokens and URL passwords" {
+    assert !secret("echo $$npm_config_registry\nREGION=ASIA")
+    assert !secret("{\"homepage\":\"https://example.org\", \"@scope/x\":\"1\"}")
+    assert !secret("ssh://git@github.com/owner/repo")
+    let suffix = "SYNTHETICSYNTHETICSYNTHETICSYNTHETIC"
+    assert !secret("xghp_$suffix")
+    assert !secret("ghp_short")
+    assert secret("ghp_$suffix")
+    assert secret("https://name:synthetic@example.org/path")
+    assert secret("-----BEGIN PRIVATE KEY-----")
+}

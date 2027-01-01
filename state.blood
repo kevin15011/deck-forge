@@ -1,10 +1,13 @@
 namespace deck_forge
 
-// One row is the atomic unit of recovery, including any pending operation.
+priv const WORKFLOW_TABLE: str = "CREATE TABLE workflow(work_id TEXT PRIMARY KEY REFERENCES issues(work_id), mentions TEXT NOT NULL DEFAULT '[]', plan TEXT NOT NULL DEFAULT '', fingerprint TEXT NOT NULL DEFAULT '', analysis_key TEXT NOT NULL DEFAULT '', failures INTEGER NOT NULL DEFAULT 0, preparations INTEGER NOT NULL DEFAULT 0, deferrals INTEGER NOT NULL DEFAULT 0, git_reads INTEGER NOT NULL DEFAULT 0, known_work TEXT NOT NULL DEFAULT '[]', due INTEGER NOT NULL DEFAULT 0, command TEXT NOT NULL DEFAULT '', stopped INTEGER NOT NULL DEFAULT 1)"
+
+// Preserve the v1 JSON shape, including the cleanup intent and copy manifest.
 @derive(std.Json)
 priv struct Work {
     id: str, task: str, path: str, branch: str, target: str, base: str,
     common: str, repository: str, registration: str = "", phase: str = "creating",
+    copy_ignored: Vec<str> = [], copy_complete: bool = false,
     plan: str = "", observed: str = "", planned: i64 = 0, removing_head: str = ""
 }
 
@@ -19,10 +22,25 @@ priv fn scalar(rows: bsqlite.RowSet) -> i64 {
     -1
 }
 
-priv fn prepare(mut db: bsqlite.Database, dry: bool) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+@derive(std.Json)
+priv struct LegacyChecks { expectedChecks: Vec<str> = [] }
+
+// Schema 5 wrote canonical JSON with expectedChecks as a list of names.
+// Preserve all other settings, including the original reviewer identities.
+priv fn upgrade_checks(raw: str) -> str fails { Problem } {
+    let old: LegacyChecks = std.json.decode(raw) ?? LegacyChecks {}
+    if old.expectedChecks.is_empty() { return raw.clone() }
+    let parts = raw.split("\"expectedChecks\":${std.json.encode(old.expectedChecks)}")
+    if parts.len() != 2 { fail wire_error("STORAGE") }
+    let checks: Vec<ExpectedCheck> = []
+    for name in old.expectedChecks { checks.push(ExpectedCheck { context: name.clone(), kind: "either" }) }
+    "${parts[0]}\"expectedChecks\":${std.json.encode(checks)}${parts[1]}"
+}
+
+priv fn prepare(mut db: bsqlite.Database, observe: bool) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let version = scalar(db.query("PRAGMA user_version")?)
-    if version != 1 && version != 0 { fail refused("Unknown schema. Check the Forge version.") }
-    if dry { return }
+    if version < 0 || version > 8 { fail refused("Unknown schema. Check the Forge version.") }
+    if observe { return }
     let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?
     let mode = db.query("PRAGMA journal_mode")?
     let wal = if mode.len() == 1 && mode.rows[0].vals[0] is .Text(s) { (s.to_str() ?? "") == "wal" } else { false }
@@ -31,6 +49,59 @@ priv fn prepare(mut db: bsqlite.Database, dry: bool) needs { std.sys.Fs } fails 
     }
     if version == 0 {
         let _ = db.exec("BEGIN; CREATE TABLE worktrees(id TEXT PRIMARY KEY, record TEXT NOT NULL); PRAGMA user_version=1; COMMIT;")?
+    }
+    if version < 2 {
+        let _ = db.exec("BEGIN")?
+        let _ = db.exec("CREATE TABLE projects(id TEXT PRIMARY KEY, capacity INTEGER NOT NULL DEFAULT 1 CHECK(capacity>=0), last_start INTEGER NOT NULL DEFAULT 0)")?
+        let _ = db.exec("CREATE TABLE work_items(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), source_key TEXT NOT NULL, state TEXT NOT NULL, previous TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', reserved INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0, UNIQUE(project_id,source_key))")?
+        let _ = db.exec("CREATE TABLE attempts(operation_key TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES work_items(id), kind TEXT NOT NULL, expected TEXT NOT NULL, outcome TEXT NOT NULL, receipt TEXT NOT NULL DEFAULT '', started INTEGER NOT NULL, finished INTEGER)")?
+        let _ = db.exec("CREATE TABLE queue(seq INTEGER PRIMARY KEY, work_id TEXT NOT NULL REFERENCES work_items(id), action TEXT NOT NULL, priority INTEGER NOT NULL, dependencies TEXT NOT NULL, eligible INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '', UNIQUE(work_id,action))")?
+        let _ = db.exec("CREATE TABLE runs(id TEXT PRIMARY KEY, started INTEGER NOT NULL, at_ns INTEGER NOT NULL, reason TEXT NOT NULL)")?
+        let _ = db.exec("PRAGMA user_version=2; COMMIT")?
+    }
+    if version < 3 {
+        let _ = db.exec("BEGIN; CREATE TABLE rpc_receipts(key TEXT PRIMARY KEY, payload TEXT NOT NULL, work_id TEXT NOT NULL, operation TEXT NOT NULL, result TEXT NOT NULL DEFAULT ''); CREATE INDEX receipts_work ON rpc_receipts(work_id); PRAGMA user_version=3; COMMIT")?
+    }
+    if version < 4 {
+        let _ = db.exec("BEGIN")?
+        let _ = db.exec("CREATE TABLE automation(project TEXT PRIMARY KEY REFERENCES projects(id), binding TEXT NOT NULL, revision INTEGER NOT NULL, enabled INTEGER NOT NULL, config TEXT NOT NULL, policy INTEGER NOT NULL, last_issue INTEGER NOT NULL DEFAULT 0)")?
+        let _ = db.exec("CREATE TABLE issues(repository TEXT NOT NULL, issue TEXT NOT NULL, number INTEGER NOT NULL, work_id TEXT NOT NULL UNIQUE REFERENCES work_items(id), revision INTEGER NOT NULL, config TEXT NOT NULL, PRIMARY KEY(repository,issue))")?
+        let _ = db.exec("PRAGMA user_version=4; COMMIT")?
+    }
+    if version < 5 {
+        let _ = db.exec("BEGIN")?
+        let _ = db.exec(WORKFLOW_TABLE)?
+        let _ = db.exec("INSERT INTO workflow(work_id) SELECT work_id FROM issues")?
+        let _ = db.exec("PRAGMA user_version=5; COMMIT")?
+    }
+    if version < 6 {
+        let _ = db.exec("BEGIN; UPDATE automation SET enabled=0")?
+        // Rebuild both sides of the foreign key in the schema 6 transaction.
+        let _ = db.exec("ALTER TABLE workflow RENAME TO old_workflow; ALTER TABLE issues RENAME TO old_issues")?
+        let _ = db.exec("CREATE TABLE issues(repository TEXT NOT NULL, issue TEXT, number INTEGER, work_id TEXT PRIMARY KEY NOT NULL REFERENCES work_items(id), revision INTEGER NOT NULL, config TEXT NOT NULL, manual TEXT, UNIQUE(repository,issue), CHECK((issue IS NULL)=(number IS NULL) AND (issue IS NULL)=(manual IS NOT NULL)))")?
+        let _ = db.exec("INSERT INTO issues(repository,issue,number,work_id,revision,config) SELECT repository,issue,number,work_id,revision,config FROM old_issues")?
+        let _ = db.exec(WORKFLOW_TABLE)?
+        let _ = db.exec("INSERT INTO workflow SELECT * FROM old_workflow; DROP TABLE old_workflow; DROP TABLE old_issues")?
+        for table in ["automation","issues"] {
+            for row in db.query("SELECT DISTINCT config FROM $table")?.rows {
+                let raw = field(row.vals[0])?
+                let normalized = upgrade_checks(raw)?
+                if normalized != raw { let _ = db.exec_params("UPDATE $table SET config=? WHERE config=?",[value(normalized),value(raw)])? }
+            }
+        }
+        let _ = db.exec("CREATE TABLE delivery(work_id TEXT PRIMARY KEY REFERENCES issues(work_id), session_host TEXT NOT NULL DEFAULT '', production_config TEXT NOT NULL DEFAULT '', production_issue TEXT NOT NULL DEFAULT '', accepted_digest TEXT NOT NULL DEFAULT '', hook_digest TEXT NOT NULL DEFAULT '', push_rejections INTEGER NOT NULL DEFAULT 0, observed_digest TEXT NOT NULL DEFAULT '', target_oid TEXT NOT NULL DEFAULT '', candidate_oid TEXT NOT NULL DEFAULT '', published_oid TEXT NOT NULL DEFAULT '', marker TEXT UNIQUE, pr_id TEXT UNIQUE, pr_number INTEGER CHECK(pr_number>0), pr_state TEXT NOT NULL DEFAULT '', pr_head TEXT NOT NULL DEFAULT '', pr_target TEXT NOT NULL DEFAULT '', observed INTEGER NOT NULL DEFAULT 0, sources TEXT NOT NULL DEFAULT '', empty_reads INTEGER NOT NULL DEFAULT 0, evidence_digest TEXT NOT NULL DEFAULT '', evidence_summary TEXT NOT NULL DEFAULT '{}', review_due INTEGER NOT NULL DEFAULT 0, notified INTEGER NOT NULL DEFAULT 0, findings TEXT NOT NULL DEFAULT '', fix_digest TEXT NOT NULL DEFAULT '', fix_proposal TEXT NOT NULL DEFAULT '', fix_analysis_key TEXT NOT NULL DEFAULT '', fix_failures INTEGER NOT NULL DEFAULT 0, corrections INTEGER NOT NULL DEFAULT 0 CHECK(corrections BETWEEN 0 AND 3), last_classes TEXT NOT NULL DEFAULT '[]')")?
+        let _ = db.exec("INSERT INTO delivery(work_id,production_config,production_issue) SELECT i.work_id,i.config,f.fingerprint FROM issues i JOIN workflow f ON i.work_id=f.work_id WHERE f.command!='' OR EXISTS(SELECT 1 FROM attempts a WHERE a.work_id=i.work_id AND a.kind='session.send')")?
+        let _ = db.exec("INSERT OR IGNORE INTO delivery(work_id) SELECT work_id FROM issues; UPDATE work_items SET previous=state,state='attention',reason='publication_consent' WHERE state='publishing'; PRAGMA user_version=6; COMMIT")?
+    }
+    if version < 7 {
+        // Re-observe unfinished requests under current authorization. Never reset
+        // admitted turns, saved plans, correction history or unknown outcomes.
+        let _ = db.exec("BEGIN; CREATE TABLE pending(work_id TEXT PRIMARY KEY REFERENCES workflow(work_id), id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, revision INTEGER NOT NULL, fingerprint TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL)")?
+        let _ = db.exec("CREATE TABLE decisions(id TEXT PRIMARY KEY,work_id TEXT NOT NULL,payload TEXT NOT NULL,receipt TEXT NOT NULL)")?
+        let _ = db.exec("UPDATE workflow SET failures=0,due=0 WHERE plan='' AND command='' AND work_id IN (SELECT id FROM work_items WHERE state='queued'); UPDATE workflow SET due=0 WHERE work_id IN (SELECT work_id FROM delivery WHERE findings!='' AND fix_proposal=''); PRAGMA user_version=7; COMMIT")?
+    }
+    if version < 8 {
+        let _ = db.exec("BEGIN; CREATE TABLE authored(project TEXT NOT NULL, request TEXT NOT NULL, repository TEXT NOT NULL, payload TEXT NOT NULL, actor TEXT NOT NULL, marker TEXT UNIQUE NOT NULL, since TEXT NOT NULL, subject TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', PRIMARY KEY(project,request)); CREATE INDEX authored_subject ON authored(repository,subject); PRAGMA user_version=8; COMMIT")?
     }
 }
 

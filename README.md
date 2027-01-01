@@ -2,25 +2,233 @@
 
 Manage local Git worktrees without Deck or GitHub. Each task starts on a new
 branch at a pinned commit. Forge leaves the main checkout alone and keeps
-branches after cleanup. It does not copy ignored files.
+branches after cleanup. Ignored-file copying is opt-in.
+For the private Deck child, launch arguments, operation support and crash
+recovery rules, see [protocol v1](protocol-v1.md).
+
+## Manual tasks in Deck
+
+Use `work.create` with `openPr: false` for a local worktree only.
+
+To request a PR, save the project configuration with `manualPublication: true`
+after the user approves branch creation, publication and up to three corrections
+with the selected profile. This setting defaults to false. Send `work.create`
+with `openPr: true`, a title, task, unique key and `dryRun: false`. The receipt
+contains the queued work ID. Retry a lost reply with the same key and arguments.
+
+To preview either PR creation or reconciliation, set `dryRun: true` on
+both the work channel and the request. For a fresh key, `openPr: true`
+checks local consent and configuration and returns `state: preview`.
+Reconciliation reports the next step or wait per unfinished item and
+`remote_not_refreshed`. Neither preview changes state, contacts a peer,
+or grants permission. Manual and scheduled issue scans still read GitHub.
+
+Schedule `run` with trigger `reconcile` even when issue scanning is off. The
+task shares the issue queue, execution limits and checks. Its PR carries the
+Forge marker without an issue link. To withdraw permission, save the settings
+with `manualPublication: false`. Forge keeps observing outstanding operations
+and stops starting new effects for these tasks.
+
+## GitHub issue queue
+
+The private RPC child can create, preview and queue issues on GitHub.com. Give the
+launcher a trusted PATH containing the user's authenticated `gh` and its
+normal home or credential configuration. Manual worktrees need neither. Cleanup of a published worktree rechecks GitHub.
+
+An ordinary Deck session can [create an issue](protocol-v1.md#creating-an-issue)
+with `issue.create` once the project's GitHub settings are saved, even with
+automation off. Inspect possible duplicates first. If the reply is lost,
+retry with the same request ID, title and body. Forge adds a hidden recovery
+marker and leaves the issue unlabelled. To approve it for automation, an
+allowed account must apply the management label.
+
+Start with `config.get`, save the approved repository, label, user IDs and
+project settings with `config.set`, then preview `run` on a dry-run channel.
+Automation starts disabled. Enabling with `enabled.set` verifies the IDs.
+Every configuration replacement turns automation off again. Organization
+repositories require explicit human users.
+
+Manual and scheduled runs report a decision per issue and share one durable
+queue. Deck schedules separate `reconcile` runs with fresh keys. Each call
+observes existing sessions, advances reserved work, selects planned work and
+offers a decision for an eligible queued item. Forge never calls a model.
+Deck checks `work.list` for a changed pending fingerprint. A visible Deck
+session reads `work.context` and submits `work.decide`. A single `start`
+stores instructions and acceptance criteria for an issue or manual PR task.
+Reconciliation creates the worktree and session, sends the first turn and
+publishes verified changes without asking the user to confirm each step.
+Pending decisions consume no execution slots. After a lost reply, retry the
+same decision ID and arguments to recover the receipt.
+Follow `nextWakeAt` until work settles. Only automation `copyPaths` authorizes
+unattended copying.
+
+After a Deck store replacement, `config.get` can report `UNAUTHORIZED` with
+message `deck_host_changed`. Use [`host.rebind`](protocol-v1.md#rebinding-a-changed-host)
+to recover the saved settings. Scans and manual publication stay off until
+settings are saved or scanning is enabled again. Existing sessions remain
+on the old host.
+
+If Deck changes operation stores or cannot establish what happened to a
+session request, Forge holds the work in attention with `deck_host_changed`
+or `operation_unknown`. Inspect the session in Deck before intervening.
+Forge keeps the slot reserved and does not repeat the request.
+
+Only after you verify that no session is still running, use protocol v1
+`work.inspect` to read `heldRequest`. Send [`work.release`](protocol-v1.md#releasing-held-work)
+with its operation key and revision, the project and work IDs, a fresh key,
+`expectedState: "attention"` and `noSessionRunning: true`. This works even
+with scanning disabled. Forge abandons the request locally and frees the
+slot. It cannot stop a session for you. The detached work keeps its branch,
+checkout, history and issue association. Use ordinary cleanup separately.
+
+**Enabling automation authorizes Forge to create and update its own GitHub
+branches, open pull requests and run up to three correction turns per PR with
+the selected profile.** Schema 6 disables previously enabled projects for
+renewed consent. Specify `reviewers` as immutable GitHub Bot node IDs or
+choose `[]` explicitly. Each `expectedChecks` entry has a context and a kind
+(`check`, `status` or `either`). For check runs, `appId` can constrain the app.
+Use `allowNeutral` and `allowSkipped` only for explicit exceptions.
+
+Forge monitors the published head and applicable test merge. A project
+without checks stays pending unless `allowNoChecks` is true and observations
+agree at least a minute apart. Missing bot reviews trigger one notification
+per head after `reviewTimeoutMinutes` (5–1440, default 60). They stay pending.
+Every run sharing a check name must satisfy policy. Forge waits for running
+checks before classifying failures, up to the same per-head deadline.
+Deck can request a `fix`, `wait` for changed findings or `ask_user` for
+attention. Forge screens feedback before shortening long excerpts.
+A `no_fix` decision cannot clear failed checks, incomplete evidence or
+human objections. A branch behind its target stays pending.
+
+Corrections use the original session and update the existing PR. Human change
+requests, user intervention, exhausted budgets and unverified changes require
+attention. A ready PR still needs human review and merging. Forge keeps
+polling and revokes readiness when evidence stops satisfying policy.
+
+For automatic work, use a complete clone with one matching origin. Forge
+compares GitHub and Git observations, fetches the remote target without
+updating local branches, tracking refs or FETCH_HEAD, and pins the checkout
+and visible Deck session to that commit. Network Git uses GitHub.com HTTPS
+and a fixed gh credential helper from /usr/bin, /opt/homebrew/bin or
+/usr/local/bin. The repository URL never supplies a command or destination. Attention with
+`unsafe_transport` means the clone is shallow or its local Git configuration
+redirects or filters content, for example through `url.*`, `http.*`,
+`credential.*`, `filter.*`, `include.*`, `extensions.*` or a second origin.
+Move those settings out of the repository and resume.
+
+The agent implements, validates and commits explicit task paths. Forge checks
+the full unpublished history, including intermediate files and commit
+messages. Its local credential patterns catch some accidental disclosures.
+They cannot detect arbitrary secrets. Review findings in `work.inspect`.
+Forge never runs project hooks. A local, global or system pre-push hook requires a manual push of
+the exact inspected commit or explicit `skipPushHooks` approval for projects
+relying on CI.
+
+Use `issue.approve` to review incidental mentions. For `work.resume`, use
+the current configuration revision and the inspected observation digest
+for changed work. An interrupted turn requires a new message in Deck.
+Disabling pauses new effects while outstanding attempts and sessions settle.
+Open PRs consume no execution slots. Edits to an associated PR and changes
+to its branch stay visible without authorizing further pushes. Cleanup reads
+the PR when planning and again before removal, including for detached work.
+Only a closed or merged PR permits removal. Forge retains the local branch
+and issue association.
 
 ## Build and test
 
-Use Blood 0.0.25 (tested with store vintage `e480e909`), Clang 18 and system
+Use Blood 0.0.25 (tested with store vintage `e480e909`), Clang 18 on Linux or Xcode Clang on macOS, and system
 Git with `check-attr --source` (tested with 2.43.0 on Linux). The lockfile pins bsqlite 0.1.0 from the
 same Blood release. Make Blood and Clang available on PATH, then run
 
 ```sh
+blood pkg fetch
 blood check
 blood lint
-blood build -o deck-forge
 ./tests/run
 ```
 
-The test command builds a development binary, runs Blood tests and uses
+The test command builds a release binary, runs Blood tests and uses
 Python 3 with SQLite for temporary Git repositories and crash tests.
 The crash probe builds a temporary copy whose Git wrapper kills only the
-probe after a successful add or remove. macOS remains unverified.
+probe at selected recovery boundaries. The instrumented build routes network Git to a temporary bare repository and uses fake GitHub and Deck peers.
+
+### Apple silicon Mac
+
+Install Xcode Command Line Tools with `xcode-select --install` if needed.
+Use Python 3 with SQLite and a system Git supporting `check-attr --source`.
+From the checkout, install the pinned Blood toolchain for this shell.
+Keep the extracted notices alongside the compiler.
+
+```sh
+xcrun --find clang
+python3 -c 'import sqlite3'
+/usr/bin/git check-attr --source=HEAD -a -- README.md
+tools=$(mktemp -d)
+archive=blood-0.0.25-macos-arm64.tar.gz
+(
+  set -e
+  cd "$tools"
+  curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.25/$archive"
+  echo "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  $archive" | shasum -a 256 -c -
+  tar -xzf "$archive"
+) && export PATH="$tools:$PATH"
+```
+
+To run only the suite without accessing a release, run
+
+```sh
+blood pkg fetch
+./tests/run
+```
+
+## Release candidates
+
+GitHub Actions runs on Ubuntu 24.04 for PRs, main and version tags.
+A matching `v<version>` tag prepares a draft with the tested Linux archive,
+`manifest.json` and `SHA256SUMS`. A person publishes it. macOS is optional.
+
+On an Apple silicon Mac with the tools above, install GitHub CLI (`gh`),
+authenticate with release write access, and use a clean checkout of the
+existing tag. For example, for v0.1.0 run
+
+```sh
+gh auth status
+git fetch origin tag v0.1.0
+git switch --detach v0.1.0
+python3 scripts/release_macos.py v0.1.0 --dry-run
+python3 scripts/release_macos.py v0.1.0
+```
+
+Both commands fetch dependencies, check, lint, run the suite and verify
+the candidate against the draft or published release. Only the second
+uploads. Run one publisher at a time. After interruption rerun the same
+command. Leave any temporary `forge-linux-manifest.json` in place for
+recovery. Different existing Mac bytes stop publication. The command
+leaves Linux, tags, publication state and latest selection unchanged.
+
+To assemble locally after `./tests/run`, run
+`python3 scripts/candidate.py pack ./deck-forge linux-x64 parts` on Linux.
+Optionally add the pair packed with `darwin-arm64` on the Mac at the same
+commit, then run `python3 scripts/candidate.py combine parts`. The manifest records sizes,
+digests, Linux library and symbol requirements and the macOS deployment
+target from the binaries. These are observations, not compatibility tests.
+The Linux build made on Ubuntu 24.04 needs glibc 2.38 or newer, so it does not
+start on Ubuntu 22.04 or Debian 12.
+
+From the candidate directory, run `shasum -a 256 -c SHA256SUMS`. This detects
+damage. Anyone replacing the archive could also replace its checksum.
+Deck must pin each approved size and digest independently in its signed
+release.
+
+deck-forge is under the [MIT license](LICENSE), which the archive includes. It
+also carries Blood 0.0.25's MIT license, third-party notices and Unicode
+license under `notices/blood/`. These apply to upstream code.
+`package.lock` pins [bsqlite](https://github.com/anomalyco/blood/tree/427981f4d5a53da52eaa1f70b75170bd23c2de46/pkg/bsqlite),
+a pure Blood implementation of the SQLite format. On Linux, `nm` on a
+`--release --symbols` build shows Blood runtime, bsqlite and
+`std.text.push_f64` (see Żmij and Dragonbox in Blood's notices).
+`readelf -d` shows libc and libm with no libsqlite3 dependency.
+The full upstream notice bundle also covers unused toolchain components.
 
 ## Commands
 
@@ -77,9 +285,13 @@ hidden index flags, special files or nesting above
 Use `--state-dir /absolute/private/path` or the default
 `${XDG_STATE_HOME:-~/.local/state}/deck2/deck-forge`. Use a physical path
 outside the repository, owned by you with mode 0700. Forge creates it if
-absent. It holds `forge.db` (SQLite schema 1, WAL, FULL), a writer lock and
+absent. It holds `forge.db` (SQLite schema 8, WAL, FULL), a writer lock and
 `worktrees/PROJECT_ID/WORK_ID`. After an interruption, the next normal run
-checks the Git registration and recorded identities. A persistent
+checks the Git registration and recorded identities. The first create, cleanup or
+automation write upgrades schemas 1 through 7 in transactional steps. Read commands and dry
+runs leave the schema unchanged. Worktree commands never retry a previous
+creation. A temporary Git or filesystem error leaves the intent open for
+another observation. An interrupted copy requires inspection. A persistent
 `creating`, `removing` or `identity-mismatch` state requires inspection with
 `git worktree list --porcelain`. Forge never automatically prunes or retries
 an uncertain removal. Forge verifies paths, inodes, Git backlinks and the
@@ -112,11 +324,62 @@ All fields are optional. Use exact branch names in `protected`.
 Each template has an independent value and source. Tracked
 `.deck-forge.json` template fields and standard PR templates at the target
 revision take priority over local settings, then English defaults apply.
-Conflicting PR bodies require a repository decision. Only the local file
-controls target and protection. Creation substitutes literal `{id}` and
+Conflicting PR bodies require a repository decision. Only the local file controls target,
+protection and copy approvals. Creation substitutes literal `{id}` and
 `{slug}` in branch names. Commit and PR formats are reported for later use.
 Scoped AGENTS and contribution files are listed as guidance. No prose or
 template code runs.
+
+## Copying ignored files
+
+Agents, builds and commands in the new checkout can read every copied file.
+To opt in, edit the local JSON file named by `conventions` in the private
+state directory. Keep it separate from repository files and hard links.
+
+```json
+{
+  "copy_ignored": [".env", "config/local.env"],
+  "allow_unattended_copy": false
+}
+```
+
+Both settings appear in `conventions`. The list defaults to empty. The
+separate consent defaults to false and is reserved for future unattended
+work. It cannot enable copying by itself. Manual creates use the list.
+Repository templates cannot grant either permission.
+
+Use up to 32 exact project-relative paths, each at most 64 components deep.
+Use printable ASCII with exact case, no globs, braces, backslashes, colons,
+trailing spaces or trailing dots. Git metadata and control files
+(`.git`, `.gitignore`, `.gitattributes`, `.gitmodules`) are reserved at any
+depth. Case variants and duplicate approvals are refused. Each source must
+be a regular, single-link file of at most 1 MiB in the primary checkout.
+Missing files fail the whole request so a typo cannot silently leave a
+checkout without required configuration. A create with `--dry-run` shows
+`copy_ignored` and checks metadata without reading approved contents.
+
+Both checkouts must ignore each file and neither may track it. Forge
+checks the pinned tree for conflicts before creation. To predict Git's
+ignore decision, it requires matching UTF-8 `.gitignore` files along the
+path (up to 64 KiB each) and refuses a configured `core.excludesFile`.
+Shared `.git/info/exclude` rules work. Forge verifies the actual checkout
+again before copying. It opens each path component relative to a directory
+descriptor without following links, creates missing parents with mode 0700
+and creates each file exclusively with mode 0600. It records approved paths
+and completion in SQLite, without file contents or content digests.
+
+Stop other writers during creation. Git checks and filesystem operations
+are separate. Concurrent renames, changes to ignore rules or index updates
+can invalidate the checks, even with open descriptors. Later changes to
+ignore rules or forced staging can expose copied files. macOS filesystem
+case folding and descriptor behavior remain unverified.
+
+If preparation stops, use `worktree list` and inspect any `incomplete`
+checkout for partial files. Forge never resumes copying. Use the usual
+cleanup plan and confirmation, including the discard token for ignored
+files, then create a fresh worktree with a new branch.
+
+## Git environment
 
 Forge calls `/usr/bin/git` with an isolated environment, no system/global
 Git configuration, no hooks, no fsmonitor, no transport and no external
