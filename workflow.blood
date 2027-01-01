@@ -75,10 +75,9 @@ priv fn authorize(mut db: bsqlite.Database, flow: Flow, job: Job) needs { std.os
         db.query_params("SELECT id FROM work_items WHERE id=? AND state=? AND project_id=? AND (reserved=1 OR state IN ('queued','attention','publishing','monitoring','fix_queued','ready'))", [value(job.id),value(job.state),value(flow.project)])?.is_empty() { fail wire_error("STALE") }
 }
 
-// Keep validation and feedback closed while allowing execution on a marked claim.
+// Local discovery does not authorize execution before claim verification.
 priv fn automation_hold(job: Job) -> str {
     if one_of(job.state,"working fixing waiting_user closed merged") || !job.uncertain.is_empty() { return "" }
-    if one_of(job.state,"monitoring ready fix_queued") { return "validation_pending" }
     if job.manual.is_empty() && (!job.marked || job.plan.is_empty() || !job.revoked.is_empty()) { return "claim_pending" }
     ""
 }

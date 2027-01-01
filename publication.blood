@@ -120,23 +120,21 @@ priv fn monitor(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
         if issue != d.issue || production_changed(old,flow.config) { fail refused("production_changed") }
         check_head(flow,job,d,pr)?
         let prior = d.evidence.clone()
-        let classified = false
         let e = assess(flow,job,mut d)?
         if !e.hold.is_empty() { d.next = "attention"; d.summary.detail = e.hold.clone() }
         else if job.state == "fix_queued" && prior != d.evidence {
             d.summary.detail = "evidence_changed"
             d.delay = 0
-        } else if !e.candidates.is_empty() && !e.blocked {
+        } else if !e.candidates.is_empty() && !(e.summary.strict && e.summary.behind) {
             let data = feedback_for(flow,job,d,e)?
             let input = feedback_input(data)?
             if d.proposal.is_empty() {
-                d.findings = std.json.encode(data)
+                d.findings = std.json.encode(data).replace("\"threadId\":\"\",","")
                 d.fix = digest(input)
                 if input.contains(ch.cap) { fail refused("unsafe_feedback") }
-                d.summary.detail = "feedback_pending"
+                if !e.permissions_incomplete { d.summary.detail = "feedback_pending" }
             } else {
                 let p: Proposal = std.json.decode(d.proposal) catch { _ => fail incomplete() }
-                classified = one_of(p.decision,"proceed no_fix") && !p.needsUser && !d.summary.truncated
                 if p.decision == "wait" { d.summary.detail = "feedback_wait" }
                 if p.decision == "fix" {
                     queue_correction(mut d,data,p)
@@ -148,13 +146,7 @@ priv fn monitor(mut ch: Channel, flow: Flow, job: Job, mut d: Delivery) needs { 
                 }
             }
         }
-        if d.next == "monitoring" && d.summary.pending == 0 && d.summary.failed == 0 &&
-            d.summary.unresolved == 0 && !e.blocked && (e.candidates.is_empty() || classified) && (job.state != "ready" || prior == d.evidence) {
-            d.next = "ready"
-            d.delay = 300_000_000_000
-            d.summary.state = "satisfied"
-            d.summary.detail = "evidence_satisfied"
-        }
+        // Readiness remains held until settlement is verified.
         finish_step(flow,job,d,"evaluated")?
         return
     }

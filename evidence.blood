@@ -5,17 +5,17 @@ priv struct EvidenceSummary {
     state: str = "unknown", pending: i64 = 0, failed: i64 = 0, unresolved: i64 = 0,
     strict: bool = false, behind: bool = false, approval: bool = false, conversations: bool = false,
     missing: i64 = 0, acceptable: bool = false, restrictions: Vec<str> = [],
-    feedback: str = "", truncated: bool = false, actionable: i64 = 0, detail: str = "", first: i64 = 0, classes: Vec<str> = []
+    feedback: str = "", retry: i64 = 0, truncated: bool = false, actionable: i64 = 0, detail: str = "", first: i64 = 0, classes: Vec<str> = []
 }
 @derive(std.Json)
-priv struct Finding { nativeId: str, objectType: str, sourceRevision: str, id: str, category: str, source: str, path: str, excerpt: str, truncated: bool, fullDigest: str, failure: str }
+priv struct Finding { threadId: str = "", nativeId: str, objectType: str, sourceRevision: str, id: str, category: str, source: str, path: str, excerpt: str, truncated: bool, fullDigest: str, failure: str }
 @derive(std.Json)
 priv struct Feedback { pr: str, head: str, target: str, paths: Vec<str> = [], findings: Vec<Finding> = [] }
 priv struct Assessment {
     summary: EvidenceSummary = EvidenceSummary {}, facts: Vec<str> = [], candidates: Vec<str> = [],
     observed: Vec<ObservedCheck> = [], requirements: Vec<Requirement> = [], apps: Vec<i64> = [],
     comments: Vec<Record> = [], checks: Vec<Record> = [], check_detail: str = "", merge_checks: bool = false,
-    running: bool = false, hold: str = "", blocked: bool = false, bytes: u64 = 0
+    permissions_incomplete: bool = false, hold: str = "", blocked: bool = false, bytes: u64 = 0
 }
 
 @derive(std.Json)
@@ -46,9 +46,9 @@ priv fn candidate_finding(node: Record, category: str, source: str, mut e: Asses
         normalized.push(lower[start..source.len()])
     }
     let failure = digest(std.json.encode(FailureClass { category: category.clone(), source: normalized.clone(), path: path.clone() }))
-    let object = if category == "check" { "CheckRun" } else if category == "status" { "StatusContext" } else { "PullRequestReview" }
-    let revision = digest("${node.id}:$category:$source:${digest(body)}")
-    let record = Finding { nativeId: node.id.clone(), sourceRevision: revision, objectType: object, id: "", category: category.clone(), source: source.clone(), path: path.clone(), excerpt: text[0..end].clone(),
+    let instance = if category == "check" { std.json.encode(node.checkSuite) } else { std.json.encode(node.commit) }
+    let revision = digest("${node.id}:$category:$source:${node.updatedAt}:${node.lastEditedAt}:${node.state}:$instance:${digest(body)}")
+    let record = Finding { nativeId: node.id.clone(), threadId: node.thread.clone(), sourceRevision: revision, objectType: node.kind.clone(), id: "", category: category.clone(), source: source.clone(), path: path.clone(), excerpt: text[0..end].clone(),
         truncated: end < text.len(), fullDigest: digest(body), failure }
     record.id = digest(std.json.encode(record))
     let entry = std.json.encode(record)
@@ -105,7 +105,10 @@ priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit
         e.merge_checks = true
         e.facts.push("test:${commit_data.oid}")
     }
-    for node in current_checks(flow,mut obs,list)? {
+    let start = e.checks.len()
+    for node in current_checks(flow,mut obs,list)? { e.checks.push(node.clone()) }
+    for index in start..e.checks.len() {
+        let node = e.checks[index]
         if node.context.trim().is_empty() || node.context.len() > 512 || !printable(node.context) || !(node.isRequired is .Some(_)) { fail incomplete() }
         let check = node.kind == "CheckRun"
         let source = ""
@@ -139,7 +142,6 @@ priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit
             if !one_of(outcome,"SUCCESS FAILURE ERROR PENDING EXPECTED") { fail incomplete() }
         }
         require_node(source)?
-        e.checks.push(node.clone())
         let current = ObservedCheck { context: node.context.clone(), kind: if check { "check" } else { "status" }, appId: if check { .Some(source.clone()) } else { .None } }
         if is_test || !e.merge_checks {
             e.apps.push(app)
@@ -150,7 +152,6 @@ priv fn checks(flow: Flow, mut obs: Poll, d: Delivery, commit_data: TestedCommit
         // must pass, regardless of the order GitHub returns it in.
         if one_of(outcome,"SUCCESS NEUTRAL SKIPPED") { continue }
         if (check && node.status != "COMPLETED") || one_of(outcome,"PENDING EXPECTED") {
-            e.running = true
             e.summary.pending += 1
             continue
         }
@@ -287,44 +288,95 @@ priv fn policy(flow: Flow, mut obs: Poll, ref: PolicyRef, mut e: Assessment) nee
     }
 }
 
-priv const AUTHOR: str = "author{kind:__typename ... on Node{id}}"
+@derive(std.Json)
+priv struct Collaborator { node_id: str }
+@derive(std.Json)
+priv struct Access { permission: str, user: Collaborator }
+
+priv fn can_push(flow: Flow, mut obs: Poll, author: Entity) -> bool needs { std.sys.Process } fails { Problem } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    let c = flow.config
+    if !locator_part(c.owner) || !locator_part(c.repository) || !locator_part(author.login) { fail incomplete() }
+    let left = obs.until.saturating_sub(std.sync.wait_clock_ns())
+    // Reserve the last call for the closing PR snapshot.
+    if left == 0 || obs.calls >= 29 { fail incomplete() }
+    obs.calls += 1
+    let cmd = std.sys.command("gh")
+    cmd.cwd = "/"
+    cmd.env = .Some(a.env.clone())
+    cmd.args = ["api","--hostname","github.com","-H","X-Github-Next-Global-ID: 1",
+        "repos/${c.owner}/${c.repository}/collaborators/${author.login}/permission"]
+    cmd.timeout_ns = if left < 5_000_000_000 { left } else { 5_000_000_000 }
+    let result = std.sys.run_bytes(cmd,65536) catch { _ => fail incomplete() }
+    if result.truncated || result.timed_out || !(result.status is .Code { code: 0 }) { fail incomplete() }
+    let raw = result.stdout.to_str() catch { _ => fail incomplete() }
+    obs.size += raw.len()
+    let parser = std.json.Pull.new(raw)
+    if obs.size > 16777216 || !(unique_fields(mut parser,0) ?? false) || !parser.at_end() { fail incomplete() }
+    let access: Access = std.json.decode(raw) catch { _ => fail incomplete() }
+    if access.user.node_id != author.id || !one_of(access.permission,"none read triage write maintain admin") { fail incomplete() }
+    one_of(access.permission,"write maintain admin")
+}
+
+priv fn trusted_message(flow: Flow, mut obs: Poll, note: Record, author: Entity) -> bool needs { std.sys.Process } fails { Problem } {
+    require_node(author.id)?
+    if note.editor.is_empty() || note.lastEditedAt.is_empty() { fail incomplete() }
+    if note.editor != "null" {
+        let editor: Entity = std.json.decode(note.editor) catch { _ => fail incomplete() }
+        if editor.kind != author.kind || editor.id != author.id { return false }
+    } else if note.lastEditedAt != "null" { fail incomplete() }
+    if author.kind == "Bot" { return true }
+    if author.kind != "User" { return false }
+    if flow.config.ownerType == "User" && flow.config.ownerId == author.id { return true }
+    if note.kind == "PullRequestReview" {
+        let .Some(push) = note.authorCanPushToRepository else { fail incomplete() }
+        return push
+    }
+    can_push(flow,mut obs,author)?
+}
+
+priv const AUTHOR: str = "author{kind:__typename login ... on Node{id}} editor{kind:__typename ... on Node{id}} lastEditedAt"
 priv fn reviews(flow: Flow, mut obs: Poll, d: Delivery, mut e: Assessment) needs { std.sys.Process } fails { Problem } {
-    // Keep unclassified text only in memory. Slice 7 can add actionable
-    // revisions to facts after authorization and disposition checks.
     for comment in records(flow,mut obs,d.pr,Connection { owner: "PullRequest", name: "comments", fields: "id kind:__typename $AUTHOR body createdAt updatedAt" })? {
-        if !(comment.body is .Some(_)) || comment.updatedAt.is_empty() { fail incomplete() }
+        if comment.kind != "IssueComment" { fail incomplete() }
         e.comments.push(comment.clone())
     }
-    let list = records(flow,mut obs,d.pr,Connection { owner: "PullRequest", name: "reviews", fields: "id kind:__typename $AUTHOR state body commit{oid} submittedAt updatedAt" })?
-    for review in list {
-        e.comments.push(review.clone())
-        let .Some(author) = review.author else { fail incomplete() }
-        if !(review.commit is .Some(c) && oid(c.oid)) { fail incomplete() }
-        if !(review.body is .Some(_)) || !one_of(review.state,"APPROVED COMMENTED CHANGES_REQUESTED DISMISSED PENDING") || review.updatedAt.is_empty() { fail incomplete() }
+    for review in records(flow,mut obs,d.pr,Connection { owner: "PullRequest", name: "reviews", fields: "id kind:__typename $AUTHOR authorCanPushToRepository state body commit{oid} submittedAt updatedAt" })? {
+        if review.kind != "PullRequestReview" || !one_of(review.state,"APPROVED COMMENTED CHANGES_REQUESTED DISMISSED PENDING") { fail incomplete() }
+        if one_of(review.state,"PENDING DISMISSED") { continue }
         if one_of(review.state,"APPROVED CHANGES_REQUESTED") {
-            e.facts.push(digest("${review.id}:${author.id}:${review.state}:${std.json.encode(review.commit)}"))
+            e.facts.push(digest("${review.id}:${review.state}:${std.json.encode(review.commit)}"))
         }
-        if !(review.commit is .Some(c) && c.oid == d.published) { continue }
-        if review.state == "CHANGES_REQUESTED" { e.hold = "validation_pending" }
-        if review.state == "COMMENTED" && !(review.body ?? "").trim().is_empty() {
-            // No review text is trusted until author permissions are verified.
-            e.blocked = true
-        }
+        if (review.submittedAt ?? "").is_empty() { fail incomplete() }
+        e.comments.push(review.clone())
     }
     for thread in records(flow,mut obs,d.pr,Connection { owner: "PullRequest", name: "reviewThreads", fields: "id isResolved isOutdated path line" })? {
-        e.facts.push(digest(std.json.encode(thread)))
         let .Some(resolved) = thread.isResolved else { fail incomplete() }
         if !(thread.isOutdated is .Some(_)) || thread.path.is_empty() { fail incomplete() }
-        if !resolved { e.summary.unresolved += 1; e.hold = "validation_pending" }
+        if resolved { continue }
+        if e.summary.conversations {
+            e.summary.unresolved += 1
+            e.facts.push(digest(thread.id))
+        }
         for note in records(flow,mut obs,thread.id,Connection { owner: "PullRequestReviewThread", name: "comments", fields: "id kind:__typename $AUTHOR body createdAt updatedAt commit{oid} pullRequestReview{id}" })? {
-            if !(note.body is .Some(_)) || note.updatedAt.is_empty() { fail incomplete() }
+            if note.kind != "PullRequestReviewComment" { fail incomplete() }
             let comment = note.clone()
             comment.thread = thread.id.clone()
             comment.path = thread.path.clone()
-            comment.isResolved = thread.isResolved
             comment.isOutdated = thread.isOutdated
             e.comments.push(move comment)
-            if !resolved { e.facts.push(digest("${thread.id}:${note.id}:${std.json.encode(note.body)}")) }
         }
+    }
+    for note in e.comments {
+        let .Some(author) = note.author else { continue }
+        if (note.body ?? "").trim().is_empty() { continue }
+        let trusted = trusted_message(flow,mut obs,note,author) catch {
+            Problem { .. } => { e.permissions_incomplete = true; false },
+        }
+        if !trusted { continue }
+        require_node(note.id)?
+        if note.updatedAt.is_empty() { fail incomplete() }
+        let category = if note.kind == "IssueComment" { "comment" } else if note.thread.is_empty() { "review" } else { "thread" }
+        candidate_finding(note,category,author.id,mut e,note.path,note.body ?? "")?
     }
 }

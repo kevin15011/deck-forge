@@ -76,7 +76,7 @@ sys.exit(code)
     source = folder / "pulls.blood"
     assert source.read_text().count("trusted_gh()?") == 1
     source.write_text(source.read_text().replace("trusted_gh()?", '"gh"'))
-    # Model a verified claim and trusted review source in the isolated probe
+    # Model a verified claim in the isolated probe
     # so downstream workflow and recovery cases still reach their boundaries.
     source = folder / "queue.blood"
     source.write_text(source.read_text().replace(" AND i.claim_state='marked' AND i.revoked_at IS NULL", ""))
@@ -84,12 +84,6 @@ sys.exit(code)
     source.write_text(source.read_text().replace("$OFFER_CLAIM", "(? IS NOT NULL)"))
     source = folder / "github.blood"
     source.write_text(source.read_text().replace('if reason == "eligible" { "claim_pending" } else { reason }','reason'))
-    source = folder / "evidence.blood"
-    source.write_text(source.read_text()
-        .replace('if review.state == "CHANGES_REQUESTED"', 'if author.kind != "Bot" && review.state == "CHANGES_REQUESTED"')
-        .replace('if review.state == "COMMENTED"', 'if author.kind == "Bot" && one_of(review.state,"COMMENTED CHANGES_REQUESTED")')
-        .replace('            e.blocked = true\n        }\n    }\n    for thread',
-        '            candidate_finding(review,"review",author.id,mut e,"",review.body ?? "")?\n        }\n    }\n    for thread'))
     source = folder / "workflow.blood"
     code = source.read_text()
     # Opt in to real acquisition, leases and the closed feedback/readiness gates.

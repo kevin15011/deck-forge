@@ -138,7 +138,7 @@ def operations(f):
     for invalid in (dict(view="unknown"), dict(view="all", limit=101), dict(view="all", cursor="bad")):
         assert peer.call("work.list", **invalid)["error"]["code"] == "INVALID"
     feedback = next(m["args"] for m in golden if m["id"] == "d953" and "args" in m)
-    assert peer.call("work.decide", **feedback)["error"]["code"] == "UNSUPPORTED"
+    assert peer.call("work.decide", **feedback)["error"]["code"] == "DISABLED"
     duplicate = dict(feedback, dispositions=feedback["dispositions"]*2)
     assert peer.call("work.decide", **duplicate)["error"]["code"] == "INVALID"
     assert peer.call("other")["error"]["code"] == "UNSUPPORTED"

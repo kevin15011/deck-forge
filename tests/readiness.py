@@ -9,13 +9,29 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
     responder = home / "respond"
     script = responder.read_text()
     fixture = Path(__file__).with_name("validation_fixture.py").read_text()
+    rest = """if sys.argv[1:3] == ["api", "--hostname"]:
+    assert sys.argv[3:6] == ["github.com", "-H", "X-Github-Next-Global-ID: 1"]
+    assert sys.argv[6].startswith("repos/owner/repo/collaborators/") and sys.argv[6].endswith("/permission")
+    login = sys.argv[6].split("/")[-2]
+    if login in ("offline", "owner"):
+        sys.exit(1)
+    print(json.dumps(dict(permission="read" if login == "stranger" else "write",
+                          user=dict(node_id="U_" + login))))
+    sys.exit(0)
+"""
+    script = script.replace('assert sys.argv[1:5]', rest + 'assert sys.argv[1:5]')
     responder.write_text(script.replace("print(json.dumps(response))", fixture + "\nprint(json.dumps(response))"))
+
+    def correction(item):
+        args = w.instructions(item)
+        args["dispositions"] = [dict(id=i, action="fix", reason="reproduced") for i in args["evidenceIds"]]
+        return args
 
     def observe(expected, **data):
         (home / "checks").write_text(json.dumps(data))
         pending = w.pending()["items"]
         if expected == "fix_queued" and pending:
-            w.decide(w.instructions(pending[0]))
+            w.decide(correction(pending[0]))
             result = {"actions": []}
         else:
             result = tick()
@@ -23,29 +39,82 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         assert w.state() == [(expected, int(expected == "fixing"))], (data, w.state(), info)
         return result["actions"], info["pr"]
 
+    def clean(**data):
+        # Slice 8 owns settlement. Even acceptable evidence stays in monitoring.
+        result = observe("monitoring", **data)
+        assert json.loads(rows(f, "select evidence_summary from delivery")[0][0])["acceptable"], data
+        assert not w.pending()["items"]
+        return result
+
     failure = dict(check="FAILURE", text="assertion failed")
+    if case == "evidence-trust":
+        def actor(login):
+            return dict(kind="User", id="U_" + login, login=login)
+
+        _, unavailable = observe("monitoring", comments=[[actor("offline"), "excluded unavailable"]])
+        assert unavailable["evidenceState"] == "incomplete" and not w.pending()["items"]
+        data = dict(mode="thread", trusted=True, classic=True, check="FAILURE", text="broken", review="APPROVED",
+                    body="guarded", comments=[
+                        [actor("owner"), "owner note"], [None, "excluded deleted"],
+                        [actor("fake[bot]"), "excluded lookalike"],
+                        [dict(actor("writer"), id="U_wrong"), "excluded mismatch"]])
+        _, pr = observe("monitoring", **data)
+        assert pr["evidenceState"] == "incomplete", pr
+        item, = w.pending()["items"]
+        args = w.instructions(item)
+        findings = w.deck.feedback
+        assert {i["excerpt"] for i in findings} == {"broken", "guarded", "owner note", "trusted"}, findings
+        assert next(i for i in findings if i["category"] == "thread")["threadId"] == "TH_1"
+        fix = next(i["id"] for i in findings if i["category"] == "check")
+        choices = [dict(id=i["id"], action="fix" if i["id"] == fix else "false_positive",
+                        reason="verified guard") for i in findings]
+        args.update(evidenceIds=[fix], dispositions=choices)
+        for bad in ([], choices[:-1], choices[:-1]+choices[:1],
+                    [dict(c, reason="") if c["id"] != fix else c for c in choices]):
+            github.error(w.peer.call("work.decide", **dict(args, dispositions=bad)), "INVALID")
+        github.error(w.peer.call("work.decide", workId=work, decisionId=item["decisionId"], action="no_fix",
+                                 reason="guarded", dispositions=[dict(c, action="false_positive") for c in choices]), "INVALID")
+        observe("monitoring", **data, edited=True)
+        github.error(w.peer.call("work.decide", **args), "STALE")
+        current, = w.pending()["items"]
+        args = w.instructions(current)
+        assert {i["excerpt"] for i in w.deck.feedback} == {"trusted", "owner note", "broken"}
+        args.update(evidenceIds=[fix], dispositions=[c for c in choices if c["id"] in args["evidenceIds"]])
+        w.decide(args)
+        sent = []
+        w.change("update workflow set due=0")
+        w.step(hook=lambda name, args: sent.append(args["instructions"]) if name == "session.send" else None)
+        instructions, = sent
+        assert w.state() == [("fixing", 1)] and len(w.deck.data["turns"]) == 2
+        assert "broken" in instructions
+        for omitted in ("excluded", "guarded", "owner note", "verified guard", "example.test"):
+            assert omitted not in instructions
+        assert rows(f, "select disposition,count(*) from dispositions group by disposition") == [("false_positive", 2), ("fix", 1)]
+        return
     if case == "evidence-revoke":
-        observe("ready", check="SUCCESS")
+        clean(check="SUCCESS")
+        # A cached ready state must still be revoked on incomplete observation.
+        w.change("update work_items set state='ready'")
         observe("monitoring", check="SUCCESS", mode="partial")
         lag = dict(check="SUCCESS", baseRefOid=(home / "base").read_text())
-        observe("ready", **lag)
-        observe("ready", **lag)
+        clean(**lag)
+        clean(**lag)
         (home / "base").write_text("b"*40)
         observe("monitoring", **lag)
-        _, info = observe("ready", **lag)
+        _, info = clean(**lag)
         assert info["targetOid"] == "b"*40
-        observe("ready", check="SUCCESS", baseRefOid="d"*40)
-        observe("ready", check="SUCCESS", baseRefOid="d"*40)
-        observe("ready", check="SUCCESS")
+        clean(check="SUCCESS", baseRefOid="d"*40)
+        clean(check="SUCCESS", baseRefOid="d"*40)
+        clean(check="SUCCESS")
         _, info = observe("monitoring", **lag, mergeState="BEHIND", strict=True)
         assert info["detail"] == "branch_behind"
-        observe("ready", **lag, mergeState="BEHIND", strict=False)
+        clean(**lag, mergeState="BEHIND", strict=False)
         # A third failed local diff read must settle in attention.
         w.change("update workflow set git_reads=2")
         observe("attention", **failure)
         return
     if case == "evidence-duplicate":
-        observe("ready", check="SUCCESS", other="SUCCESS", duplicate=True)
+        clean(check="SUCCESS", other="SUCCESS", duplicate=True)
         observe("monitoring", check="SUCCESS", other="PENDING", duplicate=True)
         _, info = observe("monitoring", check="SUCCESS", other="FAILURE", duplicate=True, text="failed")
         assert info["failedChecks"] == 1 and not info["pendingChecks"]
@@ -62,7 +131,7 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         observe("monitoring", **failure)
         before = w.pending()
         item, = before["items"]
-        args = w.instructions(item)
+        args = correction(item)
         observe("monitoring", extra=True, **failure)
         assert w.pending()["fingerprint"] == before["fingerprint"]
         observe("monitoring", mergeState="BEHIND", **failure)
@@ -77,9 +146,13 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         changed, = w.pending()["items"]
         reason = dict(workId=work, decisionId=changed["decisionId"], reason="pending results")
         github.error(w.peer.call("work.decide", action="no_fix", **reason), "INVALID")
-        w.decide(dict(action="wait", **reason))
+        ids = correction(changed)["evidenceIds"]
+        w.decide(dict(action="wait", dispositions=[dict(id=i, action="wait", reason="pending") for i in ids], **reason))
         observe("monitoring", check="FAILURE", text="different", extra=True)
         assert not w.pending()["items"]
+        w.change("update delivery set evidence_summary=json_set(evidence_summary,'$.retry',1)")
+        observe("monitoring", check="FAILURE", text="different")
+        assert w.pending()["items"][0]["decisionId"] != changed["decisionId"]
         observe("monitoring", **failure)
         assert w.pending()["items"][0]["decisionId"] != args["decisionId"]
         return
@@ -99,9 +172,14 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         review = dict(check="SUCCESS", review="COMMENTED", body="optional suggestion")
         observe("monitoring", **review)
         item, = w.pending()["items"]
-        w.decide(dict(workId=work, decisionId=item["decisionId"], action="no_fix", reason="optional change"))
-        observe("ready", **review)
-        observe("attention", human=True, **review)
+        w.decide(dict(workId=work, decisionId=item["decisionId"], action="no_fix", reason="optional change",
+                      dispositions=[dict(id=i, action="irrelevant", reason="optional") for i in correction(item)["evidenceIds"]]))
+        observe("monitoring", **review)
+        assert not w.pending()["items"]
+        observe("monitoring", human=True, **review)
+        assert not w.pending()["items"]
+        observe("monitoring", human=True, push=True, **review)
+        assert len(w.pending()["items"]) == 1
         assert len(w.deck.data["turns"]) == 1
         return
     if case == "evidence-long":
@@ -115,9 +193,10 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         observe("monitoring", **review)
         observe("monitoring", **review)
         pending, = w.pending()["items"]
-        args = w.instructions(pending)
+        args = correction(pending)
         github.error(w.peer.call("work.decide", workId=work, decisionId=args["decisionId"],
-                                 action="no_fix", reason="not actionable"), "INVALID")
+                                 action="no_fix", reason="not actionable",
+                                 dispositions=[dict(id=i, action="already_fixed", reason="guarded") for i in args["evidenceIds"]]), "INVALID")
         assert item["fullDigest"] != w.deck.feedback[0]["fullDigest"]
         return
     if case in ("evidence-limit", "evidence-count"):
@@ -150,29 +229,31 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         assert info["correctionCount"] == 1
         return
     if case == "evidence":
-        observe("ready", check="SUCCESS", mergeState="HAS_HOOKS")
+        clean(check="SUCCESS", mergeState="HAS_HOOKS")
         observe("monitoring", check="SUCCESS")
-        observe("ready", check="SUCCESS")
+        clean(check="SUCCESS")
         _, info = observe("monitoring", check="SUCCESS", mergeState="BEHIND")
         assert info["detail"] == "branch_behind"
         for check in ("CANCELLED", "STALE", "PENDING", "TIMED_OUT", ""):
             observe("monitoring", check=check)
-        observe("ready", check="NEUTRAL")
+        clean(check="NEUTRAL")
         observe("monitoring", check="SKIPPED")
-        observe("ready", check="SKIPPED")
+        clean(check="SKIPPED")
         for mode in ("partial", "unknown", "missing", "policy", "merge", "required"):
             observe("monitoring", check="SUCCESS", mode=mode)
-        observe("ready", check="SUCCESS")
-        observe("attention", human=True, check="SUCCESS")
+        clean(check="SUCCESS")
+        observe("monitoring", human=True, check="SUCCESS")
+        assert not w.pending()["items"]
         return
     if case == "evidence-policy":
         observe("monitoring")
-        observe("ready", check="SUCCESS", mode="wrong-app")
+        clean(check="SUCCESS", mode="wrong-app")
         observe("monitoring", check="SUCCESS", mode="status")
-        observe("ready", check="NEUTRAL")
+        clean(check="NEUTRAL")
         observe("monitoring", check="PENDING")
-        observe("ready", check="SKIPPED")
-        observe("attention", check="SUCCESS", mode="thread")
+        clean(check="SKIPPED")
+        _, info = observe("monitoring", check="SUCCESS", mode="thread")
+        assert not info["unresolvedThreads"] and not w.pending()["items"]
         return
     if case == "evidence-free":
         _, zero = observe("monitoring")
@@ -237,19 +318,20 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         for outcome in ("CANCELLED", "STALE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"):
             _, summary = snapshot(check=outcome)
             assert summary["failed"] == 1 and not summary["acceptable"]
-        observe("ready", check="FAILURE", other="SUCCESS", duplicate=True, rerun=True)
+        clean(check="FAILURE", other="SUCCESS", duplicate=True, rerun=True)
         observe("monitoring", check="SUCCESS", classic=True, strict=False, mergeState="BEHIND")
-        observe("ready", check="SUCCESS", classic=True, strict=False, mergeState="BEHIND")
+        clean(check="SUCCESS", classic=True, strict=False, mergeState="BEHIND")
         observe("monitoring", check="SUCCESS", mode="thread", resolved=True)
-        _, info = observe("attention", check="SUCCESS", mode="thread")
-        assert info["unresolvedThreads"] == 1
+        _, info = observe("monitoring", check="SUCCESS", mode="thread", classic=True)
+        assert info["unresolvedThreads"] == 1 and not w.pending()["items"]
         return
     if case == "evidence-review":
-        _, pr = observe("ready", check="SUCCESS")
+        _, pr = clean(check="SUCCESS")
         assert pr["unresolvedThreads"] == 0
         assert "pendingReviewers" not in pr and "reviewerDeadlineAt" not in pr
+        w.change("update work_items set state='ready'")
         observe("monitoring", check="SUCCESS", review="APPROVED")
-        observe("ready", check="SUCCESS", review="APPROVED")
+        clean(check="SUCCESS", review="APPROVED")
         observe("monitoring", check="SUCCESS", review="COMMENTED", body="incorrect result")
         observe("fix_queued", check="SUCCESS", review="COMMENTED", body="incorrect result")
         observe("fixing", check="SUCCESS", review="COMMENTED", body="incorrect result")
@@ -261,7 +343,7 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         observe("monitoring", **failure)
         if case == "evidence-decision":
             pending, = w.pending()["items"]
-            args = w.instructions(pending)
+            args = correction(pending)
             receipt = w.decide(args)
             observe("fixing", **failure)
             assert github.ok(w.peer.call("work.decide", **args)) == receipt
@@ -353,5 +435,5 @@ def exercise_pr(case, f, w, tick, update_pr, path, work, target):
         assert target.read_text().strip() == f.git("rev-parse", "HEAD", cwd=path).decode().strip()
         assert (home / "creates").read_text() == "1"
         if case == "evidence-fix":
-            observe("ready", check="SUCCESS")
+            clean(check="SUCCESS")
             return

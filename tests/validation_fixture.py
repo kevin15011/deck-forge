@@ -45,5 +45,23 @@ elif "ForgePage(" in query:
                           createdAt="now", updatedAt="now"))
     if "page:reviewThreads(" in query and nodes:
         nodes[0].update(isOutdated=True, isResolved=spec.get("resolved", False))
+    if key == "PR_1" and "page:comments(" in query:
+        for i, (author, body) in enumerate(spec.get("comments", [])):
+            nodes.append(dict(id=f"IC_{i}", author=author, body=body, updatedAt="now"))
+        for node in nodes:
+            node.update(kind="IssueComment", editor=None, lastEditedAt=None)
+            if node["id"] == "IC_a":
+                node["author"].update(login="stranger", id="U_stranger")
+    if "page:reviews(" in query:
+        for node in nodes:
+            node.update(kind="PullRequestReview", authorCanPushToRepository=spec.get("push", False),
+                        editor=None, lastEditedAt=None)
+            if spec.get("edited"):
+                node.update(editor=dict(kind="User", id="U_other"), lastEditedAt="later")
+    if key == "TH_1":
+        login = "stranger" if after or not spec.get("trusted") else "writer"
+        nodes[0].update(kind="PullRequestReviewComment", editor=None, lastEditedAt=None,
+                        author=dict(kind="User", login=login, id="U_"+login),
+                        body="trusted" if login == "writer" else "excluded https://example.test")
     if key != "TH_1" and mode != "missing":
         data["node"]["page"] = page(nodes)
