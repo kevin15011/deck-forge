@@ -91,7 +91,7 @@ if store.exists():
             if mode == "before-add":
                 os.kill(os.getppid(), signal.SIGKILL)
                 sys.exit()
-            started.write_text("E_started")
+            started.write_text("E_second" if (store / "removed").exists() else "E_started")
             if mode == "after-add":
                 os.kill(os.getppid(), signal.SIGKILL)
         sys.exit()
@@ -414,6 +414,17 @@ else:
             events.extend([dict(event, id=(store / "removed").read_text(), label=mark),
                            dict(event, id="E_removed", kind="UnlabeledEvent", label=mark)])
             repo["issue"]["timelineItems"] = page(events)
+        if mode == "reapprove":
+            events.extend([dict(event, id="E_old", kind="UnlabeledEvent", createdAt="2026-01-01T00:00:01Z"),
+                           dict(event, id="E_new", createdAt="2026-01-01T00:00:02Z")])
+        if (store / "pr-exists").exists():
+            repo["issue"]["closedByPullRequestsReferences"] = page([dict(id="PR_late")])
+        if mode == "redacted":
+            events[:] = [e for e in events if e["id"] != "E_removed"]
+        if mode in ("reassign", "someone", "redacted"):
+            assert "ASSIGNED_EVENT" in query and "on AssignedEvent" in query
+            events.append(dict(kind="AssignedEvent", id="E_assignment", assignee=dict(id="U_owner" if mode != "someone" else "U_other")))
+        repo["issue"]["timelineItems"] = page(events)
         if started.exists():
             if mode == "marked":
                 if (store / "read").exists():

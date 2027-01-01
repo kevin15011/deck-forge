@@ -252,7 +252,7 @@ def personal(f):
     held = ok(scan(peer, "held", "reconcile"))
     assert held["started"] == 0 and held["actions"][0]["reason"] == "existing_branch"
     assert rows(f, "select viewer_id from issues") == [("U_owner",)]
-    for scenario, reason in [("unassigned","assignment_changed"), ("different","account_changed")]:
+    for scenario, reason in [("different","account_changed"), ("unassigned","assignment_changed")]:
         mode.write_text(scenario)
         rows(f, "update workflow set due=0")
         changed = ok(scan(peer, scenario, "reconcile"))

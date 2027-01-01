@@ -56,11 +56,12 @@ class Deck:
             raise ValueError("UNAUTHORIZED")
         if op == "profiles.list":
             return dict(profiles=[dict(id="agent", name="test", revision=1, available=True)])
+        session = f"s{len(d['sessions']) or 1}"
         if op == "session.get":
-            if a["sessionId"] != "s1" or a.get("commandId") not in (None, "c1", "user", d["last"]):
+            if a["sessionId"] != session or a.get("commandId") not in (None, "c1", "user", d["last"]):
                 raise ValueError("NOT_FOUND")
             phase = d.get("phase", "interrupted" if d.get("interrupted") else "running")
-            return dict(sessionId="s1", workId=d["sessions"][0], phase=phase,
+            return dict(sessionId=session, workId=d["sessions"][-1], phase=phase,
                         lastCommandId=d["last"], contractRevision=d["revision"],
                         pendingInput=bool(d["queued"]), activeAttempt=dict(stopped=d["stopped"]),
                         needsAttention=bool(d.get("interrupted")), canSubmit=bool(d["stopped"] and not d["queued"] and not d.get("interrupted")),
@@ -102,18 +103,21 @@ class Deck:
                     or a["profileId"] != "agent" or a["profileRevision"] != 1):
                 raise ValueError("UNAUTHORIZED")
             d["sessions"].append(a["workId"])
-            result = dict(sessionId="s1", executionProjectId="e1", contractRevision=d["revision"], created=True)
+            if len(d["sessions"]) > 1:
+                d.update(last=None, phase="running", stopped=False)
+                session = f"s{len(d['sessions'])}"
+            result = dict(sessionId=session, executionProjectId="e1", contractRevision=d["revision"], created=True)
         elif op == "session.send":
-            if (a["sessionId"] != "s1" or a["workId"] not in d["sessions"]
+            if (a["sessionId"] != session or a["workId"] not in d["sessions"]
                     or a["expectedContractRevision"] != d["revision"]
                     or a["expectedLastCommandId"] != d["last"] or d["queued"]):
                 raise ValueError("STALE")
             d["turns"].append(key)
             d["last"] = f"c{len(d['turns'])}"
-            if len(d["turns"]) > 1:
+            if len(d["turns"]) > len(d["sessions"]):
                 assert a["kind"] == "followup" and ":fix:" in key and "untrustedFeedback" in a["instructions"]
                 d.update(stopped=False, phase="running")
-            result = dict(commandId=d["last"], sessionId="s1", phase="queued",
+            result = dict(commandId=d["last"], sessionId=session, phase="queued",
                           acceptedAt=1000, duplicate=False)
         else:
             raise ValueError("UNSUPPORTED")
