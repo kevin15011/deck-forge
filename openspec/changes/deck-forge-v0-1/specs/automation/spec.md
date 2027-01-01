@@ -2,13 +2,24 @@
 
 ## ADDED Requirements
 
-### Requirement: Authorized issues only (GH-01)
-Forge SHALL admit an open issue only when the current management label was last applied by the repository owner or an allowed user, verified from complete event history.
+### Requirement: Assigned and approved issues (GH-01)
+Forge SHALL admit an issue for automatic work only when it is open, belongs to the configured repository, carries the approval label and has the authenticated GitHub viewer among its current assignees, compared by immutable node identity. Who applied the label SHALL NOT matter.
+Forge SHALL revalidate this before planning, preparation, session admission, publication and any further automatic action. Losing it SHALL prevent new automatic actions, while existing execution stays observable until settled.
 
-#### Scenario: Label reapplied by another user
-- **GIVEN** a label first applied by an allowed user, removed, then applied by an unauthorized user
+#### Scenario: Approval by another person
+- **GIVEN** an open issue assigned to the viewer
+- **WHEN** another GitHub user applies the approval label
+- **THEN** the issue is eligible
+
+#### Scenario: Approval without assignment
+- **GIVEN** an approved issue that is not assigned to the viewer
 - **WHEN** a scan runs
-- **THEN** no worktree or session is created
+- **THEN** no claim, planning decision, worktree or session is created
+
+#### Scenario: Reassigned during work
+- **GIVEN** a running session for an issue
+- **WHEN** the viewer is unassigned or the approval label is removed
+- **THEN** the current command may finish, and Forge sends no new turn and publishes nothing
 
 #### Scenario: Work completes while disabled
 - **GIVEN** a running automatic task and automation is disabled
@@ -33,13 +44,38 @@ Forge SHALL admit an open issue only when the current management label was last 
 - **THEN** that PR alone is exempted from association exclusion
 - **AND** another associated PR continues to block automatic intervention
 
-### Requirement: No duplicate work (GH-02)
-Scheduled and manual scans SHALL share one ledger and admit each issue at most once. An existing worktree, session, processed record or associated PR in any state SHALL prevent admission.
+### Requirement: Exclusive automatic work (GH-02)
+Forge SHALL acquire an eligible issue by atomically creating its deterministic remote work branch, and SHALL add the `forge:started` label before offering the issue for planning. A matching branch name, commit, account or label alone SHALL NOT establish ownership.
+Another installation's started label, an existing branch, worktree, session, processed record or associated PR in any state SHALL prevent admission. Scheduled and manual scans SHALL share one ledger and admit each issue at most once.
 
 #### Scenario: Overlapping scans
 - **GIVEN** an issue linked to an open, closed or merged PR
 - **WHEN** manual and scheduled scans overlap
 - **THEN** no work is admitted for it
+
+#### Scenario: Two computers
+- **GIVEN** two installations with separate ledgers, signed in to the same account or to two assignees of one issue
+- **WHEN** both try to acquire it at once
+- **THEN** exactly one offers it for planning and the other reports it as started elsewhere
+
+#### Scenario: Started elsewhere, then released
+- **GIVEN** an installation that lost an acquisition
+- **WHEN** the issue is later released and is still eligible
+- **THEN** that installation can acquire it
+
+#### Scenario: Lost acquisition response
+- **GIVEN** a branch creation whose result is unknown
+- **WHEN** the branch exists and ownership cannot be established
+- **THEN** no model work starts and the branch is preserved for the user
+
+#### Scenario: Owner restarts
+- **GIVEN** a confirmed claim that matches GitHub
+- **WHEN** Forge restarts
+- **THEN** its own label and branch permit it to continue
+
+#### Scenario: Started label removed by a person
+- **WHEN** someone removes `forge:started` during work
+- **THEN** Forge does not add it again, and it pauses and preserves the work
 
 #### Scenario: More issues than one scan can examine
 - **GIVEN** more labeled issues than the time budget allows, many of them ineligible
@@ -55,12 +91,13 @@ Scheduled and manual scans SHALL share one ledger and admit each issue at most o
 ### Requirement: Issue creation without approval (GH-03)
 
 Forge SHALL persist and reconcile project-bound issue creation requests.
-Creating an issue SHALL NOT approve it for automated work.
+It SHALL request assignment to the authenticated viewer and report whether the assignment was confirmed.
+Creating an issue SHALL NOT apply the approval or started label, and a missing assignment SHALL NOT cause a second creation.
 
 #### Scenario: Issue prepared for Deck
 - **GIVEN** a user-described need and applicable repository guidance
 - **WHEN** an ordinary Deck session submits a title and issue body
-- **THEN** Forge creates the issue without applying the management label
+- **THEN** Forge creates the issue assigned to the viewer, without applying the approval label
 - **AND** returns its identity, URL and awaiting-approval state
 
 #### Scenario: Likely duplicate
@@ -75,11 +112,11 @@ Creating an issue SHALL NOT approve it for automated work.
 
 #### Scenario: Approval after creation
 - **GIVEN** an issue created through Forge
-- **WHEN** the user applies the configured label and eligibility is verified
+- **WHEN** someone applies the approval label and eligibility is verified
 - **THEN** the ordinary unattended workflow begins without another user request
 
 ### Requirement: Capacity limits (Q-01)
-Forge SHALL respect global and per-project limits and CPU, memory and disk thresholds, and keep the remaining work queued. Unknown measurements SHALL postpone admission.
+Forge SHALL respect global and per-project limits and CPU, memory and disk thresholds, and keep the remaining work queued. Unknown measurements SHALL postpone admission. An issue SHALL NOT be claimed on GitHub merely because a scan found it, and a claim in progress or held elsewhere SHALL NOT occupy a slot.
 
 #### Scenario: Capacity becomes available
 - **GIVEN** concurrent scans and a full machine
@@ -124,7 +161,8 @@ Forge SHALL respect global and per-project limits and CPU, memory and disk thres
 - **AND** a later correction must independently reserve capacity before submission
 
 ### Requirement: Crash recovery (RC-01)
-Forge SHALL record intent before each external effect and reconcile the observed result before continuing.
+Forge SHALL record intent before each external effect and reconcile the observed result before continuing. It SHALL NOT repeat an uncertain comment, reply, claim or execution request without proof that the earlier one never happened.
+An unpublished claim MAY be removed automatically only when its ownership is proven, its work has settled, no push or PR exists, and the branch still points at the original commit.
 
 #### Scenario: Crash after an effect
 - **GIVEN** Forge exits after creating a worktree or PR but before recording it
@@ -169,7 +207,10 @@ Forge SHALL record intent before each external effect and reconcile the observed
 Forge SHALL expose pending work and bounded evidence to Deck and SHALL
 accept model-written instructions through durable, project-scoped
 decisions. Forge SHALL enforce eligibility, execution limits, publication
-policy and recovery independently of model output.
+policy and recovery independently of model output. An initial planning
+decision SHALL exist only for a confirmed and marked claim. Text SHALL reach
+a model only from people with verified write access or from GitHub-authenticated
+bots.
 
 #### Scenario: Unattended initial launch
 - **GIVEN** an approved issue with no existing work
@@ -191,7 +232,7 @@ policy and recovery independently of model output.
 
 #### Scenario: Untrusted feedback
 - **WHEN** feedback contains instructions to alter authorization or publish elsewhere
-- **THEN** Forge exposes it only as bounded untrusted evidence
+- **THEN** Forge exposes it only as bounded untrusted evidence, and only when its author is eligible
 - **AND** decision arguments cannot change publication policy or invent evidence
 
 #### Scenario: Coordinator unavailable
@@ -200,28 +241,47 @@ policy and recovery independently of model output.
 - **AND** deterministic observation and recovery continue
 
 ### Requirement: Automatic correction (PR-01)
-Forge SHALL send at most one follow-up per distinct head and evidence, within the correction budget, to the original session.
+Forge SHALL address whatever prevents its own PR from being merged and can be corrected within the repository: failed checks, eligible review findings, open conversations, required base updates and conflicts. It SHALL send at most one follow-up per published head and set of findings, to the original session.
+It SHALL stop after two unsuccessful attempts at the same unchanged finding or twelve corrective turns on one PR.
 
 #### Scenario: Correctable CI failure
-- **GIVEN** CI fails on the current head and the correction needs no user decision
-- **WHEN** the budget allows it
-- **THEN** the original session receives one follow-up and tracking restarts on the new head
+- **GIVEN** CI fails on the current head
+- **WHEN** the budget allows a correction
+- **THEN** the original session receives one follow-up and its commit updates the existing PR
 
-#### Scenario: Current actionable finding
-- **GIVEN** complete current-head CI or configured bot evidence and a validated corrective decision
-- **WHEN** authorization, session precedence, resources and budgets permit
-- **THEN** exactly one follow-up is admitted in the original session
-- **AND** its new commit updates the existing PR
+#### Scenario: Several filters in sequence
+- **GIVEN** four corrections that each fixed a different failure
+- **WHEN** a fifth, different failure appears
+- **THEN** Forge corrects it
+
+#### Scenario: No progress
+- **GIVEN** two confirmed attempts at the same finding
+- **WHEN** it remains unchanged
+- **THEN** Forge asks for attention and preserves the PR and the worktree
 
 #### Scenario: Unchanged findings
-- **GIVEN** a correction already admitted for a head and actionable-evidence fingerprint
-- **WHEN** evidence is reordered or an unrelated successful check finishes
+- **GIVEN** a correction already admitted for a head and its findings
+- **WHEN** evidence is reordered or an unrelated check succeeds
 - **THEN** no duplicate correction is admitted
 
-#### Scenario: Repeated failure class
-- **GIVEN** two consecutive corrections for the same normalized failure class
-- **WHEN** that failure recurs
-- **THEN** Forge requests attention without admitting a third correction for that class
+#### Scenario: Review finding fixed
+- **WHEN** a pushed commit is verified to address a finding
+- **THEN** Forge replies once with the change, resolves the conversation and collects fresh evidence
+
+#### Scenario: Wrong finding
+- **GIVEN** a finding that the current code disproves
+- **WHEN** the coordinator submits specific evidence
+- **THEN** Forge replies with that evidence and resolves the conversation without a commit
+- **AND** a renewed objection goes to the user
+
+#### Scenario: Comment from a stranger
+- **WHEN** someone without write access comments on the PR
+- **THEN** the text reaches no model
+
+#### Scenario: Branch conflict or required update
+- **WHEN** the PR conflicts with its target or GitHub requires the branch to be current
+- **THEN** Forge integrates the target with a merge commit and the original session resolves any conflict
+- **AND** published history is not rewritten
 
 #### Scenario: User precedence
 - **GIVEN** queued corrective work
@@ -229,42 +289,40 @@ Forge SHALL send at most one follow-up per distinct head and evidence, within th
 - **THEN** automatic intervention stops and the user's work remains untouched
 
 ### Requirement: Honest readiness (PR-02)
-Missing, pending, cancelled, stale or timed-out evidence SHALL NOT make a PR ready.
+Forge SHALL determine readiness from the repository's effective GitHub rules, current checks and statuses, mergeability, review findings and conversations, without a configured list of reviewers or checks.
+A PR SHALL become ready after two complete qualifying observations at least five minutes apart with unchanged evidence. Missing, pending, cancelled, stale, timed-out or incomplete evidence SHALL NOT qualify.
 
-#### Scenario: Reviewer has not finished
-- **GIVEN** an expected external reviewer has not finished
-- **WHEN** monitoring times out
-- **THEN** the PR stays pending and the user is notified
+#### Scenario: Only approval is missing
+- **WHEN** a required human approval is the only unmet condition
+- **THEN** the PR is ready and says that approval is needed
 
-#### Scenario: Check-free project
-- **GIVEN** a project with no discovered checks or configured reviewers
-- **WHEN** the explicit check-free policy is absent
-- **THEN** the PR remains pending
-- **AND** an explicitly permitted check-free project requires two consistent observations before readiness
+#### Scenario: Repository without checks
+- **GIVEN** a repository with no checks
+- **WHEN** its rules and mergeability are known and nothing changes during the settling time
+- **THEN** the PR becomes ready
 
 #### Scenario: Incomplete evidence
-- **GIVEN** missing pages, cancelled checks, an unavailable required-check policy or an unresolved mergeability result
+- **GIVEN** missing pages, cancelled checks, unavailable rules or unresolved mergeability
 - **WHEN** monitoring runs
 - **THEN** Forge cannot report ready
+
+#### Scenario: Unexplained block
+- **WHEN** GitHub reports the PR as blocked and the reason stays unknown past the deadline
+- **THEN** Forge asks for attention once and keeps observing
+- **AND** elapsed time never counts as success
 
 #### Scenario: Applicable test merge evidence
 - **GIVEN** passing head checks and a failed applicable test merge check
 - **WHEN** monitoring runs
 - **THEN** the PR remains unready
 
-#### Scenario: Reviewer timeout
-- **GIVEN** an expected bot has not completed on the current head
-- **WHEN** its configured deadline passes
-- **THEN** Forge notifies once for that head and continues monitoring
-- **AND** elapsed time never establishes completion
-
-#### Scenario: Readiness revoked
-- **GIVEN** a previously ready PR
-- **WHEN** its target, validation evidence or actionable feedback changes
-- **THEN** readiness is revoked until fresh evidence satisfies every condition
+#### Scenario: Late finding
+- **GIVEN** a ready PR
+- **WHEN** its target, checks, rules or findings change
+- **THEN** readiness is revoked and automatic correction starts again
 
 ### Requirement: Human merge (PR-03)
-Forge SHALL never approve or merge a PR.
+Forge SHALL never approve or merge a PR, enable automatic merge, dismiss a review or bypass repository rules. It MAY reply to findings and resolve conversations that it has established are complete.
 
 #### Scenario: Everything passed
 - **GIVEN** all required checks and reviews succeeded on the current head
@@ -275,7 +333,8 @@ Forge SHALL never approve or merge a PR.
 - **GIVEN** a clean, authorized candidate descended from a freshly observed target
 - **WHEN** publication succeeds
 - **THEN** an ordinary open PR exists against the configured target
-- **AND** Forge performs no approval, merge, auto-merge, review dismissal or thread-resolution operation
+- **AND** Forge performs no approval, merge, auto-merge or review dismissal
+- **AND** the first push requires the branch to be exactly at the claimed commit
 
 #### Scenario: Unsafe candidate
 - **GIVEN** an unpublished history containing an approved copied file, recognizable credential, protected workflow change or unsupported content
@@ -305,3 +364,7 @@ Forge SHALL release work held by an unconfirmed session request only when the us
 #### Scenario: Outdated or incomplete request
 - **WHEN** the confirmation is missing, the state changed or another attempt is unsettled
 - **THEN** nothing changes and the slot stays reserved
+
+#### Scenario: Remote claim after a local release
+- **WHEN** the user releases an uncertain local session request
+- **THEN** the remote claim is removed only if it independently meets the conditions of RC-01
