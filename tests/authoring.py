@@ -5,7 +5,8 @@ import shutil
 
 import cli
 from github import config, error, install, ok, scan, start
-from ledger import rows
+import sqlite3
+from ledger import rows, schema_eight
 from rpc import Peer
 
 args = dict(requestId="req", title="Repair parser", body="Handle empty input")
@@ -115,7 +116,8 @@ def uncertain(f):
         (root / "mode").write_text(mode)
         assert ok(create(peer)) == dict(state="unknown")
     (root / "mode").write_text("closed")
-    assert ok(create(peer))["number"] == 1
+    receipt = ok(create(peer))
+    assert receipt["number"] == 1 and receipt["assignedToViewer"]
     assert (root / "posts").read_text() == "1"
     peer.close()
 
@@ -163,27 +165,49 @@ def approval(f):
     root = f.repo.parent
     project, = rows(f, "select project from automation")[0]
     work = f.create()
+    with sqlite3.connect(f.state / "forge.db") as db:
+        schema_eight(db)
     rows(f, "drop table authored")
     rows(f, "pragma user_version=7")
     with (f.state / f"reconcile-{project}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         receipt = ok(create(peer))
-    assert rows(f, "pragma user_version") == [(8,)]
+    assert rows(f, "pragma user_version") == [(9,)]
     assert rows(f, "select id from worktrees") == [(work["id"],)]
     assert receipt == dict(number=1, url="https://github.com/owner/repo/issues/1",
-                           title=args["title"], state="awaiting_approval")
+                           title=args["title"], state="awaiting_approval", assignedToViewer=True)
     issue = json.loads((root / "authored").read_text())
     assert issue["body"].startswith(args["body"] + "\n\n<!-- deck-forge:issue:v1:")
     assert issue["title"] == args["title"]
     peer.close()
+    rows(f,"update authored set result=json_remove(result,'$.assignedToViewer')")
+    original = rows(f,"select payload,result from authored")
     peer = start(f)
-    assert ok(create(peer)) == receipt and (root / "posts").read_text() == "1"
+    assert ok(create(peer)) == dict(receipt, assignedToViewer=False) and (root / "posts").read_text() == "1"
+    assert rows(f,"select payload,result from authored") == original
     ok(peer.call("enabled.set", key="on", expectedRevision=1, enabled=True))
     assert ok(scan(peer, "unlabelled"))["queued"] == 0
     assert not rows(f, "select * from queue") and not rows(f, "select * from issues")
     (root / "mode").write_text("allowed")
     assert ok(scan(peer, "labelled"))["queued"] == 1
     assert rows(f, "select number from issues") == [(1,)]
+    peer.close()
+
+
+def missing_assignment(f):
+    peer = setup(f, "no-assignment")
+    receipt = ok(create(peer))
+    assert receipt["state"] == "awaiting_approval" and receipt["number"] == 1
+    assert receipt["assignedToViewer"] is False
+    peer.close()
+    peer = start(f)
+    assert ok(create(peer)) == receipt
+    (f.repo.parent / "mode").write_text("assignment-error")
+    other = dict(requestId="second", title="Different issue")
+    partial = ok(create(peer, **other))
+    assert partial["state"] == "awaiting_approval" and not partial["assignedToViewer"]
+    assert ok(create(peer, **other)) == partial
+    assert (f.repo.parent / "posts").read_text() == "11"
     peer.close()
 
 
@@ -211,7 +235,7 @@ def rejected(f):
 
 def crash(f):
     peer = setup(f, "kill")
-    peer.send(dict(v=1, id="d3", cap=peer.cap, op="issue.create", args=dict(projectId="p1", **args)))
+    peer.send(dict(v=2, id="d3", cap=peer.cap, op="issue.create", args=dict(projectId="p1", **args)))
     assert peer.p.wait(timeout=12) == -9
     assert rows(f, "select result from authored") == [("",)]
     peer = start(f)
@@ -221,5 +245,5 @@ def crash(f):
 
 
 if __name__ == "__main__":
-    for case in (rebind, wrong_scope, legacy, uncertain, duplicate, conflict, forged, approval, rejected, crash):
+    for case in (missing_assignment, rebind, wrong_scope, legacy, uncertain, duplicate, conflict, forged, approval, rejected, crash):
         cli.run(case)

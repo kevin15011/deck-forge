@@ -80,7 +80,7 @@ priv fn copied(path: str, manifests: Vec<str>) -> bool {
     false
 }
 
-priv fn clean_candidate(tree: Work, manifests: Vec<str>, until: u64) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn clean_candidate(tree: Work, manifests: Vec<str>, until: u64, integrated: str = "") needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     let path = tree.path
     let changes = git(path,["status","--porcelain=v2","-z","--no-renames","--untracked-files=all","--ignore-submodules=none"],until)?
     if !changes.is_empty() { fail refused("dirty_checkout") }
@@ -89,7 +89,10 @@ priv fn clean_candidate(tree: Work, manifests: Vec<str>, until: u64) needs { std
         if !entry.starts_with("H ") { fail refused("dirty_checkout") }
         let parts = entry.split("\t")
         if parts.len() != 2 { fail refused("unsafe_path") }
-        if copied(parts[1],manifests) { fail refused("copied_file") }
+        if (copied(parts[1],tree.copy_ignored) || copied(parts[1],manifests)) && (integrated.is_empty() ||
+            !git(path,["diff","--cached","--no-ext-diff","--no-textconv","--name-only",integrated.clone(),"--",parts[1].clone()],until)?.is_empty()) {
+            fail refused("copied_file")
+        }
     }
 }
 
@@ -97,12 +100,13 @@ priv fn ancestry(root: str, base: str, head: str, until: u64) needs { std.sys.Pr
     if line(invoke(root,["merge-base",base.clone(),head.clone()],true,until)?) != base { fail refused("history_changed") }
 }
 
-priv fn changed_blobs(tree: Work, revisions: Vec<str>, manifests: Vec<str>, until: u64, mut result: Candidate) -> Vec<Change> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn changed_blobs(tree: Work, revisions: Vec<str>, manifests: Vec<str>, until: u64, claimed: bool, mut result: Candidate, parent: str) -> Vec<Change> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let changes: Vec<Change> = []
     let paths = Set.new<str>()
     let count: u64 = 0
     for rev in revisions {
-        let fields = split_paths(git(tree.path,["diff-tree","--no-commit-id","--no-ext-diff","--no-textconv","-r","-z","--raw","--no-abbrev","--no-renames",rev.clone(),"--"],until)?)
+        let comparison = if parent.is_empty() { rev.clone() } else { "$parent..$rev" }
+        let fields = split_paths(git(tree.path,["diff-tree","--no-commit-id","--no-ext-diff","--no-textconv","-r","-z","--raw","--no-abbrev","--no-renames",comparison,"--"],until)?)
         let i: u64 = 0
         while i < fields.len() {
             let meta = fields[i].split(" ")
@@ -121,7 +125,7 @@ priv fn changed_blobs(tree: Work, revisions: Vec<str>, manifests: Vec<str>, unti
                 let label = if secret(path) { "[redacted]" } else { path.clone() }
                 fail refused("copied_file $rev $label")
             }
-            if lower.starts_with(".github/workflows/") || lower.starts_with(".github/actions/") || lower == ".gitmodules" {
+            if lower == ".gitmodules" || (!claimed && (lower.starts_with(".github/workflows/") || lower.starts_with(".github/actions/"))) {
                 finding(mut result,"protected_path",path,rev)
             }
             if meta[1] != "000000" {
@@ -153,17 +157,28 @@ priv fn scan_object(tree: Work, change: Change, mut result: Candidate, until: u6
     if secret(data) { finding(mut result,"secret_detected",change.path,change.revision) }
 }
 
-priv fn verify_history(tree: Work, head: str, manifests: Vec<str>, rules: Rules, until: u64) -> Candidate needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
-    clean_candidate(tree,manifests,until)?
+priv fn verify_history(tree: Work, head: str, manifests: Vec<str>, rules: Rules, until: u64, claimed: bool, d: Delivery) -> Candidate needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    clean_candidate(tree,manifests,until,d.merge.base)?
     if tree.base == head { fail refused("no_commit") }
     ancestry(tree.path,tree.base,head,until)?
-    let range = "${tree.base}..$head"
-    let revisions = git(tree.path,["rev-list","--reverse","--max-count=51",range.clone(),"--"],until)?.lines()
-    if revisions.len() > 50 { fail refused("commit_limit") }
-    if !git(tree.path,["rev-list","--merges","--max-count=1",range.clone(),"--"],until)?.is_empty() { fail refused("merge_commit") }
-    if git(tree.path,["diff","--no-ext-diff","--no-textconv","--no-renames","--name-only","-z",range,"--"],until)?.is_empty() { fail refused("empty_diff") }
+    // An earlier published merge is an immutable, already verified prefix.
+    let start = if d.merge.base.is_empty() { tree.base.clone() } else { d.published.clone() }
+    let range = "$start..$head"
+    let revisions: Vec<str> = []
+    let parent = ""
+    if !d.merge.prior.is_empty() {
+        verify_merge(tree,head,d,until)?
+        parent = d.merge.base.clone()
+        revisions.push(head.clone())
+    } else {
+        revisions = git(tree.path,["rev-list","--reverse","--max-count=51",range.clone(),"--"],until)?.lines()
+        if revisions.len() > 50 { fail refused("commit_limit") }
+        if !git(tree.path,["rev-list","--merges","--max-count=1",range,"--"],until)?.is_empty() { fail refused("merge_commit") }
+    }
+    let base = if d.merge.base.is_empty() { tree.base.clone() } else { d.merge.base.clone() }
+    if git(tree.path,["diff","--no-ext-diff","--no-textconv","--no-renames","--name-only","-z",base,head.clone(),"--"],until)?.is_empty() { fail refused("empty_diff") }
     let result = Candidate {}
-    let changes = changed_blobs(tree,revisions,manifests,until,mut result)?
+    let changes = changed_blobs(tree,revisions,manifests,until,claimed,mut result,parent)?
     let seen = Set.new<str>()
     for change in changes {
         if seen.insert(change.blob.clone()) { scan_object(tree,change,mut result,until)? }

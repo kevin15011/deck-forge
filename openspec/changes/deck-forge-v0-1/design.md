@@ -1,5 +1,7 @@
 # Design: deck-forge v0.1
 
+> [`assigned-issues-and-blockers.md`](assigned-issues-and-blockers.md) defines protocol 2 and replaces the conflicting parts of sections 5, 7, 14 and 16: eligibility, claims, reviewers, expected checks, correction limits, conversations and base integration.
+
 Status: adopted 2026-12-28. Where this text and `proposal.md` "Adopted decisions" differ, the decisions win. Deck evidence was read at commit c663103b and must be revalidated against the released `main` before slices 9-13.
 
 ## 1. Evidence and corrections to the product definition
@@ -192,7 +194,6 @@ The Blood [`sql.sqlite` adapter](https://github.com/anomalyco/blood/blob/v0.0.25
 |---|---|
 | `meta` | Schema version, installation ID, paired Deck host ID, global limits, last recovery. |
 | `projects` | ID, Deck project ID, canonical root and identity, Git common directory identity, GitHub repository node ID, owner ID, target ref, profile ID/revision, label ID/name, enabled, interval, next due, limits, policy JSON, revision. Unique repository identity within the operational state. |
-| `allowed_labelers` | Project ID and immutable GitHub user node ID. Composite primary key. |
 | `issues` | Repository ID, issue node ID, number, latest relevant event ID and actor, body digest, observed state, eligibility, processed work ID. Unique repository/issue identity. |
 | `work_items` | Work ID, project, source kind, source key, issue ID if present, state, previous state, reason, authorized configuration snapshot, base OID, plan, remediation count, created/updated times. Unique project/source key. |
 | `worktrees` | Work ID, canonical path, branch, Git registration identity, base and observed head, status, approved copy manifest, cleanup state. Unique path and project/branch. |
@@ -378,6 +379,8 @@ Specific applicable rules precede general ones. Repository PR templates supply t
 Prose instructions can guide the model, while recognized constraints and rendered fields are validated deterministically. Ambiguous or contradictory repository requirements request a decision. Record the resolved source and revision for inspection. Repository conventions cannot weaken host safety, consent or protected-branch rules.
 
 ## 7. GitHub coordination and delivery
+
+> Read [`assigned-issues-and-blockers.md`](assigned-issues-and-blockers.md) first. Where it differs from this section, it applies.
 
 ### Eligibility
 
@@ -1095,7 +1098,8 @@ Split work into independently reviewable issues where appropriate.
 issue.create accepts a title, body and stable request identity. Forge
 validates bounded text and repository binding, checks existing receipts
 and likely duplicates, and records creation intent before the mutation.
-The mutation supplies no labels, assignees or template identifier.
+The mutation assigns the authenticated viewer and supplies no label or
+template identifier.
 A created issue awaits approval and does not itself authorize execution.
 
 The intent binds repository, actor, payload digest and a unique marker

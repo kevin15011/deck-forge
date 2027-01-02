@@ -1,6 +1,7 @@
 namespace deck_forge
 
 priv struct Channel {
+    merge_env: Vec<str> = [],
     outer: u64 = 0, guard: Option<Guard> = .None, gh_env: Vec<str> = [], state: str, root: str, project: str, cap: str = "", host: str = "",
     revision: i64 = 0, mode: str = "", dry: bool = true,
     input: std.bytes.Bytes, offset: u64 = 0, ids: Set<str>, serial: u64 = 0
@@ -98,7 +99,7 @@ priv fn connected() -> bool needs { std.os.Libc } {
 
 priv fn incoming(mut ch: Channel, src: str) -> Incoming fails { Problem } {
     let msg: Incoming = std.json.decode(src) catch { _ => fail invalid() }
-    if msg.v != 1 || !opaque(msg.id) || !opaque(msg.op) || !msg.id.starts_with("d") ||
+    if msg.v != 2 || !opaque(msg.id) || !opaque(msg.op) || !msg.id.starts_with("d") ||
         ch.ids.len() >= 1024 || !ch.ids.insert(msg.id.clone()) || msg.cap != ch.cap ||
         (!ch.cap.is_empty() && (msg.id.contains(ch.cap) || msg.args.contains(ch.cap) || msg.op.contains(ch.cap))) {
         fail invalid()
@@ -107,7 +108,7 @@ priv fn incoming(mut ch: Channel, src: str) -> Incoming fails { Problem } {
 }
 
 priv fn reply(id: str, result: str) -> str {
-    "{\"v\":1,\"id\":${std.json.encode(id)},\"ok\":true,\"result\":$result}"
+    "{\"v\":2,\"id\":${std.json.encode(id)},\"ok\":true,\"result\":$result}"
 }
 
 priv fn handshake(mut ch: Channel) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError } {
@@ -121,7 +122,7 @@ priv fn handshake(mut ch: Channel) needs { std.os.Libc, std.sys.Stdio, std.sys.C
     if (envelope.get_field("cap") catch { _ => fail invalid() }) is .Some(_) { fail invalid() }
     let msg = incoming(mut ch, src)?
     let h: Hello = std.json.decode(msg.args) catch { _ => fail invalid() }
-    if msg.op != "hello" || h.min != 1 || h.max < 1 || !opaque(h.nonce) ||
+    if msg.op != "hello" || h.min != 2 || h.max != 2 || !opaque(h.nonce) ||
         !opaque(h.cap) || h.cap.len() < 32 || std.json.encode(h.cap).len() != h.cap.len()+2 || !opaque(h.hostId) || h.scope.revision < 1 ||
         h.scope.project != ch.project || (h.scope.mode != "work" && h.scope.mode != "read") ||
         h.scope.project.contains(h.cap) || h.nonce.contains(h.cap) || msg.id.contains(h.cap) || h.hostId.contains(h.cap) { fail invalid() }
@@ -133,7 +134,7 @@ priv fn handshake(mut ch: Channel) needs { std.os.Libc, std.sys.Stdio, std.sys.C
     let features = if ch.mode == "read" { "[\"config.get\",\"status\",\"work.inspect\",\"work.list\",\"work.context\"]" } else if ch.dry {
         "[\"config.get\",\"status\",\"work.inspect\",\"work.list\",\"work.context\",\"run\",\"work.create\",\"cleanup.plan\"]"
     } else { "[\"config.get\",\"status\",\"work.inspect\",\"work.list\",\"work.context\",\"run\",\"work.create\",\"cleanup.plan\",\"host.rebind\",\"config.set\",\"enabled.set\",\"cleanup.apply\",\"issue.create\",\"issue.approve\",\"work.resume\",\"work.release\",\"work.decide\"]" }
-    transmit(reply(msg.id, "{\"protocol\":1,\"version\":\"0.1.0\",\"nonce\":${std.json.encode(h.nonce)},\"features\":$features}"), end)?
+    transmit(reply(msg.id, "{\"protocol\":2,\"version\":\"0.1.0\",\"nonce\":${std.json.encode(h.nonce)},\"features\":$features}"), end)?
 }
 
 priv fn protocol(args: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
@@ -142,6 +143,7 @@ priv fn protocol(args: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.Stdio
     let ch = Channel { state: args[2].clone(), project: args[4].clone(), root: args[6].clone(),
         input: std.bytes.Bytes.new(), ids: Set.new<str>() }
     ch.gh_env = github_environment()
+    ch.merge_env = merge_environment()
     handshake(mut ch)?
     loop {
         let end = deadline(10)
@@ -157,6 +159,19 @@ priv fn protocol(args: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.Stdio
         }
         serve(mut ch, msg, end)?
     }
+}
+
+// Repository hooks and signing tools must never inherit GitHub credentials.
+priv fn merge_environment() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["LC_ALL=C","GIT_TERMINAL_PROMPT=0","GIT_ALLOW_PROTOCOL=","GIT_NO_REPLACE_OBJECTS=1","GIT_NO_LAZY_FETCH=1"]
+    let path = std.os.env("DECK_FORGE_USER_PATH") ?? ""
+    if path.is_empty() { path = std.os.env("PATH") ?? "" }
+    if !path.is_empty() { env.push("PATH=$path") }
+    for key in ["HOME","XDG_CONFIG_HOME","SSH_AUTH_SOCK","GNUPGHOME","DBUS_SESSION_BUS_ADDRESS","XDG_RUNTIME_DIR"] {
+        let v = std.os.env(key) ?? ""
+        if !v.is_empty() { env.push("$key=$v") }
+    }
+    env
 }
 
 priv fn github_environment() -> Vec<str> needs { std.sys.Env } {

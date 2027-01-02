@@ -20,7 +20,12 @@ priv fn journal(ch: Channel, a: Admission, receipt: str = "", recovering: bool =
                 authorize(mut db, g.flow, g.job)?
                 let .Some(tree) = g.job.tree else { fail wire_error("UNSAFE") }
                 let .Some(seen) = inspect(tree, g.flow.opts.until)? else { fail wire_error("UNSAFE") }
-                let expected_head = if fix { delivery(mut db,a.work)?.published.clone() } else { tree.base.clone() }
+                let saved = delivery(mut db,a.work)?
+                let expected_head = if fix { saved.published.clone() } else { tree.base.clone() }
+                if fix {
+                    if saved.merge.prior.is_empty() { clean_candidate(tree,tree.copy_ignored,g.flow.opts.until,saved.merge.base)? }
+                    else { check_conflict(tree,saved,g.flow.opts.until)? }
+                }
                 if seen.head != expected_head || seen.locked { fail wire_error("UNSAFE") }
             }
             let _ = db.exec("BEGIN")?
@@ -60,9 +65,10 @@ priv fn journal(ch: Channel, a: Admission, receipt: str = "", recovering: bool =
         }
         if fix {
             let d = delivery(mut db,a.work)?
-            let history = d.summary.classes.clone()
-            for item in d.summary.classes { if d.classes.contains(item) { history.push(item.clone()) } }
-            if db.exec_params("UPDATE delivery SET corrections=corrections+1,last_classes=?,candidate_oid='',accepted_digest='',hook_digest='',push_rejections=0 WHERE work_id=? AND corrections<3",[value(std.json.encode(history)),value(a.work)])? != 1 { fail invalid() }
+            // Keep attempts across intervening batches. Only selected fixes are charged.
+            let history = d.classes.clone()
+            for item in d.summary.classes { history.push(item.clone()) }
+            if db.exec_params("UPDATE delivery SET corrections=corrections+1,last_classes=?,candidate_oid='',accepted_digest='',hook_digest='',push_rejections=0 WHERE work_id=? AND corrections<$CORRECTION_LIMIT",[value(std.json.encode(history)),value(a.work)])? != 1 { fail invalid() }
         }
         advance(mut db, a.work, if fix { .Fixing } else if a.kind == "session.create" { .SessionReady } else { .Working }, "")?
         let _ = db.exec("COMMIT")?

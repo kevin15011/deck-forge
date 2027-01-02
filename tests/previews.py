@@ -98,10 +98,18 @@ def previews(f):
     w.change("update delivery set findings='feedback'")
     preview("feedback")
     w.change("update delivery set findings=''")
-    for kind in ("git.fetch", "git.push", "github.pr.create"):
+    preview("observe_pr")
+    w.change("update delivery set findings='feedback'")
+    # Exercise the subsequent steps with the isolated verification fixture.
+    p.close()
+    p = PreviewPeer(f, binary=w.binary, host=w.deck.data["host"], dry=True)
+    p.start()
+    preview("feedback")
+    w.change("update delivery set findings=''")
+    for kind in ("git.fetch", "git.merge", "git.push", "github.pr.create"):
         w.change(f"""insert into attempts(operation_key,work_id,kind,expected,outcome,started)
                       select 'pending',id,'{kind}','','intent',1 from work_items""")
-        preview("settle_" + kind)
+        preview("recover_worktree" if kind == "git.merge" else "settle_" + kind)
         w.change("delete from attempts where operation_key='pending'")
     w.change("""insert into attempts(operation_key,work_id,kind,expected,outcome,started)
                 select 'session:'||id,id,'session.create','','unknown',1 from work_items""")

@@ -68,6 +68,12 @@ sys.exit(code)
         }
         """ + point, 1)
     source.write_text(before + "priv fn finish_step(" + finish)
+    source = folder / "integration.blood"
+    point = '    let result = std.sys.run_bytes(cmd,16777216)?'
+    assert source.read_text().count(point) == 1
+    source.write_text(source.read_text().replace(point, """
+    if std.sys.Fs.exists("${flow.common}/before-merge")? { let _ = git(flow.common, ["boundary"])? }
+""" + point))
     source = folder / "network.blood"
     before, transport = source.read_text().split("priv fn network(")
     assert transport.count('"/usr/bin/git"') == 1
@@ -76,7 +82,21 @@ sys.exit(code)
     source = folder / "pulls.blood"
     assert source.read_text().count("trusted_gh()?") == 1
     source.write_text(source.read_text().replace("trusted_gh()?", '"gh"'))
+    # Model a verified claim in the isolated probe
+    # so downstream workflow and recovery cases still reach their boundaries.
+    source = folder / "queue.blood"
+    source.write_text(source.read_text().replace(" AND i.claim_state='marked' AND i.revoked_at IS NULL", ""))
+    source = folder / "decisions.blood"
+    source.write_text(source.read_text().replace("$OFFER_CLAIM", "(? IS NOT NULL)"))
+    source = folder / "github.blood"
+    source.write_text(source.read_text().replace('if reason == "eligible" { "claim_pending" } else { reason }','reason'))
     source = folder / "workflow.blood"
+    code = source.read_text()
+    # Opt in to real acquisition, leases and the closed feedback/readiness gates.
+    source.write_text(code.replace("priv struct Job {", "priv struct Job { simulate: bool = false,")
+        .replace("list.push(Job {", 'list.push(Job { simulate: !(std.sys.Fs.exists("${flow.opts.state}/claim") ?? false),')
+        .replace("priv fn automation_hold(job: Job) -> str {",
+                 'priv fn automation_hold(job: Job) -> str { if job.simulate { return "" }'))
     source.write_text(source.read_text().replace("measure(flow.opts.state, flow.opts.until, flow.config.thresholds)",
         "Sample { taken: std.sys.Clock.wall().ns, busy: 1, memory: Space { available: 100, total: 100 }, disk: Space { available: 100, total: 100 } }"))
     shutil.copy("tests/probe.txt", folder / "probe.blood")

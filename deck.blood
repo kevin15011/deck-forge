@@ -21,7 +21,7 @@ priv fn ask(mut ch: Channel, op: str, args: str) -> str needs { std.os.Libc, std
     let id = "f${ch.serial}"
     let end = deadline(10)
     if ch.outer != 0 && end > ch.outer { end = ch.outer }
-    transmit("{\"v\":1,\"id\":\"$id\",\"cap\":${std.json.encode(ch.cap)},\"op\":\"$op\",\"args\":$args}", end)?
+    transmit("{\"v\":2,\"id\":\"$id\",\"cap\":${std.json.encode(ch.cap)},\"op\":\"$op\",\"args\":$args}", end)?
     loop {
         let src = receive(mut ch, end)?
         let result: Answer = std.json.decode(src) catch {
@@ -35,7 +35,7 @@ priv fn ask(mut ch: Channel, op: str, args: str) -> str needs { std.os.Libc, std
                 continue
             }
         }
-        if result.v != 1 || result.id != id || src.contains(ch.cap) { fail invalid() }
+        if result.v != 2 || result.id != id || src.contains(ch.cap) { fail invalid() }
         if result.ok {
             if !result.error.is_empty() || !result.result.starts_with("{") { fail invalid() }
             return result.result.clone()

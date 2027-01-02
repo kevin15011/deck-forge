@@ -73,6 +73,11 @@ priv fn wire_error(code: str) -> Problem {
     Problem { code: 3, message: code.clone(), wire: code.clone() }
 }
 
+// Even a read-only snapshot can contend before Forge takes writer.lock.
+priv fn database_code(e: bsqlite.Error) -> str {
+    if e is .Busy { "BUSY" } else { "STORAGE" }
+}
+
 // Still under writer.lock. Discard any unfinished transaction before checking
 // the key so an uncommitted intent cannot masquerade as an external effect.
 priv fn local_failure(mut db: bsqlite.Database, opts: Options, code: str) -> Problem needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -87,7 +92,7 @@ priv fn rejection(id: str, code: str, detail: str = "") -> str {
     let message = if one_of(detail,"legacy_id deck_host_changed") { detail.clone() } else { code.clone() }
     let retry = if code == "BUSY" { "true,\"retryAfterMs\":250" } else if code == "GITHUB_UNAVAILABLE" { "true" } else { "false" }
     let outcome = if code == "UNKNOWN_OUTCOME" { "unknown" } else { "not_applied" }
-    "{\"v\":1,\"id\":${std.json.encode(id)},\"ok\":false,\"error\":{\"code\":\"$code\",\"message\":\"$message\",\"retryable\":$retry,\"outcome\":\"$outcome\"}}"
+    "{\"v\":2,\"id\":${std.json.encode(id)},\"ok\":false,\"error\":{\"code\":\"$code\",\"message\":\"$message\",\"retryable\":$retry,\"outcome\":\"$outcome\"}}"
 }
 
 priv fn serve(mut ch: Channel, msg: Incoming, end: u64) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
@@ -120,7 +125,7 @@ priv fn serve(mut ch: Channel, msg: Incoming, end: u64) needs { std.os.Libc, std
             let code = if kind is .WouldBlock { "BUSY" } else { "STORAGE" }
             return transmit(rejection(msg.id, code), end)?
         },
-        _ => return transmit(rejection(msg.id, "STORAGE"), end)?,
+        e => return transmit(rejection(msg.id, database_code(e)), end)?,
     }
     if result.contains(ch.cap) { fail invalid() }
     transmit(reply(msg.id, result), end)?
@@ -139,6 +144,11 @@ priv fn plan_result(plan: Plan, fingerprint: str) -> str {
     "{\"planId\":\"${plan.id}\",\"expiresAt\":${plan.expires_ns/1000000},\"observedDigest\":\"$fingerprint\",\"actions\":[\"remove\"],\"risks\":[${std.json.encode(plan)}]}"
 }
 
+// Once the response is ready, a failed commit cannot prove non-application.
+priv fn commit_receipt(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Problem } {
+    let _ = db.exec("COMMIT") catch { _ => fail wire_error("UNKNOWN_OUTCOME") }
+}
+
 priv fn begin_receipt(mut db: bsqlite.Database, opts: Options, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     if opts.key.is_empty() { return }
     let _ = db.exec_params("INSERT INTO rpc_receipts(key,payload,work_id,operation) VALUES(?,?,?,?)",
@@ -150,6 +160,13 @@ priv fn finish_receipt(mut db: bsqlite.Database, item: Work, op: str) needs { st
         [value(mutation_result(item, op)), value(item.id), value(op)])?
 }
 
+// Re-encode old snapshots only at the response boundary. Never rewrite
+// journal bytes to satisfy a newer wire contract.
+@derive(std.Json)
+priv struct BindingReceipt { revision: i64, enabled: bool, config: LegacyConfig }
+@derive(std.Json)
+priv struct SettingsReceipt { revision: i64, config: LegacyConfig, warnings: Vec<str> }
+
 priv fn replay_receipt(mut db: bsqlite.Database, opts: Options) -> str needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let rows = db.query_params("SELECT payload,result,operation FROM rpc_receipts WHERE key=?", [value(opts.key)])?
     if rows.len() == 1 {
@@ -157,6 +174,20 @@ priv fn replay_receipt(mut db: bsqlite.Database, opts: Options) -> str needs { s
         if field(row[0])? != opts.payload || field(row[2])? != opts.rpc { fail wire_error("CONFLICT") }
         let result = field(row[1])?
         if result.is_empty() || result == "unknown" { fail wire_error("UNKNOWN_OUTCOME") }
+        if opts.rpc == "host.rebind" {
+            let saved: BindingReceipt = std.json.decode(result) catch { _ => fail wire_error("STORAGE") }
+            return std.json.encode(saved)
+        }
+        if opts.rpc == "config.set" {
+            let saved: SettingsReceipt = std.json.decode(result) catch { _ => fail wire_error("STORAGE") }
+            return std.json.encode(saved)
+        }
+        if opts.rpc == "run" {
+            let cursor = std.json.Cursor.new(result)
+            // Protocol 1 summaries may contain retired reasons and have no
+            // assignment counts. A new scan needs a fresh key.
+            if (cursor.get_field("approved") catch { _ => fail wire_error("STORAGE") }) is .None { fail wire_error("STALE") }
+        }
         return result
     }
     ""
@@ -244,7 +275,15 @@ priv fn serve_local(mut db: bsqlite.Database, opts: Options, common: str, observ
                 let deferred = db.query_params("SELECT w.reason FROM workflow f JOIN work_items w ON w.id=f.work_id WHERE w.id=? AND (f.deferrals>0 OR f.git_reads>0 OR w.state='attention')", [value(item.id)])?
                 if !deferred.is_empty() {
                     reason = ",\"reason\":"
-                    reason.push(std.json.encode(field(deferred.rows[0].vals[0])?))
+                    let message = field(deferred.rows[0].vals[0])?
+                    if one_of(message,"no_progress correction_limit") {
+                        let d = delivery_status(mut db,item.id)?
+                        if !d.summary.classes.is_empty() {
+                            let finding = if d.summary.exhausted.is_empty() { d.summary.classes[0].clone() } else { d.summary.exhausted.clone() }
+                            message.push(" finding $finding")
+                        }
+                    }
+                    reason.push(std.json.encode(message))
                 }
             }
             let rows = db.query_params("SELECT a.receipt,f.command,w.state,f.stopped FROM workflow f JOIN work_items w ON w.id=f.work_id JOIN attempts a ON a.work_id=f.work_id AND a.kind='session.create' AND a.outcome='confirmed' WHERE w.id=?", [value(item.id)])?

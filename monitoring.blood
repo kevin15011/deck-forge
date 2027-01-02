@@ -10,12 +10,8 @@ priv fn save_evidence(mut db: bsqlite.Database, flow: Flow, job: Job, d: Deliver
         let _ = db.exec_params("UPDATE pending SET kind='' WHERE work_id=? AND kind='feedback' AND fingerprint!=?",[value(job.id),value(keep)])?
     }
     if detail == "monitoring" && job.state == "publishing" {
-        // The per-head deadline also bounds how long a running check
-        // can delay feedback, including in projects without reviewers.
-        let due = now + flow.config.reviewTimeoutMinutes*60_000_000_000
         let summary = EvidenceSummary {}
-        for _ in flow.config.reviewers { summary.reviewers += 1 }
-        let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,review_due=?,notified=0,fix_digest='',fix_proposal='',findings='' WHERE work_id=?",[value(std.json.encode(summary)),.Int(due),value(job.id)])?
+        let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,review_due=0,settling_until=NULL,unresolved_deadline=NULL,notified=0,fix_digest='',fix_proposal='',findings='' WHERE work_id=?",[value(std.json.encode(summary)),value(job.id)])?
     } else if detail == "evaluated" {
         let summary = std.json.encode(d.summary)
         if summary.len() > 16384 { fail incomplete() }
@@ -25,15 +21,59 @@ priv fn save_evidence(mut db: bsqlite.Database, flow: Flow, job: Job, d: Deliver
         // A failure can happen after assess replaced the in-memory digest.
         // Only the last committed digest can identify the cached proposal.
         let saved = delivery(mut db,job.id)?
-        let summary = EvidenceSummary { state: "incomplete", detail: detail.clone(),
-            reviewers: saved.summary.reviewers, feedback: saved.summary.feedback.clone() }
-        let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,findings='' WHERE work_id=?",[value(std.json.encode(summary)),value(job.id)])?
+        let reason = if detail == "incomplete_evidence" && d.summary.state == "collecting" { d.summary.detail.clone() } else { detail.clone() }
+        let summary = EvidenceSummary { state: "incomplete", detail: reason, classes: saved.summary.classes.clone(),
+            unresolved: saved.summary.unresolved, retry: saved.summary.retry, feedback: saved.summary.feedback.clone() }
+        let _ = db.exec_params("UPDATE delivery SET evidence_digest='',evidence_summary=?,settling_until=NULL,findings='' WHERE work_id=?",[value(std.json.encode(summary)),value(job.id)])?
     }
+}
+
+// Persist the interval and its qualifying snapshot in the same transaction
+// as the transition. A wake-up alone never counts as an observation.
+priv fn settle_observation(mut db: bsqlite.Database, job: Job, mut d: Delivery, now: i64) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let saved = delivery(mut db,job.id)?
+    let until: i64 = 0
+    d.due = 0
+    d.notified = 0
+    if d.summary.acceptable {
+        if !db.query_params("SELECT 1 FROM attempts WHERE work_id=? AND outcome IN ('intent','unknown') LIMIT 1",[value(job.id)])?.is_empty() {
+            d.summary.acceptable = false
+            d.summary.detail = "mutation_pending"
+            d.summary.first = 0
+        } else if d.summary.first > 0 && d.summary.first <= now && saved.evidence == d.evidence {
+            until = scalar(db.query_params("SELECT coalesce(settling_until,0) FROM delivery WHERE work_id=?",[value(job.id)])?)
+            if job.state == "ready" || (until > 0 && now >= until) {
+                until = 0
+                d.next = "ready"
+                let _ = db.exec_params("UPDATE delivery SET clean_updates=0 WHERE work_id=?",[value(job.id)])?
+                d.delay = 300_000_000_000
+                d.summary.state = "satisfied"
+                if d.summary.detail != "approval_required" { d.summary.detail = "ready" }
+            }
+        }
+        if d.summary.acceptable && d.next != "ready" && until == 0 {
+            d.summary.first = now
+            until = now + 300_000_000_000
+        }
+    } else if !d.summary.condition.is_empty() && d.next == "monitoring" {
+        if saved.summary.condition == d.summary.condition {
+            d.due = scalar(db.query_params("SELECT coalesce(unresolved_deadline,0) FROM delivery WHERE work_id=?",[value(job.id)])?)
+            d.notified = saved.notified
+        }
+        if d.due == 0 { d.due = now + 3_600_000_000_000 }
+        if d.notice || now >= d.due || d.summary.detail == "external_action_required" {
+            if d.notified == 0 { d.notified = now }
+            d.delay = 300_000_000_000
+            if d.summary.detail == "incomplete_evidence" { d.summary.detail = "rule_unknown" }
+        }
+    }
+    let _ = db.exec_params("UPDATE delivery SET settling_until=nullif(?,0),unresolved_deadline=nullif(?,0),notified=? WHERE work_id=?",
+        [.Int(until),.Int(d.due),.Int(d.notified),value(job.id)])?
 }
 
 priv fn apply_observation(mut db: bsqlite.Database, job: Job, d: Delivery, now: i64) needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
     let due = now + d.delay
-    if d.due > now && d.due < due && (d.summary.reviewers > 0 || d.summary.detail == "checks_pending") { due = d.due }
+    if d.due > now && d.due < due { due = d.due }
     let _ = db.exec_params("UPDATE workflow SET git_reads=0,deferrals=0,due=? WHERE work_id=?",[.Int(due),value(job.id)])?
     if job.state == d.next {
         let _ = db.exec_params("UPDATE work_items SET reason=? WHERE id=?",[value(d.summary.detail),value(job.id)])?
@@ -46,47 +86,135 @@ priv fn apply_observation(mut db: bsqlite.Database, job: Job, d: Delivery, now: 
     fail invalid()
 }
 
-priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Problem, bsqlite.Error } {
     let limit = std.sync.wait_clock_ns()+60_000_000_000
     let obs = Poll { until: if limit < flow.opts.until { limit } else { flow.opts.until } }
+    d.summary.state = "collecting"
+    d.summary.detail = "snapshot_incomplete"
     let r = read_snapshot(flow,mut obs,d)?
     let p = r.pullRequest
     if p.headRefName != work_branch(job) { fail refused("remote_head_changed") }
-    let e = Assessment {}
-    e.facts.push("${r.id}:${p.id}:${p.baseRefOid}:${r.ref.target.oid}:${p.headRefOid}:${p.mergeable}:${p.mergeStateStatus}:${p.isDraft}")
-    checks(flow,mut obs,d,r.head,mut e)?
-    if p.potentialMergeCommit is .Some(tested) { checks(flow,mut obs,d,tested,mut e)? }
+    let e = Assessment { history: response_history(flow,job.id)?, review_decision: (p.reviewDecision ?? "").clone() }
+    e.facts.push("${r.id}:${p.id}:${r.ref.target.oid}:${p.headRefOid}:${p.mergeable}:${p.mergeStateStatus}:${p.isDraft}")
+    d.summary.detail = "checks_incomplete"
+    if p.potentialMergeCommit is .Some(tested) { checks(flow,mut obs,d,tested,true,mut e)? }
+    checks(flow,mut obs,d,r.head,false,mut e)?
+    d.summary.detail = "policy_unreadable"
     policy(flow,mut obs,r.ref,mut e)?
+    verify_restrictions(flow,mut obs,r,mut e)?
+    d.summary.detail = "reviews_incomplete"
     reviews(flow,mut obs,d,mut e)?
+    review_requests(flow,mut obs,d,mut e)?
+    completed_run(flow,mut obs,d,mut e)?
+    d.summary.detail = "snapshot_changed"
     if std.json.encode(read_snapshot(flow,mut obs,d)?) != std.json.encode(r) || std.sync.wait_clock_ns() >= obs.until { fail incomplete() }
-    if p.mergeable == "CONFLICTING" || p.mergeStateStatus == "DIRTY" { e.hold = "merge_conflict" }
-    if p.mergeStateStatus == "BLOCKED" && (p.reviewDecision ?? "") != "REVIEW_REQUIRED" && e.summary.failed == 0 && e.candidates.is_empty() { e.blocked = true }
-    if p.mergeable != "MERGEABLE" || !one_of(p.mergeStateStatus,"CLEAN UNSTABLE BLOCKED HAS_HOOKS") || p.isDraft { e.blocked = true }
-    if (p.reviewDecision ?? "") == "CHANGES_REQUESTED" && e.candidates.is_empty() { e.blocked = true }
+    d.summary.detail = "mergeability_unknown"
+    let decision = p.reviewDecision ?? ""
+    e.facts.push("review:$decision")
+    // GitHub can report another blocker instead of BEHIND. Only a missing
+    // target or the ancestry of these exact commits can justify a local update.
+    e.summary.behind = p.mergeStateStatus == "BEHIND"
+    if e.summary.strict {
+        e.summary.behind = e.summary.behind || (commit(flow.common,d.target,obs.until) ?? "") != d.target ||
+            line(invoke(flow.common,["merge-base",d.target.clone(),d.published.clone()],true,obs.until) catch { _ => fail refused("local_read") }) != d.target
+        if e.summary.behind { e.blocked = true }
+    }
+    if !decision.is_empty() && !one_of(decision,"APPROVED REVIEW_REQUIRED CHANGES_REQUESTED") { fail incomplete() }
+    if p.mergeable == "CONFLICTING" || p.mergeStateStatus == "DIRTY" {
+        e.hold = "merge_conflict"
+    } else if p.mergeable != "MERGEABLE" || !one_of(p.mergeStateStatus,"CLEAN HAS_HOOKS UNSTABLE BLOCKED BEHIND DRAFT") {
+        fail incomplete()
+    }
+    if p.mergeStateStatus == "UNSTABLE" && e.summary.failed == 0 && e.summary.pending == 0 { fail incomplete() }
+    let explained = true
+    for rule in e.summary.restrictions {
+        if !one_of(rule,"REQUIRED_LINEAR_HISTORY UPDATE MERGE_QUEUE REQUIRED_SIGNATURES REQUIRED_DEPLOYMENTS") { explained = false }
+    }
+    let approval_only = decision == "REVIEW_REQUIRED" && e.summary.approval && explained
+    // Linear history constrains the merge method. Only access or queue
+    // restrictions can explain a viewer who cannot perform the final merge.
+    let merge_only = explained && decision != "REVIEW_REQUIRED" &&
+        (e.summary.restrictions.contains("UPDATE") || e.summary.restrictions.contains("MERGE_QUEUE"))
+    if p.mergeStateStatus == "BLOCKED" && !approval_only && !merge_only && decision != "CHANGES_REQUESTED" &&
+        !p.isDraft && !e.blocked && e.summary.failed == 0 && e.summary.pending == 0 && e.summary.unresolved == 0 {
+        fail incomplete()
+    }
+    e.summary.detail = "validation_pending"
+    e.summary.state = "pending"
+    if approval_only { e.summary.detail = "approval_required" }
+    if decision == "REVIEW_REQUIRED" && !approval_only { e.blocked = true; e.summary.state = "incomplete"; e.summary.detail = "incomplete_evidence" }
+    if decision == "CHANGES_REQUESTED" { e.blocked = true; e.summary.detail = "awaiting_rereview" }
+    if p.isDraft || p.mergeStateStatus == "DRAFT" { e.blocked = true; e.summary.detail = "draft" }
+    if e.summary.unresolved > 0 { e.blocked = true; e.summary.detail = "resolving_threads" }
+    if !e.restriction.is_empty() { e.summary.detail = e.restriction.clone() }
+    if e.summary.pending > 0 { e.summary.detail = "checks_pending" }
+    if e.summary.missing > 0 { e.summary.detail = "required_check_missing" }
+    if e.summary.failed > 0 { e.summary.state = "failed"; e.summary.detail = "ci_failure" }
+    if !e.check_detail.is_empty() { e.summary.detail = e.check_detail.clone() }
+    if e.summary.strict && e.summary.behind { e.summary.detail = "updating_branch" }
+    if e.permissions_incomplete {
+        e.blocked = true
+        e.summary.state = "incomplete"
+        e.summary.detail = "permissions_incomplete"
+    }
     e.facts.sort()
     e.candidates.sort()
     // A successful sibling check changes readiness evidence, but not
     // the feedback the coordinator already classified on this head.
     e.summary.feedback = digest("${p.id}:${p.headRefOid}:${d.target}:${std.json.encode(e.candidates)}")
-    let key = digest("${std.json.encode(e.facts)}:${e.summary.feedback}")
+    if !e.candidates.is_empty() {
+        let db = bsqlite.Database.open(flow.path)?
+        defer bsqlite.Database.close(move db)
+        let settled = Map.new<str,ResponseIntent>()
+        for row in db.query_params("SELECT source_revision,disposition,reason FROM dispositions WHERE work_id=? AND disposition IN ('already_fixed','false_positive','irrelevant')",[value(job.id)])?.rows {
+            let revision = field(row.vals[0])?
+            settled.insert(revision.clone(),ResponseIntent { kind: "reply", revision, disposition: field(row.vals[1])?, payload: field(row.vals[2])? })
+        }
+        let checks: Vec<str> = []
+        let messages: Vec<str> = []
+        for raw in e.candidates {
+            let item: Finding = std.json.decode(raw) catch { _ => fail incomplete() }
+            if exhausted(d,item.failure) && !settled.contains(item.sourceRevision) {
+                e.summary.exhausted = item.failure.clone()
+            }
+            if one_of(item.category,"check status") { checks.push(raw.clone()) }
+            else if settled.remove(item.sourceRevision) is .Some(choice) {
+                if choice.disposition != "irrelevant" {
+                    let response = choice.clone()
+                    response.native = item.nativeId.clone()
+                    response.thread = item.threadId.clone()
+                    e.responses.push(move response)
+                }
+            } else { messages.push(raw.clone()) }
+        }
+        // A failed check may never be waived by a no_fix batch.
+        for raw in messages { checks.push(raw.clone()) }
+        e.candidates = move checks
+    }
+    e.summary.acceptable = !e.blocked && e.hold.is_empty() && e.summary.failed == 0 &&
+        e.summary.pending == 0 && e.candidates.is_empty()
+    // Rejected revisions can disappear without affecting settlement.
+    let feedback = if e.candidates.is_empty() { "" } else { e.summary.feedback.clone() }
+    let key = digest("${std.json.encode(e.facts)}:$feedback")
     let now = std.sys.Clock.wall().ns
-    e.summary.detail = "checks_pending"
-    e.summary.state = "pending"
-    if e.observed.is_empty() && e.summary.pending == 0 {
-        e.summary.first = if key == d.evidence && d.summary.first > 0 { d.summary.first } else { now }
-        if !flow.config.allowNoChecks || now-e.summary.first < 60_000_000_000 {
-            e.summary.pending += 1
-            e.summary.detail = "checks_missing"
+
+    if e.summary.feedback != d.summary.feedback || (d.summary.retry > 0 && now >= d.summary.retry) {
+        d.proposal = ""
+        d.fix = ""
+    } else { e.summary.retry = d.summary.retry }
+    if e.summary.acceptable && key == d.evidence && d.summary.acceptable { e.summary.first = d.summary.first }
+    d.evidence = key.clone()
+    if !e.summary.acceptable && (e.candidates.is_empty() || e.summary.detail != "validation_pending") {
+        // Track one outstanding validation condition. A sibling starting or
+        // finishing must not renew its deadline or repeat its notice.
+        if e.conditions.is_empty() { e.conditions.push(e.summary.detail.clone()) }
+        e.conditions.sort()
+        for condition in e.conditions {
+            let id = digest("${p.headRefOid}:$condition")
+            if e.summary.condition.is_empty() { e.summary.condition = id.clone() }
+            if d.summary.condition == id { e.summary.condition = id.clone(); break }
         }
     }
-    if e.summary.reviewers > 0 { e.summary.detail = if e.comment { "review_without_head" } else { "review_pending" } }
-    if e.blocked { e.summary.detail = "mergeability_unknown" }
-    if e.summary.failed > 0 { e.summary.state = "failed"; e.summary.detail = "ci_failure" }
-    if d.due == 0 { d.due = now + flow.config.reviewTimeoutMinutes*60_000_000_000 }
-    if e.running && now < d.due { e.blocked = true; e.summary.detail = "checks_pending" }
-    if p.mergeStateStatus == "BEHIND" { e.summary.detail = "branch_behind" }
-    if e.summary.feedback != d.summary.feedback { d.proposal = ""; d.fix = "" }
-    d.evidence = key.clone()
     d.summary = e.summary.clone()
     d.next = "monitoring"
     d.delay = 60_000_000_000
@@ -97,19 +225,39 @@ priv fn assess(flow: Flow, job: Job, mut d: Delivery) -> Assessment needs { std.
 priv fn feedback_for(flow: Flow, job: Job, d: Delivery, e: Assessment) -> Feedback needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
     let .Some(tree) = job.tree else { fail invalid() }
     if checked_head(tree,flow.opts.until)? != d.published { fail refused("candidate_changed") }
-    clean_candidate(tree,flow.config.copyPaths,flow.opts.until)?
+    clean_candidate(tree,flow.config.copyPaths,flow.opts.until,d.merge.base)?
     let paths = split_paths(git(tree.path,["diff","--no-ext-diff","--no-textconv","--no-renames","--name-only","-z","${d.target}...${d.published}","--"],flow.opts.until)?)
     if paths.is_empty() || paths.len() > 200 { fail incomplete() }
     paths.sort()
     for path in paths {
         let lower = std.text.ascii_lower_str(path)
-        if lower.starts_with(".github/workflows/") || lower.starts_with(".github/actions/") || lower == ".gitmodules" { fail refused("unsafe_path") }
+        if lower == ".gitmodules" { fail refused("unsafe_path") }
         if !printable(path) || sensitive(path) || secret(path) || path.starts_with("-") { fail refused("unsafe_path") }
     }
     let data = Feedback { pr: d.pr.clone(), head: d.published.clone(), target: d.target.clone(), paths: paths.clone() }
+    let bytes: u64 = 0
+    let encoded = std.json.encode(data).len()+24
     for raw in e.candidates {
         let item: Finding = std.json.decode(raw) catch { _ => fail incomplete() }
-        if !item.path.is_empty() && !paths.contains(item.path) { fail refused("unsafe_path") }
+        // Outdated threads can refer to a removed file. Expose only current diff paths.
+        if !paths.contains(item.path) { item.path = "" }
+        if data.findings.len() == 32 || bytes + item.excerpt.len() > 16384 { break }
+        let size = std.json.encode(item).len()+1
+        if encoded + size > 32768 {
+            if !data.findings.is_empty() { break }
+            // JSON escaping can double the encoded size of a lone excerpt.
+            while encoded + size > 32768 {
+                let excess = encoded + size - 32768
+                let end = item.excerpt.len().saturating_sub(excess)
+                if end == 0 { fail incomplete() }
+                while item.excerpt.byte(end) >= 128 && item.excerpt.byte(end) < 192 { end -= 1 }
+                item.excerpt = item.excerpt[0..end].clone()
+                item.truncated = true
+                size = std.json.encode(item).len()+1
+            }
+        }
+        bytes += item.excerpt.len()
+        encoded += size
         data.findings.push(move item)
     }
     data

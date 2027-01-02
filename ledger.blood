@@ -24,7 +24,7 @@ priv fn stage_name(stage: Stage) -> str {
     }
 }
 
-priv fn transition(old: Stage, next: Stage, previous: str, resolved: bool, terminal_pr: bool = false) -> bool {
+priv fn transition(old: Stage, next: Stage, previous: str, resolved: bool, terminal_pr: bool = false, integrated: bool = false) -> bool {
     if old == next { return false }
     if next == .Cleaned && terminal_pr && (old == .Detached || old == .Attention || old == .Monitoring || old == .FixQueued || old == .Ready) { return true }
     match old {
@@ -43,7 +43,7 @@ priv fn transition(old: Stage, next: Stage, previous: str, resolved: bool, termi
         .Working | .Fixing => next == .Publishing || next == .WaitingUser || next == .Attention,
         .WaitingUser => resolved && previous == stage_name(next) && (next == .Working || next == .Fixing),
         .Publishing => next == .Monitoring || next == .Attention || next == .Closed || next == .Merged,
-        .Monitoring => next == .FixQueued || next == .Ready || next == .Closed || next == .Merged || next == .Attention,
+        .Monitoring => (integrated && next == .Publishing) || next == .FixQueued || next == .Ready || next == .Closed || next == .Merged || next == .Attention,
         .FixQueued => next == .Fixing || next == .Monitoring || next == .Attention || next == .Closed || next == .Merged,
         .Ready => next == .Monitoring || next == .Attention || next == .Closed || next == .Merged,
         .Attention => resolved && previous == stage_name(next),
@@ -80,8 +80,12 @@ priv fn advance(mut db: bsqlite.Database, id: str, next: Stage, reason: str, res
         let current = field(rows.rows[0].vals[0])?
         let previous = field(rows.rows[0].vals[1])?
         let terminal_pr = next == .Cleaned && !db.query_params("SELECT work_id FROM delivery WHERE work_id=? AND pr_id IS NOT NULL AND pr_state IN ('MERGED','CLOSED')",[value(id)])?.is_empty()
+        // Only a confirmed local integration can bypass an execution turn.
+        let integrated = current == "monitoring" && next == .Publishing && !db.query_params(
+            "SELECT 1 FROM delivery d JOIN attempts a ON a.work_id=d.work_id WHERE d.work_id=? AND a.kind='git.merge' AND a.outcome='confirmed' AND a.operation_key='merge:'||d.work_id||':'||d.published_oid||':'||d.target_oid AND d.candidate_oid!='' AND a.receipt=d.candidate_oid",
+            [value(id)])?.is_empty()
         for old in stages() {
-            if current == stage_name(old) && transition(old, next, previous, resolved, terminal_pr) {
+            if current == stage_name(old) && transition(old, next, previous, resolved, terminal_pr, integrated) {
                 // Retrying a Git observation of settled work needs no agent slot.
                 let verify = old == .Attention && next == .Working && !db.query_params("SELECT work_id FROM workflow WHERE work_id=? AND stopped=1 AND git_reads>=3", [value(id)])?.is_empty()
                 let resume = !verify && (old == .Attention || old == .WaitingUser) &&

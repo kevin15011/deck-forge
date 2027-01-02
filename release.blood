@@ -1,0 +1,132 @@
+namespace deck_forge
+
+priv fn claim_detail(reason: str) -> str {
+    if one_of(reason,"claim_outcome_unknown claim_release_pending started_elsewhere existing_branch claim_lost") {
+        return "Check whether another computer is still working on this issue. If it has stopped, remove approval. Keep any PR and its branch. Without a PR, rename the branch to preserve its commits. Remove forge:started if present, then assign and approve again."
+    }
+    if reason == "assignment_changed" { return "Authorization changed. Forge will stop after the current command and will not publish its changes." }
+    reason.clone()
+}
+
+priv fn lost_authority(reason: str) -> bool {
+    one_of(reason,"claim_lost assignment_changed label_missing label_removed not_open label_rejected")
+}
+
+// The caller owns the writer transaction. Do not give back the slot or the
+// reservation while the admitted command might still be changing the tree.
+priv fn revoke(mut db: bsqlite.Database, job: Job, reason: str, stopped: bool) needs { std.sys.Fs, std.sys.Clock } fails { Problem, bsqlite.Error } {
+    let _ = db.exec_params("UPDATE issues SET revocation_reason=coalesce(revocation_reason,?),revoked_at=coalesce(revoked_at,?) WHERE work_id=? AND ownership='confirmed'",[value(reason),.Int(std.sys.Clock.wall().ns),value(job.id)])?
+    let _ = db.exec_params("DELETE FROM pending WHERE work_id=?",[value(job.id)])?
+    let _ = db.exec_params("DELETE FROM queue WHERE work_id=?",[value(job.id)])?
+    let _ = db.exec_params("UPDATE delivery SET fix_proposal='',findings='',accepted_digest='',observed_digest='' WHERE work_id=?",[value(job.id)])?
+    if stopped && job.state != "detached" {
+        advance(mut db,job.id,.Detached,reason)?
+        settle(mut db,job.id)?
+    }
+}
+
+priv fn reconcile_claim(flow: Flow, job: Job) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let d = load_delivery(flow,job.id)?
+    if !d.kind.is_empty() { return }
+    if job.stopped && !d.pr.is_empty() && one_of(job.state,"monitoring ready fix_queued") {
+        let pr = known_pull(flow,job,d) catch { Problem { .. } => return, _ => ? }
+        if pr.state != "OPEN" {
+            observe_pull(mut d,pr)
+            finish_step(flow,job,d,"monitoring")?
+            return
+        }
+    }
+    let reason = publication_issue(flow,job,d.pr) catch { Problem { message, .. } => message.clone(), _ => ? }
+    if lost_authority(reason) {
+        std.sys.Fs.with_lock(flow.lock,.ExclusiveNonBlocking,|| -> () {
+            let db = bsqlite.Database.open_rw(flow.path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("BEGIN")?
+            revoke(mut db,job,reason,job.stopped)?
+            let _ = db.exec("COMMIT")?
+        })?
+    }
+}
+
+priv fn release_claim(flow: Flow, job: Job) needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let .Some(a) = flow.opts.automation else { fail invalid() }
+    let .Some(issue) = job.issue else { fail invalid() }
+    if job.revoked == "claim_lost" || (job.marked && job.application.is_empty()) { return }
+    let claim = owned_claim(flow,job)?
+    let d = load_delivery(flow,job.id)?
+    if !d.kind.is_empty() { return }
+    let sent = ""
+    let until = std.sync.wait_clock_ns()+10_000_000_000
+    if until > flow.opts.until { until = flow.opts.until }
+    // Each mutation must be followed by an independent, complete observation.
+    for step in 0..3 {
+        let e = Evidence { claiming: true, releasing: true, own: d.pr.clone() }
+        let reason = recheck_issue(flow.config,a.env,until,issue,mut e)?
+        if !one_of(reason,"eligible review_mention") || e.actor != claim.viewer || e.label != claim.label { return }
+        // A response can be lost just before authorization disappears. A
+        // confirmed reservation still lets us settle the earlier label intent.
+        if job.application.is_empty() && e.removal == claim.removal && e.tip == claim.base {
+            let db = bsqlite.Database.open(flow.path)?
+            defer bsqlite.Database.close(move db)
+            if !db.query_params("SELECT work_id FROM attempts WHERE operation_key=? AND outcome='intent'",[value("github.started.add:${job.id}")])?.is_empty() {
+                claim_record(flow,job,claim,"github.started.add",if e.marked { "confirmed" } else { "absent" },e.application)?
+                if e.marked { return }
+            }
+        }
+        let kind = std.sys.Fs.with_lock(flow.lock,.ExclusiveNonBlocking,|| -> str {
+            let db = bsqlite.Database.open_rw(flow.path)?
+            defer bsqlite.Database.close(move db)
+            let current = automation_snapshot(mut db,flow.opts,flow.project,flow.binding_full)?
+            if !current.enabled || current.revision != flow.revision || !connected() || std.sync.wait_clock_ns() >= until ||
+                claim.host != claim_host(flow.path,flow.binding_full)? || common_dir(flow.opts.project,until)? != flow.common ||
+                digest("${flow.binding}:${identity(flow.common)?}") != flow.binding_full { return "" }
+            let row = db.query_params("SELECT coalesce(l.outcome,''),coalesce(l.receipt,''),coalesce(r.outcome,''),EXISTS(SELECT 1 FROM attempts p WHERE p.work_id=i.work_id AND p.kind IN ('git.push','github.pr.create') AND p.outcome NOT IN ('absent','cancelled')) FROM issues i JOIN workflow f ON f.work_id=i.work_id JOIN work_items w ON w.id=i.work_id LEFT JOIN attempts l ON l.operation_key='github.started.remove:'||i.work_id LEFT JOIN attempts r ON r.operation_key='github.claim.remove:'||i.work_id WHERE i.work_id=? AND i.claim_state IN ('marked','held','releasing') AND w.state=? AND f.stopped=1 AND w.reserved=0 AND coalesce(i.started_event_id,'')=? AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.work_id=i.work_id AND a.outcome IN ('unknown','intent','held') AND a.kind NOT IN ('github.started.remove','github.claim.remove'))",[value(job.id),value(job.state),value(job.application)])?
+            if row.is_empty() { return "" }
+            let v = row.rows[0].vals
+            let label = field(v[0])?
+            let ref = field(v[2])?
+            let preserve = !d.pr.is_empty() || !d.published.is_empty() || integer(v[3])? == 1
+            if !d.published.is_empty() && !one_of(d.state,"MERGED CLOSED") && e.tip != d.published { return "" }
+            if !preserve && e.tip != claim.base && !(ref == "intent" && e.tip.is_empty()) { return "" }
+            let now = std.sys.Clock.wall().ns
+            let next = ""
+            let _ = db.exec("BEGIN")?
+            if e.marked {
+                if e.application != job.application || e.removal != claim.removal || label == "confirmed" || !ref.is_empty() { return "" }
+                next = "github.started.remove"
+            } else {
+                if !job.application.is_empty() {
+                    if e.removed != job.application || e.removal.is_empty() { return "" }
+                    if label == "intent" {
+                        let _ = db.exec_params("UPDATE attempts SET outcome='confirmed',receipt=?,finished=? WHERE operation_key=?",[value(e.removal),.Int(now),value("github.started.remove:${job.id}")])?
+                    } else if label != "confirmed" || field(v[1])? != e.removal { return "" }
+                } else if e.removal != claim.removal { return "" }
+                if !preserve && !e.tip.is_empty() {
+                    next = "github.claim.remove"
+                } else {
+                    if ref == "intent" {
+                        let _ = db.exec_params("UPDATE attempts SET outcome='confirmed',receipt='absent',finished=? WHERE operation_key=?",[.Int(now),value("github.claim.remove:${job.id}")])?
+                    }
+                    // Authorization can return while a revoked command settles.
+                    let lost = one_of(job.revoked,"assignment_changed label_missing label_removed")
+                    let boundary = if lost && !e.loss_event.is_empty() { e.loss_event } else { e.last_event }
+                    let _ = db.exec_params("UPDATE issues SET claim_state='released',end_event=?,release_status=? WHERE work_id=?",[value(boundary),value(if preserve { "preserved" } else { "removed" }),value(job.id)])?
+                }
+            }
+            if !next.is_empty() {
+                if next == sent { return "" }
+                let expected = std.json.encode(Release { claim: claim.clone(), application: job.application.clone(), removal: e.removal.clone() })
+                if db.exec_params("INSERT INTO attempts(operation_key,work_id,kind,expected,outcome,started) VALUES(?,?,?,?,'intent',?) ON CONFLICT(operation_key) DO UPDATE SET started=excluded.started WHERE attempts.expected=excluded.expected AND attempts.outcome='intent'",[value("$next:${job.id}"),value(job.id),value(next),value(expected),.Int(now)])? != 1 { return "" }
+                let _ = db.exec_params("UPDATE issues SET claim_state='releasing',release_status=? WHERE work_id=?",[value(next),value(job.id)])?
+            }
+            let _ = db.exec("COMMIT")?
+            next
+        })?
+        if kind.is_empty() { return }
+        let _ = claim_post(flow.config,a.env,until,claim,kind)
+        sent = kind.clone()
+    }
+}
+
+@derive(std.Json)
+priv struct Release { claim: Claim, application: str, removal: str }

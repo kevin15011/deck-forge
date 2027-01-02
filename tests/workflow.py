@@ -12,7 +12,7 @@ import cli
 import contract
 import github
 from fake_deck import Deck
-from ledger import rows
+from ledger import rows, schema_eight
 from rpc import Peer
 
 
@@ -85,13 +85,13 @@ class Workflow:
     def pending(self, **args):
         return github.ok(self.peer.call("work.list", view="pending", **args))
 
-    def instructions(self, item):
+    def instructions(self, item, paths=None):
         data = github.ok(self.peer.call("work.context", workId=item["workId"]))
         assert data["item"] == item
         if "untrustedFeedback" in data:
             feedback = data["untrustedFeedback"]
             self.deck.feedback = feedback["findings"]
-            assert feedback["paths"] == ["a"]
+            assert feedback["paths"] == (paths or ["a"])
             return dict(workId=item["workId"], decisionId=item["decisionId"], action="fix", summary="fixture",
                         instructions=["correct the defect"], acceptance=["tests pass"], priority=0, dependencies=[],
                         likelyPaths=["a"], evidenceIds=[finding["id"] for finding in self.deck.feedback])
@@ -123,7 +123,7 @@ class Workflow:
         p.seq += 1
         if op == "run":
             args.update(trigger="reconcile", dryRun=False)
-        request = dict(v=1, id=f"d{p.seq}", op=op, cap=p.cap,
+        request = dict(v=2, id=f"d{p.seq}", op=op, cap=p.cap,
                        args=dict(projectId="p1", key=f"step-{self.n}", **args))
         contract.frame(request)
         p.send(request)
@@ -151,7 +151,7 @@ class Workflow:
                 assert not any(fd.resolve() == self.db for fd in proc.iterdir())
             error = self.deck.data.get("reject", {}).get(name)
             if error:
-                p.send(dict(v=1, id=msg["id"], ok=False, error=dict(code=error, message=error,
+                p.send(dict(v=2, id=msg["id"], ok=False, error=dict(code=error, message=error,
                        retryable=False, outcome="not_applied")))
                 continue
             result = self.deck.handle(name, msg["args"])
@@ -162,14 +162,130 @@ class Workflow:
                 p.p.communicate()
                 self.peer = self.connect()
                 return
-            reply = dict(v=1, id=msg["id"], ok=True, result=result)
+            reply = dict(v=2, id=msg["id"], ok=True, result=result)
             contract.frame(reply, name)
             p.send(reply)
+
+
+def claimed(f):
+    home = f.repo.parent
+    (home / "shared").mkdir()
+    w = Workflow(f, mode="claim")
+    (f.state / "claim").touch()
+    for _ in range(8):
+        w.change("update workflow set due=0")
+        w.step()
+        if w.deck.data["turns"]:
+            break
+    assert w.state() == [("working", 1)], (w.state(), rows(f, "select reason from work_items"))
+    return w
+
+
+def reapproved_running(f):
+    revoked_running(f, "unapprove", "early-approval")
+
+
+def reassigned_running(f):
+    revoked_running(f, "withdraw", "early-assignment")
+
+
+def cancelled_after_reassignment(f):
+    w = claimed(f)
+    w.mode.write_text("early-assignment")
+    w.deck.data.update(phase="cancelled", stopped=True)
+    w.step()
+    assert rows(f, "select claim_state from issues") == [("released",)]
+    assert github.ok(github.scan(w.peer, "cancelled"))["queued"] == 0
+    w.peer.close()
+
+
+def revoked_running(f, loss="withdraw", restored="claim"):
+    w = claimed(f)
+    w.mode.write_text(loss)
+    w.step()
+    assert w.state() == [("working", 1)]
+    reason = "assignment_changed" if loss == "withdraw" else "label_missing"
+    assert rows(f, "select revocation_reason from issues") == [(reason,)]
+    w.mode.write_text(restored)
+    assert github.ok(github.scan(w.peer, "running"))["queued"] == 0
+    w.deck.data.update(phase="completed", stopped=True)
+    w.step()
+    assert w.state() == [("detached", 0)]
+    assert len(w.deck.data["turns"]) == 1
+    assert not (f.repo.parent / "pushes").exists()
+    assert rows(f, "select claim_state from issues") == [("released",)]
+    result = github.ok(github.scan(w.peer, "released"))
+    assert result["queued"] == int(restored != "claim"), result
+    w.peer.close()
+
+
+def upgrade_holds(f):
+    w = claimed(f)
+    home = f.repo.parent
+    tree, = f.cli("list")
+    ref = home / "origin/refs/heads" / tree["branch"]
+    before = ref.read_bytes()
+    with closing(sqlite3.connect(w.db)) as db, db:
+        schema_eight(db)
+        db.execute("delete from attempts where kind like 'github.%'")
+        for number, (work, state) in enumerate([("planned", "queued"), ("prepared", "workspace_ready"),
+                ("published", "ready")], 2):
+            db.execute("insert into work_items(id,project_id,source_key,state,reserved) select ?,project_id,?,?,? from work_items limit 1",
+                       (work, work, state, state == "workspace_ready"))
+            db.execute("insert into issues(repository,issue,number,work_id,revision,config) select repository,?,?,?,revision,config from issues limit 1",
+                       (f"I_{number}", number, work))
+            db.execute("insert into workflow(work_id,plan) values(?,'saved')", (work,))
+        db.execute("insert into delivery(work_id,published_oid,pr_id,pr_number) values('published','head','PR_saved',4)")
+        db.execute("insert into attempts values('pr','published','github.pr.create','payload','confirmed','PR_saved',1,2)")
+    w.raw = True
+    w.step()
+    assert rows(f,"select state from work_items where id='planned'") == [("attention",)], w.state()
+    assert rows(f,"select state,reserved from work_items where state='working'") == [("working", 1)]
+    w.deck.data.update(phase="completed", stopped=True)
+    for _ in range(2):
+        w.change("update workflow set due=0")
+        result = w.step()
+        assert "nextWakeAt" not in result and not result["partial"], result
+        assert w.state() == [("attention", 0)] * 4, w.state()
+        assert len(result["actions"]) == 4 and all("upgrade" in action["detail"].lower() for action in result["actions"])
+    assert len(w.deck.data["turns"]) == 1 and not rows(f, "select 1 from attempts where kind like 'github.%' and operation_key!='pr'")
+    github.error(w.peer.call("work.release", key="wrong", workId="planned", operationKey="prepared",
+                             expectedState="attention", expectedRevision=2, noSessionRunning=True), "STALE")
+    for work in (tree["id"], "planned", "prepared", "published"):
+        github.ok(w.peer.call("work.release", key="release-"+work, workId=work, operationKey=work,
+                              expectedState="attention", expectedRevision=2, noSessionRunning=True))
+    assert "nextWakeAt" not in w.step()
+    assert w.state() == [("detached", 0)] * 4
+    assert ref.read_bytes() == before and Path(tree["path"]).is_dir()
+    assert rows(f, "select pr_id from delivery where work_id='published'") == [("PR_saved",)]
+    w.peer.close()
+
+
+def released_other_host(f):
+    home = f.repo.parent
+    (home / "shared").mkdir()
+    w = Workflow(f, mode="claim")
+    (f.state / "claim").touch()
+    for _ in range(8):
+        w.change("update workflow set due=0")
+        if w.step(lose="session.create") is None:
+            break
+    w.replace_host()
+    github.ok(w.peer.call("host.rebind", key="move"))
+    github.ok(w.peer.call("enabled.set", key="again", expectedRevision=3, enabled=True))
+    github.ok(w.peer.call("work.release", **release_args(w, "deck_host_changed")))
+    for _ in range(2):
+        result = w.step()
+        assert not result["partial"] and "nextWakeAt" not in result, result
+        assert result["actions"][0]["detail"] == "deck_host_changed", result
+        assert (home / "shared/started").exists() and (home / "origin/refs/heads/deck/issue-1-forge").exists()
+    w.peer.close()
 
 
 def schema_five(f):
     w = Workflow(f)
     with closing(sqlite3.connect(w.db)) as db, db:
+        schema_eight(db)
         db.execute("drop table authored")
         db.execute("drop table pending")
         db.execute("drop table decisions")
@@ -183,11 +299,10 @@ def schema_five(f):
         db.execute("pragma user_version=5")
     w.raw = True
     w.step()
-    assert rows(f,"pragma user_version") == [(8,)]
+    assert rows(f,"pragma user_version") == [(9,)]
     config = github.ok(w.peer.call("config.get"))
     assert not config["enabled"]
-    check, = config["config"]["expectedChecks"]
-    assert check["context"] == "build" and check["kind"] == "either"
+    assert "expectedChecks" not in config["config"]
     assert w.state() == [("queued", 0)]
     w.peer.close()
 
@@ -197,6 +312,7 @@ def publish(f):
     w = Workflow(f, copy=True)
     # Preserve queued work through both migrations, with explicit re-enablement.
     with closing(sqlite3.connect(w.db)) as db, db:
+        schema_eight(db)
         db.execute("drop table authored")
         db.execute("drop table pending")
         db.execute("drop table decisions")
@@ -259,6 +375,7 @@ def schema_six(f):
     w.step()
     assert len(w.deck.data["turns"]) == 1
     with closing(sqlite3.connect(w.db)) as db, db:
+        schema_eight(db)
         db.execute("drop table authored")
         db.execute("drop table pending")
         db.execute("drop table decisions")
@@ -267,8 +384,40 @@ def schema_six(f):
     w.step()
     pending, = w.pending()["items"]
     assert pending["number"] == 2 and pending["decisionKind"] == "initial"
-    assert rows(f, "pragma user_version") == [(8,)]
+    assert rows(f, "pragma user_version") == [(9,)]
     assert len(w.deck.data["turns"]) == len(w.deck.data["sessions"]) == 1
+    w.peer.close()
+
+
+def damaged_database(f):
+    f.state.mkdir(mode=0o700)
+    (f.state / "forge.db").write_bytes(b"invalid database header")
+    peer = github.start(f)
+    reply = peer.call("config.get")
+    github.error(reply, "STORAGE")
+    assert not reply["error"]["retryable"]
+    peer.close()
+
+
+def database_contention(f):
+    w = Workflow(f)
+    w.auto = False
+    w.step()
+    item, = w.pending()["items"]
+    args = w.instructions(item)
+    # Hold SQLite's locking range directly, leaving Forge's writer.lock free.
+    with w.db.open("r+b") as db:
+        fcntl.lockf(db, fcntl.LOCK_EX, 512, 0x40000000)
+        for reply in (github.scan(w.peer, "locked"), w.peer.call("config.get"),
+                      w.peer.call("run", trigger="reconcile", dryRun=False, key="tick"),
+                      w.peer.call("work.list", view="pending"), w.peer.call("work.decide", **args)):
+            github.error(reply, "BUSY")
+            assert reply["error"]["retryable"] and reply["error"]["retryAfterMs"] > 0
+    assert w.pending()["items"] == [item]
+    github.ok(w.peer.call("work.decide", **args))
+    assert not w.pending()["items"]
+    rows(f, "pragma user_version=999")
+    github.error(w.peer.call("config.get"), "STORAGE")
     w.peer.close()
 
 
@@ -296,7 +445,7 @@ def lost_reply(f):
     w.step()
     item, = w.pending()["items"]
     args = w.instructions(item)
-    w.peer.send(dict(v=1, id="d99", op="work.decide", cap=w.peer.cap, args=dict(projectId="p1", **args)))
+    w.peer.send(dict(v=2, id="d99", op="work.decide", cap=w.peer.cap, args=dict(projectId="p1", **args)))
     assert select.select([w.peer.p.stdout], [], [], 15)[0]
     w.peer.p.stdin.close()
     w.peer.p.wait(timeout=15)
@@ -622,7 +771,7 @@ def denied(f):
 
     def deny(name, args):
         if name == "session.create":
-            w.mode.write_text("denied")
+            w.mode.write_text("closed")
 
     w.step(hook=deny)
     assert w.state() == [("detached", 0)] and not w.deck.data["turns"]
@@ -922,7 +1071,7 @@ def mixed_capacity(f):
     w.peer.close()
 
 
-corrections = [rebind_waiting, rebind_running, rebind_held, manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, race_decision, lost_reply, changed_create, changed_turn, unknown_operation, schema_five, schema_six, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
+corrections = [upgrade_holds, released_other_host, damaged_database, database_contention, revoked_running, reapproved_running, reassigned_running, cancelled_after_reassignment, rebind_waiting, rebind_running, rebind_held, manual_creation, manual_pause, manual_policy, mixed_capacity, replaced_tree, race_decision, lost_reply, changed_create, changed_turn, unknown_operation, schema_five, schema_six, limited_turn, deferred_session, changed_after, toggle_reserved, git_outage,
                toggle_queued, unreadable, pending_changes, changed_before, known_work]
 
 

@@ -33,7 +33,10 @@ priv fn execute(program: str, cwd: str, args: Vec<str>, optional: bool, mutation
                 std.Malformed => fail refused("Invalid UTF-8 from Git. Check file names and templates.")
             }
         }
-        if optional && code == 1 { return "" }
+        if optional && code == 1 {
+            if args.contains("merge-tree") { return result.stdout.to_str() catch { _ => fail refused("unsafe_path") } }
+            return ""
+        }
     }
     let err = result.stderr.to_str() ?? "invalid UTF-8"
     fail refused("$program failed (${std.json.encode(line(err))}). Check paths, refs and repository state.")

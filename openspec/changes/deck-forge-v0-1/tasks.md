@@ -25,6 +25,25 @@ Requirement IDs refer to `specs/`. A slice is done when its acceptance passes on
 - [x] 8B. Create well-formed GitHub issues without approval, detect likely duplicates and reconcile uncertain creation. Refresh release candidates (GH-03, RC-01). Depends on 8A
 - [x] 8C. Let Deck explicitly rebind saved project settings after its host identity changes, leaving automation off and earlier sessions held (RC-01, FC-01). Depends on 8B
 
+### Protocol 2: assigned issues and PR blockers
+
+See `assigned-issues-and-blockers.md`, section 16, for files, tests and order.
+
+- [x] 9F.1. Protocol 2 and the migration after schema 8, in both repositories
+- [x] 9F.2. Eligibility by assignment and approval label (GH-01)
+- [x] 9F.3. Exclusive claim and `forge:started` (GH-02, RC-01)
+- [x] 9F.4. Issues created with the viewer assigned (GH-03)
+- [x] 9F.5. Complete validation evidence from GitHub (PR-02)
+- [x] 9F.6. Publication over the claim, and claim release (PR-03, RC-01)
+- [x] 9F.6b. Restart a released issue after fresh approval or assignment (GH-02)
+- [x] 9F.7. Findings from eligible authors with one disposition each (AI-01, PR-01)
+- [x] 9F.8. Readiness without reviewer or check lists (PR-02)
+- [x] 9F.9. Replies and resolved conversations (PR-01)
+- [x] 9F.10. Correction budget based on progress (PR-01)
+- [x] 9F.11. Base integration and conflicts (PR-01)
+- [x] 9F.12. Status and messages in Deck
+- [ ] 9F.13. Full verification, including the disposable repository
+
 ## Deck repository
 
 Deck v2.6.0 contains PR #48 and was revalidated at `e4fb93b2`. The detailed plan is `openspec/changes/deck-forge-integration/` on Deck's `feat/forge-integration` branch, which splits these items into separate PRs.

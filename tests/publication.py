@@ -7,10 +7,182 @@ import sys
 import cli
 import github
 from ledger import rows
-from workflow import Workflow, manual
+from workflow import Workflow, manual, claimed
+
+
+def restart(f):
+    w = claimed(f)
+    tree, = f.cli("list")
+    path = Path(tree["path"])
+    (path / "a").write_text("preserve")
+    f.git("commit", "-qam", "feat: first attempt", cwd=path)
+    head = f.git("rev-parse", "HEAD", cwd=path)
+    w.deck.data.update(phase="cancelled", stopped=True)
+    w.step()
+    assert rows(f, "select claim_state from issues") == [("released",)]
+    old = rows(f, "select * from attempts order by operation_key")
+    assert github.ok(github.scan(w.peer, "unchanged"))["queued"] == 0
+    w.mode.write_text("reapprove")
+    result = github.ok(github.scan(w.peer, "reapproved"))
+    assert result["queued"] == 1, result
+    w.step()
+    assert len(w.decided) == 2 and w.decided[0]["workId"] != w.decided[1]["workId"]
+    assert w.decided[0]["decisionId"] != w.decided[1]["decisionId"]
+    for _ in range(5):
+        w.step()
+        if len(f.cli("list")) == 2:
+            break
+    second, = [t for t in f.cli("list") if t["id"] != tree["id"]]
+    assert second["branch"] != tree["branch"] and second["path"] != tree["path"]
+    for _ in range(4):
+        if len(w.deck.data["turns"]) == 2:
+            break
+        w.step()
+    assert w.deck.data["sessions"] == [tree["id"], second["id"]]
+    next_path = Path(second["path"])
+    (next_path / "a").write_text("new implementation")
+    f.git("commit", "-qam", "feat: second attempt", cwd=next_path)
+    new_head = f.git("rev-parse", "HEAD", cwd=next_path).decode().strip()
+    w.deck.data.update(phase="completed", stopped=True)
+    for _ in range(3):
+        w.step()
+    assert w.state() == [("detached", 0), ("monitoring", 0)], rows(f, "select state,reason from work_items")
+    pr, = json.loads((f.repo.parent / "pr").read_text())
+    assert pr["headRefName"] == tree["branch"] and pr["headRefOid"] == new_head
+    assert not (f.repo.parent / "origin/refs/heads" / second["branch"]).exists()
+    assert f.git("rev-parse", tree["branch"]) == head == f.git("rev-parse", "HEAD", cwd=path)
+    assert rows(f, "select * from attempts where work_id='%s' order by operation_key" % tree["id"]) == old
+    w.peer.close()
+
+
+def reservation(f, case):
+    w = claimed(f)
+    home = f.repo.parent
+    ref = home / "origin/refs/heads/deck/issue-1-forge"
+    base = ref.read_text().strip()
+    assert rows(f, "select claim_base,published_oid from issues join delivery using(work_id)") == [(base, "")]
+    tree, = f.cli("list")
+    path = Path(tree["path"])
+    (path / "a").write_text("change")
+    if case == "workflow":
+        workflow = path / ".github/workflows/test.yml"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("name: test")
+        f.git("add", str(workflow), cwd=path)
+    f.git("commit", "-qam", "feat: implement", cwd=path)
+    head = f.git("rev-parse", "HEAD", cwd=path).decode().strip()
+    w.deck.data.update(phase="cancelled" if case == "cancel" else "completed", stopped=True)
+    w.step()
+    if case == "hook":
+        hook = f.repo / ".git/hooks/pre-push"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        w.step()
+        info = github.ok(w.peer.call("work.inspect", workId=tree["id"]))
+        assert info["reason"] == "hook_required", info
+        f.git("fetch", "-q", str(path), f"HEAD:refs/heads/{tree['branch']}", cwd=home / "origin")
+        w.step(op="work.resume", workId=tree["id"], expectedState="attention", observedDigest=info["observedDigest"])
+    if case == "push-crash":
+        kill = home / "kill"
+        kill.write_text("push-effect")
+        try:
+            w.step()
+        except AssertionError:
+            assert w.peer.p.wait(timeout=5) == -9
+        else:
+            raise AssertionError("push did not run")
+        kill.unlink()
+        w.peer = w.connect()
+        assert rows(f, "select published_oid from delivery") == [("",)]
+    if case == "foreign":
+        foreign = f.git("commit-tree", "HEAD^{tree}", "-p", base, "-m", "human", cwd=home / "origin").decode().strip()
+        ref.write_text(foreign + "\n")
+    elif case == "reassigned":
+        w.mode.write_text("withdraw")
+    for _ in range(4):
+        w.change("update workflow set due=0")
+        w.step()
+    if case == "hook":
+        assert w.state() == [("monitoring", 0)], rows(f, "select state,reason from work_items")
+        assert not (home / "pushes").exists() and ref.read_text().strip() == head
+        return w.peer.close()
+    if case == "mention":
+        w.mode.write_text("mention")
+        w.change("update workflow set due=0")
+        w.step()
+        assert rows(f, "select reason from work_items") == [("review_mention",)]
+        mark = home / "shared/started"
+        original = mark.read_text()
+        mark.write_text("E_foreign")
+        github.error(w.peer.call("issue.approve", key="foreign", issueId="I_1", number=1, expectedRevision=2), "STALE")
+        mark.write_text(original)
+        github.ok(w.peer.call("issue.approve", key="own", issueId="I_1", number=1, expectedRevision=2))
+        assert w.state() == [("monitoring", 0)]
+        return w.peer.close()
+    if case == "target":
+        config = github.ok(w.peer.call("config.get"))["config"]
+        for rev, name in [(2, "release"), (4, "main")]:
+            github.ok(w.peer.call("config.set", key="config-"+name, expectedRevision=rev, config=dict(config, target=name)))
+            github.ok(w.peer.call("enabled.set", key="enable-"+name, expectedRevision=rev+1, enabled=True))
+            w.change("update workflow set due=0")
+            w.step()
+            info = github.ok(w.peer.call("work.inspect", workId=tree["id"]))
+            assert w.state() == [("attention", 0)] and info["reason"] == "production_changed", info
+        args = dict(workId=tree["id"], expectedState="attention", observedDigest=info["observedDigest"])
+        github.error(w.peer.call("work.resume", key="stale", expectedRevision=6, **args), "STALE")
+        args["observedDigest"] = github.ok(w.peer.call("work.inspect", workId=tree["id"]))["observedDigest"]
+        w.step(op="work.resume", **args)
+        w.step()
+        assert w.state() == [("monitoring", 0)]
+        assert ref.read_text().strip() == head and (home / "shared/started").exists()
+        return w.peer.close()
+    started = home / "shared/started"
+    if case in ("cancel", "reassigned", "foreign"):
+        assert not (home / "pushes").exists() and not (home / "pr").exists()
+        if case == "foreign":
+            assert ref.read_text().strip() == foreign
+        else:
+            assert not ref.exists() and not started.exists(), w.state()
+    else:
+        assert ref.read_text().strip() == head and started.exists(), w.state()
+        assert (home / "pushes").read_text() == "1"
+        assert w.state() == [("monitoring", 0)] and not w.pending()["items"], (w.state(), rows(f, "select reason from work_items"), rows(f, "select kind,outcome from attempts"))
+        assert rows(f, "select published_oid,pr_id from delivery") == [(head, "PR_1")]
+        assert json.loads(rows(f, "select expected from attempts where kind='git.push'")[0][0])["prior"] == base
+        if case in ("workflow", "base"):
+            from readiness import exercise_pr
+            w.raw = True
+
+            def tick():
+                w.change("update workflow set due=0")
+                return w.step()
+
+            exercise_pr("evidence-review" if case == "workflow" else "evidence-base-clean", f, w, tick, None, path, tree["id"], ref)
+            return w.peer.close()
+        if case == "published-cancel":
+            # The validation gate is closed. Model an already admitted correction.
+            w.change("update work_items set state='fixing',previous='monitoring',reserved=1")
+            w.change("update workflow set stopped=0")
+            w.deck.data.update(phase="cancelled", stopped=True)
+        elif case in ("published-loss", "push-crash"):
+            w.mode.write_text("withdraw")
+        else:
+            pr = json.loads((home / "pr").read_text())
+            pr[0]["state"] = case.upper()
+            (home / "pr").write_text(json.dumps(pr))
+        for _ in range(2):
+            w.change("update workflow set due=0")
+            w.step()
+        assert not started.exists() and ref.read_text().strip() == head
+        assert w.state() == [(case if case in ("closed", "merged") else "detached", 0)]
+    w.peer.close()
 
 
 def run_case(f, case):
+    if case == "restart":
+        return restart(f)
+    if case.startswith("claim-"):
+        return reservation(f, case[6:])
     home = f.repo.parent
     upstream = home / "upstream"
     f.git("clone", "-q", ".", upstream)
@@ -28,18 +200,13 @@ def run_case(f, case):
     fetch.write_text("unchanged")
     refs = f.git("show-ref")
     (f.repo / "secret").write_text("ignored")
-    policy = {"evidence-policy": dict(expectedChecks=[dict(context="build", kind="check", appId="APP_1",
-                                                            allowNeutral=True, allowSkipped=True)]),
-              "evidence-free": dict(allowNoChecks=True), "evidence-review": dict(reviewers=["BOT_1"])}
-    if case in ("evidence-no-fix", "evidence-long", "evidence-tied", "evidence-limit", "evidence-count", "evidence-ci"):
-        policy[case] = policy["evidence-review"]
     if case == "typed":
         (home / "typed").touch()
         w = Workflow(f, mode="recreated", scan=False, manualPublication=True, copy=True)
         github.ok(w.peer.call("work.create", **manual))
         assert not github.ok(w.peer.call("config.get"))["enabled"]
     else:
-        w = Workflow(f, copy=True, **policy.get(case, {}))
+        w = Workflow(f, copy=True)
     if case == "evidence-lower":
         w.deck.data["revision"] = 2
     w.step()
@@ -153,7 +320,7 @@ def run_case(f, case):
     if case == "newer":
         w.deck.data["last"] = "user"
     if case == "unauthorized":
-        w.mode.write_text("denied")
+        w.mode.write_text("closed")
         w.step()
         assert w.state() == [("detached", 0)] and not target.exists()
         return w.peer.close()
@@ -331,7 +498,7 @@ def run_case(f, case):
             assert w.state() == [("attention", 0)]
             update_pr(state="CLOSED")
         elif case == "off":
-            w.mode.write_text("denied")
+            w.mode.write_text("closed")
             tick()
             assert w.state() == [("detached", 0)]
             github.error(w.peer.call("cleanup.plan", workId=work), "UNSAFE")
@@ -369,6 +536,8 @@ def exercise(case):
 
 
 if __name__ == "__main__":
-    cases = "typed evidence evidence-revoke evidence-no-fix evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-policy evidence-input evidence-replay evidence-crash evidence-settled evidence-host evidence-decision evidence-lower evidence-fix evidence-user evidence-head evidence-free evidence-review evidence-repeat evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
+    cases = "evidence-unstable evidence-public-current-review claim-mention claim-target claim-hook claim-base restart claim-cancel claim-foreign claim-reassigned claim-merged claim-push-crash claim-closed claim-published-loss claim-published-cancel typed evidence-public-ask evidence-public-review-denied evidence-public-resolve-denied evidence-public-again evidence-public-resolved evidence-public-stranger evidence-public-http evidence-public-graphql evidence-public-partial evidence-public-server evidence-public-text evidence-public-running evidence-public-retry-denied evidence-public-new evidence-public-user evidence-public-discussion evidence-public-fix evidence-public-untrusted evidence-public evidence-public-retry evidence-public-edit evidence-public-unknown evidence-public-plain evidence-trust evidence-merge-only evidence-threads evidence-annotations evidence evidence-revoke evidence-no-fix evidence-long evidence-limit evidence-count evidence-ci evidence-duplicate evidence-tied evidence-reject evidence-close evidence-required evidence-policy evidence-input evidence-replay evidence-drift evidence-crash evidence-settled evidence-host evidence-decision evidence-lower evidence-fix evidence-user evidence-head evidence-free claim-workflow evidence-repeat evidence-steps evidence-objection evidence-budget normal submodule gitlink title both global inert denied pr-drift pr-late newer unauthorized manual dirty mixed none empty token copy binary protected helper rewrite extra wrong hook skip race off between compatible material issue fetch-intent fetch-effect fetch-save push-intent push-effect push-save pr-save pr-intent pr-open pr-closed pr-merged pr-duplicate pr-foreign pr-unmarked"
+    cases += "".join(f" evidence-base-{case}" for case in (
+        "ours", "ready", "copied", "blocked", "ruleset", "environment", "fallback", "conflict", "crash", "repeat", "move", "bound", "parents", "extra", "dirty", "ignored", "foreign", "secret", "edit", "no-progress"))
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         list(pool.map(exercise, sys.argv[1:] or cases.split()))

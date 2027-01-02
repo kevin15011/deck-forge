@@ -7,9 +7,10 @@ priv struct Intent {
 }
 
 priv struct Delivery {
-    summary: EvidenceSummary = EvidenceSummary {}, evidence: str = "", due: i64 = 0, notified: i64 = 0,
+    merge: Integration = Integration {}, updates: i64 = 0,
+    notice: bool = false, summary: EvidenceSummary = EvidenceSummary {}, evidence: str = "", due: i64 = 0, notified: i64 = 0,
     fix: str = "", proposal: str = "", corrections: i64 = 0,
-    classes: Vec<str> = [], findings: str = "", next: str = "", delay: i64 = 0,
+    recovery: str = "", classes: Vec<str> = [], findings: str = "", next: str = "", delay: i64 = 0,
     production: str = "", issue: str = "", accepted: str = "", decision: str = "",
     target: str = "", candidate: str = "", published: str = "", marker: str = "",
     pr: str = "", number: i64 = 0, state: str = "", observed: i64 = 0, sources: str = "",
@@ -18,19 +19,27 @@ priv struct Delivery {
 }
 
 priv fn delivery(mut db: bsqlite.Database, id: str) -> Delivery needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
-    let rows = db.query_params("SELECT d.production_config,d.production_issue,d.accepted_digest,d.observed_digest,d.target_oid,d.candidate_oid,d.published_oid,coalesce(d.marker,''),coalesce(d.pr_id,''),coalesce(d.pr_number,0),d.pr_state,d.observed,d.sources,d.empty_reads,coalesce(a.kind,''),coalesce(a.operation_key,''),coalesce(a.expected,''),i.config,d.pr_head,d.pr_target,d.hook_digest,d.push_rejections,d.evidence_summary,d.evidence_digest,d.review_due,d.notified,d.fix_digest,d.fix_proposal,d.corrections,d.last_classes,d.findings FROM issues i LEFT JOIN delivery d ON i.work_id=d.work_id LEFT JOIN attempts a ON a.work_id=i.work_id AND a.kind IN ('git.fetch','git.push','github.pr.create') AND a.outcome='intent' WHERE i.work_id=?", [value(id)])?
+    let rows = db.query_params("SELECT d.production_config,d.production_issue,d.accepted_digest,d.observed_digest,d.target_oid,d.candidate_oid,d.published_oid,coalesce(d.marker,''),coalesce(d.pr_id,''),coalesce(d.pr_number,0),d.pr_state,d.observed,d.sources,d.empty_reads,coalesce(a.kind,''),coalesce(a.operation_key,''),coalesce(a.expected,''),i.config,d.pr_head,d.pr_target,d.hook_digest,d.push_rejections,d.evidence_summary,d.evidence_digest,d.review_due,d.notified,d.fix_digest,d.fix_proposal,d.corrections,d.last_classes,d.findings FROM issues i LEFT JOIN delivery d ON i.work_id=d.work_id LEFT JOIN attempts a ON a.work_id=i.work_id AND a.kind IN ('git.fetch','git.merge','git.push','github.pr.create') AND a.outcome='intent' WHERE i.work_id=?", [value(id)])?
     if rows.is_empty() { return Delivery {} }
     let v = rows.rows[0].vals
     if !(v[0] is .Text(_)) { return Delivery { config: field(v[17])? } }
     let summary: EvidenceSummary = std.json.decode(field(v[22])?) catch { _ => fail wire_error("STORAGE") }
     let classes: Vec<str> = std.json.decode(field(v[29])?) catch { _ => fail wire_error("STORAGE") }
-    Delivery { summary, evidence: field(v[23])?, due: integer(v[24])?, notified: integer(v[25])?,
+    // Inspection can also read pre-v9 ledgers without migrating them.
+    let result = Delivery { summary, evidence: field(v[23])?, due: integer(v[24])?, notified: integer(v[25])?,
         fix: field(v[26])?, proposal: field(v[27])?,
         corrections: integer(v[28])?, classes, findings: field(v[30])?, production: field(v[0])?, issue: field(v[1])?, accepted: field(v[2])?, decision: field(v[3])?,
         target: field(v[4])?, candidate: field(v[5])?, published: field(v[6])?, marker: field(v[7])?,
         pr: field(v[8])?, number: integer(v[9])?, state: field(v[10])?, observed: integer(v[11])?, sources: field(v[12])?,
         pr_head: field(v[18])?, pr_target: field(v[19])?, hook: field(v[20])?, rejected: integer(v[21])?,
         empty: integer(v[13])?, kind: field(v[14])?, key: field(v[15])?, expected: field(v[16])?, config: field(v[17])? }
+    if scalar(db.query("PRAGMA user_version")?) >= 9 {
+        let extra = db.query_params("SELECT progress_digest,integration,clean_updates FROM delivery WHERE work_id=?",[value(id)])?.rows[0].vals
+        result.recovery = field(extra[0])?
+        result.merge = std.json.decode(field(extra[1])?) catch { _ => fail wire_error("STORAGE") }
+        result.updates = integer(extra[2])?
+    }
+    result
 }
 
 priv fn load_delivery(flow: Flow, id: str) -> Delivery needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
@@ -56,24 +65,26 @@ priv fn start_effect(flow: Flow, job: Job, d: Delivery, intent: Intent, kind: st
     })?
 }
 
-priv fn finish_step(flow: Flow, job: Job, d: Delivery, detail: str, outcome: str = "") needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+priv fn finish_step(flow: Flow, job: Job, observed: Delivery, detail: str, outcome: str = "") needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
     std.sys.Fs.with_lock(flow.lock,.ExclusiveNonBlocking,|| -> () {
         let db = bsqlite.Database.open_rw(flow.path)?
         defer bsqlite.Database.close(move db)
         let _ = db.exec("BEGIN")?
         if db.query_params("SELECT id FROM work_items WHERE id=? AND state=?",[value(job.id),value(job.state)])?.is_empty() { fail wire_error("STALE") }
+        let d = observed.clone()
         let now = std.sys.Clock.wall().ns
         if !outcome.is_empty() {
-            if db.exec_params("UPDATE attempts SET outcome=?,finished=?,receipt=? WHERE work_id=? AND outcome='intent' AND kind IN ('git.fetch','git.push','github.pr.create')",
-                [value(outcome),.Int(now),value(if d.pr.is_empty() { d.published.clone() } else { d.pr.clone() }),value(job.id)])? != 1 { fail wire_error("STALE") }
+            if db.exec_params("UPDATE attempts SET outcome=?,finished=?,receipt=? WHERE work_id=? AND operation_key=? AND outcome='intent' AND kind IN ('git.fetch','git.merge','git.push','github.pr.create')",
+                [value(outcome),.Int(now),value(if d.kind == "git.merge" { d.candidate.clone() } else if d.pr.is_empty() { d.published.clone() } else { d.pr.clone() }),value(job.id),value(d.key)])? != 1 { fail wire_error("STALE") }
         }
-        let _ = db.exec_params("UPDATE delivery SET target_oid=?,candidate_oid=?,published_oid=?,pr_id=nullif(?,''),pr_number=nullif(?,0),pr_state=?,observed=?,empty_reads=?,observed_digest=?,sources=?,pr_head=?,pr_target=?,push_rejections=? WHERE work_id=?",
-            [value(d.target),value(d.candidate),value(d.published),value(d.pr),.Int(d.number),value(d.state),.Int(d.observed),.Int(d.empty),value(d.decision),value(d.sources),value(d.pr_head),value(d.pr_target),.Int(d.rejected),value(job.id)])?
+        let _ = db.exec_params("UPDATE delivery SET integration=?,clean_updates=?,target_oid=?,candidate_oid=?,published_oid=?,pr_id=nullif(?,''),pr_number=nullif(?,0),pr_state=?,observed=?,empty_reads=?,observed_digest=?,sources=?,pr_head=?,pr_target=?,push_rejections=? WHERE work_id=?",
+            [value(std.json.encode(d.merge)),.Int(d.updates),value(d.target),value(d.candidate),value(d.published),value(d.pr),.Int(d.number),value(d.state),.Int(d.observed),.Int(d.empty),value(d.decision),value(d.sources),value(d.pr_head),value(d.pr_target),.Int(d.rejected),value(job.id)])?
         if job.state == "fixing" || (job.state == "waiting_user" && job.previous == "fixing") {
             let _ = db.exec_params("UPDATE workflow SET stopped=1 WHERE work_id=?",[value(job.id)])?
             settle(mut db,job.id)?
         }
         if !d.pr.is_empty() {
+            if detail == "evaluated" { settle_observation(mut db,job,mut d,now)? }
             save_evidence(mut db,flow,job,d,detail,now)?
         }
         if job.state == "preparing" && !d.kind.is_empty() && !outcome.is_empty() {
@@ -86,7 +97,7 @@ priv fn finish_step(flow: Flow, job: Job, d: Delivery, detail: str, outcome: str
         }
         if !d.next.is_empty() && detail == "evaluated" {
             apply_observation(mut db,job,d,now)?
-        } else if one_of(detail,"remote_unavailable incomplete_evidence legacy_id target_moved local_read") {
+        } else if one_of(detail,"remote_unavailable incomplete_evidence legacy_id target_moved local_read account_changed") {
             if detail == "local_read" {
                 let _ = db.exec_params("UPDATE workflow SET git_reads=git_reads+1 WHERE work_id=?",[value(job.id)])?
             }
@@ -96,7 +107,8 @@ priv fn finish_step(flow: Flow, job: Job, d: Delivery, detail: str, outcome: str
         } else {
             let due = if detail == "monitoring" { now + 60_000_000_000 } else { 0 }
             let _ = db.exec_params("UPDATE workflow SET git_reads=0,deferrals=0,due=? WHERE work_id=?",[.Int(due),value(job.id)])?
-            if one_of(detail,"repository_changed owner_changed label_changed label_removed label_missing issue_changed not_open missing_history missing_actor nonhuman_actor unauthorized_actor user_changed") {
+            if job.marked && lost_authority(detail) { revoke(mut db,job,detail,job.stopped)? }
+            else if one_of(detail,"repository_changed owner_changed label_changed label_removed label_missing issue_changed not_open missing_history") {
                 advance(mut db,job.id,.Detached,detail)?
             } else if detail == "monitoring" {
                 if job.state == "publishing" {
@@ -105,6 +117,8 @@ priv fn finish_step(flow: Flow, job: Job, d: Delivery, detail: str, outcome: str
                 if d.state == "CLOSED" || d.state == "MERGED" {
                     advance(mut db,job.id,if d.state == "CLOSED" { .Closed } else { .Merged },"remote_finalized")?
                 }
+            } else if detail == "fetch_target" && job.state == "ready" {
+                advance(mut db,job.id,.Monitoring,detail)?
             } else if one_of(detail,"fetch_target verify_candidate push_pending pr_pending") {
                 let _ = db.exec_params("UPDATE work_items SET reason=? WHERE id=?",[value(detail),value(job.id)])?
             } else if job.state != "attention" { advance(mut db,job.id,.Attention,detail)? }
@@ -123,10 +137,12 @@ priv fn fetch_base(flow: Flow, job: Job, mut d: Delivery, target: Target) needs 
     if branch == c.target || branch == target.primary { fail refused("protected_branch") }
     let refs = remote_refs(flow,c,branch)?
     if refs.target != target.base { fail refused("target_moved") }
-    if !refs.head.is_empty() && job.state == "preparing" { fail refused("remote_head_changed") }
+    if !d.published.is_empty() && refs.head != d.published { fail refused("remote_head_changed") }
+    if refs.head != job.base && job.state == "preparing" { fail refused("remote_head_changed") }
     let url = transport(flow.common,c,flow.opts.until)?
     let intent = Intent { repository: c.repositoryId.clone(), branch, target: c.target.clone(), base: target.base.clone(), actor: target.actor.clone() }
-    start_effect(flow,job,d,intent,"git.fetch","fetch:${job.id}:${target.base}")?
+    d.key = "fetch:${job.id}:${target.base}"
+    start_effect(flow,job,d,intent,"git.fetch",d.key)?
     let _ = network(flow.common,a.env,["fetch","--no-tags","--no-recurse-submodules","--no-write-fetch-head","--no-auto-maintenance","--refmap=","--",url,"refs/heads/${c.target}"],flow.opts.until) ?? ""
     d.kind = "git.fetch"
     d.expected = std.json.encode(intent)
@@ -147,6 +163,10 @@ priv fn settle_git(flow: Flow, job: Job, mut d: Delivery, rejected: bool = false
         } else { finish_step(flow,job,d,"remote_unavailable","absent")? }
     } else if refs.head == intent.head {
         d.published = intent.head.clone()
+        if !d.merge.prior.is_empty() {
+            if d.merge.paths.is_empty() { d.updates += 1 }
+            d.merge = Integration { base: d.merge.base.clone() }
+        }
         if d.pr.is_empty() { finish_step(flow,job,d,"pr_pending","confirmed")? }
         else {
             d.pr_head = d.published.clone()
